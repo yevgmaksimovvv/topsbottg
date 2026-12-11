@@ -75,6 +75,7 @@ services:
       - "127.0.0.1:18080:80"
     volumes:
       - ./nginx/templates:/etc/nginx/templates:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./frontend:/usr/share/nginx/html/miniapp:ro
       - certbot_www:/var/www/certbot
