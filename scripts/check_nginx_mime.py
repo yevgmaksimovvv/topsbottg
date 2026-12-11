@@ -51,9 +51,9 @@ def fetch(
             if response.status != status:
                 raise SystemExit(f"{url}: expected HTTP {status}, got {response.status}")
             check_headers(response, expected_mime, cache_control)
+            if cache_control == "no-cache" and response.headers.get_all("X-Accel-Buffering") != ["no"]:
+                raise SystemExit(f"{url}: expected X-Accel-Buffering: no")
             if sse:
-                if response.headers.get_all("X-Accel-Buffering") != ["no"]:
-                    raise SystemExit(f"{url}: expected X-Accel-Buffering: no")
                 frame = response.readline() + response.readline() + response.readline()
                 if frame != b"event: ping\ndata: {}\n\n":
                     raise SystemExit(f"{url}: invalid SSE frame {frame!r}")

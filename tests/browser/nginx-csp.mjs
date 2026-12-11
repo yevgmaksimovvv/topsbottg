@@ -14,8 +14,11 @@ test("Mini App modules, styles, blob media and native SSE under Nginx CSP", asyn
     page.setDefaultTimeout(12000);
     const errors = [];
     const unexpected = [];
+    const attachments = new Map();
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("response", (response) => {
+      if (response.url().includes("/api/admin/chat-messages/") && response.url().endsWith("/attachment"))
+        attachments.set(response.url(), response);
       if (response.url().startsWith(base + "/api/") && response.status() >= 400)
         unexpected.push(response.url() + ": " + response.status());
     });
@@ -65,6 +68,18 @@ test("Mini App modules, styles, blob media and native SSE under Nginx CSP", asyn
       await audio.play();
       audio.pause();
     });
+    for (const id of [203, 205]) {
+      const attachment = attachments.get(base + "/api/admin/chat-messages/" + id + "/attachment");
+      assert.ok(attachment?.ok());
+      const headers = await attachment.headersArray();
+      const values = (name) => headers.filter((header) => header.name.toLowerCase() === name)
+        .map((header) => header.value);
+      assert.deepEqual(values("cache-control"), ["no-store"]);
+      assert.deepEqual(values("x-content-type-options"), ["nosniff"]);
+      assert.deepEqual(values("referrer-policy"), ["no-referrer"]);
+      // Keep the upstream attachment sandbox in addition to the common policy.
+      assert.ok(values("content-security-policy").some((value) => value.includes("sandbox")));
+    }
     assert.deepEqual(await page.evaluate(() => window.__cspViolations), []);
     assert.deepEqual(errors, []);
     assert.deepEqual(unexpected, []);

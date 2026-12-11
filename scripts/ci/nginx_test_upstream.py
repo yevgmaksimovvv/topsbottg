@@ -93,7 +93,7 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(b"event: ping\ndata: {}\n\n")
             self.wfile.flush()
             # Keep the connection open so the client must receive a streamed frame.
-            time.sleep(2)
+            time.sleep(30)
             return
         if path == "/api/admin/me":
             identity = self.headers.get("X-Telegram-Init-Data")
