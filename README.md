@@ -74,3 +74,7 @@ GitHub Actions запускает проверки для pull requests и ко�
 ## Лицензия
 
 MIT
+
+## Резервное копирование PostgreSQL
+
+[Локальные копии, systemd timer и пробное восстановление](docs/backups.md).

@@ -1,0 +1,10 @@
+[Unit]
+Description=TOPSBOT PostgreSQL backup
+
+[Service]
+Type=oneshot
+User=@DEPLOY_USER@
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/bin/bash "@PROJECT_DIR@/scripts/backup.sh"
+UMask=0077
+TimeoutStartSec=120
