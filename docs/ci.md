@@ -27,7 +27,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 - `postgres` — pytest с меткой `postgres` на PostgreSQL 16;
 - `browser` — Playwright/Chromium и скриншоты Mini App;
 - `migrations` — `alembic upgrade head` на новой PostgreSQL 16;
-- `package` — проверка MIME и заголовков через Nginx, сборка Docker-образа.
+- `package` — `nginx -t`, проверка MIME, защитных и cache-заголовков HTML/CSS/ES-модулей, API и SSE на Nginx 1.27 с локальным upstream, браузерная проверка Mini App под реальной CSP (включая blob-медиа и SSE), сборка Docker-образа.
 
 Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`.
 

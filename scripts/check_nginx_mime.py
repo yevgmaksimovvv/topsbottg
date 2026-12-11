@@ -3,7 +3,7 @@ import re
 from collections import deque
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 BASE_URL = os.environ.get("NGINX_BASE_URL", "http://127.0.0.1:18081").rstrip("/")
 MODULE_SCRIPT_RE = re.compile(r"<script\b[^>]*type=[\"']module[\"'][^>]*>", re.IGNORECASE)
@@ -11,22 +11,62 @@ SOURCE_RE = re.compile(r"\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
 IMPORT_RE = re.compile(r"\bfrom\s*[\"']([^\"']+)[\"']")
 SIDE_EFFECT_IMPORT_RE = re.compile(r"^\s*import\s*[\"']([^\"']+)[\"']", re.MULTILINE)
 JAVASCRIPT_MIME_TYPES = {"application/javascript", "text/javascript"}
+CSP = (
+    "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+    "base-uri 'none'; form-action 'self';"
+)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": CSP,
+}
 
 
-def fetch(url: str) -> tuple[str, str, str]:
+def check_headers(response, expected_mime: set[str], cache_control: str | None) -> None:
+    url = response.url
+    expected_headers = SECURITY_HEADERS.copy()
+    if cache_control is not None:
+        expected_headers["Cache-Control"] = cache_control
+    for name, value in expected_headers.items():
+        actual = response.headers.get_all(name)
+        if actual != [value]:
+            raise SystemExit(f"{url}: expected exactly one {name}: {value!r}, got {actual!r}")
+    content_type = response.headers.get_content_type()
+    if content_type not in expected_mime:
+        raise SystemExit(f"{url}: unexpected Content-Type {content_type!r}")
+
+
+def fetch(
+    url: str, expected_mime: set[str], cache_control: str | None = "no-store",
+    *, status: int = 200, identity: str | None = None, sse: bool = False,
+) -> str:
+    request = Request(url, headers={"X-Telegram-Init-Data": identity} if identity else {})
     try:
-        with urlopen(url, timeout=10) as response:
-            content_type = response.headers.get("Content-Type", "").split(";", maxsplit=1)[0].lower()
-            nosniff = response.headers.get("X-Content-Type-Options", "").lower()
-            body = response.read().decode("utf-8")
-            return body, content_type, nosniff
-    except (HTTPError, URLError, TimeoutError) as exc:
+        try:
+            response = urlopen(request, timeout=10)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            if response.status != status:
+                raise SystemExit(f"{url}: expected HTTP {status}, got {response.status}")
+            check_headers(response, expected_mime, cache_control)
+            if cache_control == "no-cache" and response.headers.get_all("X-Accel-Buffering") != ["no"]:
+                raise SystemExit(f"{url}: expected X-Accel-Buffering: no")
+            if sse:
+                frame = response.readline() + response.readline() + response.readline()
+                if frame != b"event: ping\ndata: {}\n\n":
+                    raise SystemExit(f"{url}: invalid SSE frame {frame!r}")
+                return frame.decode("utf-8")
+            return response.read().decode("utf-8")
+    except (URLError, TimeoutError) as exc:
         raise SystemExit(f"Request failed for {url}: {exc}") from exc
 
 
 def main() -> None:
     page_url = f"{BASE_URL}/miniapp/"
-    html, _, _ = fetch(page_url)
+    html = fetch(page_url, {"text/html"})
+    fetch(f"{BASE_URL}/miniapp/styles.css", {"text/css"})
     queue = deque(
         urljoin(page_url, source.group(1))
         for tag in MODULE_SCRIPT_RE.findall(html)
@@ -45,16 +85,17 @@ def main() -> None:
             raise SystemExit(f"Unexpected external module import: {module_url}")
 
         visited.add(module_url)
-        module_source, content_type, nosniff = fetch(module_url)
-        if content_type not in JAVASCRIPT_MIME_TYPES:
-            raise SystemExit(f"Wrong JavaScript MIME type for {module_url}: {content_type or '<missing>'}")
-        if nosniff != "nosniff":
-            raise SystemExit(f"X-Content-Type-Options nosniff missing for {module_url}")
+        module_source = fetch(module_url, JAVASCRIPT_MIME_TYPES)
 
         imports = IMPORT_RE.findall(module_source) + SIDE_EFFECT_IMPORT_RE.findall(module_source)
         queue.extend(urljoin(module_url, specifier) for specifier in imports)
 
-    print(f"Verified {len(visited)} JavaScript modules through Nginx with JavaScript MIME and nosniff")
+    for status, identity in ((401, None), (403, "forbidden"), (200, "test-admin")):
+        fetch(f"{BASE_URL}/api/admin/me", {"application/json"}, status=status, identity=identity)
+    fetch(f"{BASE_URL}/api/admin/events", {"text/event-stream"}, "no-cache", sse=True)
+    fetch(f"{BASE_URL}/api/admin/events?denied=1", {"application/json"}, "no-cache", status=403)
+    fetch(f"{BASE_URL}/not-found", {"text/html"}, None, status=404)
+    print(f"Verified HTML, CSS, {len(visited)} modules, API errors and SSE through Nginx")
 
 
 if __name__ == "__main__":

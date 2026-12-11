@@ -293,24 +293,57 @@ jobs:
           assert "client_max_body_size 21m;" in Path("nginx/templates/default.conf.template").read_text()
           PY
 
-      - name: Check JavaScript modules through Nginx
-        shell: bash
+      - name: Set up Node.js for Nginx browser checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chromium test dependencies
         run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Check HTTP headers, MIME and Mini App CSP through Nginx
+        shell: bash
+        env:
+          NGINX_BASE_URL: http://127.0.0.1:18081
+          BROWSER_EVIDENCE_DIR: ${{ github.workspace }}/nginx-browser-evidence
+        run: |
+          set -euo pipefail
+          docker network create ci-nginx-check
+          trap 'docker rm -f ci-nginx-mime-check ci-nginx-upstream >/dev/null 2>&1 || true; docker network rm ci-nginx-check >/dev/null 2>&1 || true' EXIT
+          docker run --rm -d --name ci-nginx-upstream \
+            --network ci-nginx-check --network-alias app \
+            -v "$GITHUB_WORKSPACE/scripts/ci/nginx_test_upstream.py:/test_upstream.py:ro" \
+            python:3.12-alpine python /test_upstream.py
           docker run --rm -d --name ci-nginx-mime-check \
-            --add-host app:127.0.0.1 \
+            --network ci-nginx-check \
             -p 127.0.0.1:18081:80 \
             -e APP_DOMAIN=localhost \
             -v "$GITHUB_WORKSPACE/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
             -v "$GITHUB_WORKSPACE/nginx/templates:/etc/nginx/templates:ro" \
+            -v "$GITHUB_WORKSPACE/nginx/snippets:/etc/nginx/snippets:ro" \
             -v "$GITHUB_WORKSPACE/frontend:/usr/share/nginx/html/miniapp:ro" \
             nginx:1.27-alpine
-          trap 'docker rm -f ci-nginx-mime-check >/dev/null 2>&1 || true' EXIT
           for attempt in {1..20}; do
-            if curl --silent --fail http://127.0.0.1:18081/miniapp/ >/dev/null; then break; fi
+            if curl --silent --fail "$NGINX_BASE_URL/miniapp/" >/dev/null &&
+               curl --silent --fail -H 'X-Telegram-Init-Data: test-admin' "$NGINX_BASE_URL/api/admin/me" >/dev/null; then
+              break
+            fi
             sleep 1
           done
-          NGINX_BASE_URL=http://127.0.0.1:18081 uv run --locked python scripts/check_nginx_mime.py
+          docker exec ci-nginx-mime-check nginx -t
+          uv run --locked python scripts/check_nginx_mime.py
+          node --test tests/browser/nginx-csp.mjs
 
+      - name: Upload Nginx browser screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-browser-evidence
+          path: nginx-browser-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Build Docker image
         run: docker build --tag topsbottg:ci .
