@@ -231,3 +231,6 @@ __marimo__/
 .deployed-sha.tmp
 .deploy.lock
 .deploy-failures.log
+
+# Local PostgreSQL backups
+/backups/
