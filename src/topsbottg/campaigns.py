@@ -6,7 +6,7 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC
 
 from sqlalchemy import func, or_, select
@@ -33,6 +33,15 @@ from topsbottg.schemas import (
     CampaignRecipientsIn,
 )
 from topsbottg.services import queue_admin_event
+
+
+class CampaignRecipientSetChanged(Exception):
+    """The resolved recipients differ from the confirmed snapshot."""
+
+
+def recipient_set_sha256(user_ids: Iterable[int]) -> str:
+    encoded = json.dumps(sorted(set(user_ids)), separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _dialect_insert(session: AsyncSession):
@@ -85,7 +94,10 @@ async def preview_campaign(
     session: AsyncSession, payload: CampaignRecipientsIn,
 ) -> CampaignPreviewOut:
     recipients = await resolve_campaign_recipients(session, payload)
-    return CampaignPreviewOut(recipient_count=len(recipients), recipients=recipients)
+    return CampaignPreviewOut(
+        recipient_count=len(recipients), recipients=recipients,
+        recipient_set_sha256=recipient_set_sha256(row.user_id for row in recipients),
+    )
 
 
 async def create_campaign(
@@ -124,6 +136,12 @@ async def create_campaign(
             raise RuntimeError("campaign conflict did not yield an existing row")
         if existing.payload_fingerprint != digest:
             raise IdempotencyConflict("idempotency key belongs to another campaign")
+        if payload.recipient_set_sha256 is not None:
+            saved_ids = await session.scalars(
+                select(CampaignRecipient.user_id).where(CampaignRecipient.campaign_id == existing.id)
+            )
+            if recipient_set_sha256(saved_ids) != payload.recipient_set_sha256:
+                raise IdempotencyConflict("idempotency key belongs to another recipient set")
         return existing, False
 
     campaign = await session.get(MessageCampaign, campaign_id)
@@ -131,6 +149,10 @@ async def create_campaign(
         raise RuntimeError("campaign insert did not return a row")
 
     recipients = await resolve_campaign_recipients(session, payload)
+    if payload.recipient_set_sha256 is None:
+        raise ValueError("recipient_set_sha256 is required")
+    if recipient_set_sha256(row.user_id for row in recipients) != payload.recipient_set_sha256:
+        raise CampaignRecipientSetChanged
     if not recipients:
         raise ValueError("campaign has no registered recipients")
     campaign.recipient_count = len(recipients)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -80,8 +82,15 @@ def _headers(init_data, key="concurrent-post"):
     return {"X-Telegram-Init-Data": init_data, "Idempotency-Key": key}
 
 
+def _digest(ids):
+    return hashlib.sha256(json.dumps(sorted(set(ids)), separators=(",", ":")).encode()).hexdigest()
+
+
 def _body(ids, a, b, *, text="Всем зарегистрированным"):
-    return {"user_ids": [ids[0], ids[19], ids[0]], "study_group_ids": [a, b, a], "text": text}
+    return {
+        "user_ids": [ids[0], ids[19], ids[0]], "study_group_ids": [a, b, a], "text": text,
+        "recipient_set_sha256": _digest(ids),
+    }
 
 
 @pytest.mark.postgres
@@ -141,6 +150,7 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
     headers = _headers(admin_init_data, key="claim-test")
     response = await client.post("/api/admin/message-campaigns", json={
         "user_ids": ids[:2], "study_group_ids": [], "text": "Отправка",
+        "recipient_set_sha256": _digest(ids[:2]),
     }, headers=headers)
     assert response.status_code == 202
     cid = response.json()["id"]
@@ -218,6 +228,7 @@ async def test_pg_campaign_failed_creation_rolls_back_every_outbox(
     with pytest.raises(RuntimeError, match="simulated outbox"):
         await client.post("/api/admin/message-campaigns", json={
             "user_ids": ids[:10], "study_group_ids": [], "text": "rollback",
+            "recipient_set_sha256": _digest(ids[:10]),
         }, headers=_headers(admin_init_data, key="atomic-rollback"))
     async with factory() as session:
         for table in (MessageCampaign, CampaignRecipient, ChatMessageOutbox, ChatMessage, Conversation):
@@ -225,6 +236,7 @@ async def test_pg_campaign_failed_creation_rolls_back_every_outbox(
     monkeypatch.setattr(campaigns, "create_outgoing_message", original)
     good = await client.post("/api/admin/message-campaigns", json={
         "user_ids": ids[:10], "study_group_ids": [], "text": "rollback",
+            "recipient_set_sha256": _digest(ids[:10]),
     }, headers=_headers(admin_init_data, key="atomic-rollback"))
     assert good.status_code == 202 and good.json()["recipient_count"] == 10
 
@@ -306,7 +318,8 @@ async def test_pg_same_key_is_scoped_to_admin_not_globally(
     postgres_campaign, admin_init_data, dynamic_admin_init_data,
 ):
     client, factory, ids, a, b = postgres_campaign
-    body = {"user_ids": ids[:1], "study_group_ids": [], "text": "Администраторы"}
+    body = {"user_ids": ids[:1], "study_group_ids": [], "text": "Администраторы",
+            "recipient_set_sha256": _digest(ids[:1])}
     async with factory() as session:
         session.add(AdminGrant(
             telegram_id=555, granted_by_telegram_id=123, granted_at=datetime.now(UTC),
@@ -464,3 +477,73 @@ async def test_pg_campaign_list_batches_counts_without_loading_recipients(
     finally:
         event.remove(Session, "loaded_as_persistent", capture_load)
         event.remove(engine.sync_engine, "before_cursor_execute", capture_sql)
+
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("change", ["add", "remove", "replace", "registration", "empty"])
+async def test_pg_confirmed_recipient_set_change_rolls_back(
+    postgres_campaign, admin_init_data, change,
+):
+    client, factory, ids, a, b = postgres_campaign
+    headers = _headers(admin_init_data, "changed")
+    criteria = {"study_group_ids": [a]}
+    url = "/api/admin/message-campaigns"
+    preview = await client.post(url + "/preview", headers=headers, json=criteria)
+    assert preview.status_code == 200
+    digest = preview.json()["recipient_set_sha256"]
+    assert digest == _digest(ids[:10])
+    async with factory() as session:
+        if change in ("add", "replace"):
+            (await session.get(User, ids[10])).study_group_id = a
+        if change in ("remove", "replace"):
+            (await session.get(User, ids[0])).study_group_id = b
+        if change == "registration":
+            (await session.get(User, ids[0])).registration_completed_at = None
+        if change == "empty":
+            for uid in ids[:10]:
+                (await session.get(User, uid)).study_group_id = b
+        await session.commit()
+    body = {**criteria, "text": "Confirmed"}
+    for payload in [
+        body, {**body, "recipient_set_sha256": "bad"},
+        {**body, "recipient_set_sha256": None},
+    ]:
+        response = await client.post(url, headers=headers, json=payload)
+        assert response.status_code == 422, response.text
+    response = await client.post(url, headers=headers, json={**body, "recipient_set_sha256": digest})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "campaign_recipient_set_changed"
+    async with factory() as session:
+        for table in (MessageCampaign, CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+    fresh = (await client.post(url + "/preview", headers=headers, json=criteria)).json()
+    response = await client.post(url, headers=headers, json={
+        **body, "recipient_set_sha256": fresh["recipient_set_sha256"],
+    })
+    if change == "empty":
+        assert fresh["recipient_set_sha256"] == _digest([])
+        assert response.status_code == 422
+        return
+    assert response.status_code == 202, response.text
+    cid = response.json()["id"]
+    saved_ids = [row["user_id"] for row in fresh["recipients"]]
+    async with factory() as session:
+        (await session.get(User, saved_ids[0])).study_group_id = b
+        await session.commit()
+    for payload in (body, {**body, "recipient_set_sha256": fresh["recipient_set_sha256"]}):
+        replay = await client.post(url, headers=headers, json=payload)
+        assert replay.status_code == 202 and replay.json()["id"] == cid
+    detail = (await client.get(f"{url}/{cid}", headers=headers)).json()
+    assert [row["user_id"] for row in detail["recipients"]] == saved_ids
+    for payload in (
+        {**body, "recipient_set_sha256": digest},
+        {**body, "text": "different", "recipient_set_sha256": fresh["recipient_set_sha256"]},
+    ):
+        conflict = await client.post(url, headers=headers, json=payload)
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"] == "idempotency key reused with different payload"
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(MessageCampaign)) == 1
+        for table in (CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
+            assert await session.scalar(select(func.count()).select_from(table)) == len(saved_ids)

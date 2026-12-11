@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -47,6 +49,10 @@ async def _users(factory):
         return [u.id for u in users], group_a.id, group_b.id
 
 
+def _digest(ids):
+    return hashlib.sha256(json.dumps(sorted(set(ids)), separators=(",", ":")).encode()).hexdigest()
+
+
 def _headers(init_data: str, key: str = "client-operation") -> dict[str, str]:
     return {"X-Telegram-Init-Data": init_data, "Idempotency-Key": key}
 
@@ -79,7 +85,9 @@ async def test_campaign_preview_and_snapshot_deduplicate_users(client, session_f
     assert data["recipients"][6]["study_group_name"] is None
     assert all(row["user_id"] != ids[-1] for row in data["recipients"])
 
-    body = {**criteria, "text": "Объявление для группы"}
+    assert data["recipient_set_sha256"] == _digest(ids[:7])
+    body = {**criteria, "text": "Объявление для группы",
+            "recipient_set_sha256": data["recipient_set_sha256"]}
     result = await client.post("/api/admin/message-campaigns", json=body, headers=headers)
     assert result.status_code == 202, result.text
     campaign_id = result.json()["id"]
@@ -185,6 +193,7 @@ async def test_campaign_delivery_and_retry_failed_only(client, session_factory, 
     headers = _headers(admin_init_data, "delivery")
     created = await client.post("/api/admin/message-campaigns", json={
         "user_ids": ids[:4], "study_group_ids": [], "text": "Проверка отправки",
+        "recipient_set_sha256": _digest(ids[:4]),
     }, headers=headers)
     assert created.status_code == 202, created.text
     cid = created.json()["id"]
@@ -261,6 +270,16 @@ async def test_campaign_create_rechecks_group_membership_after_preview(
         await session.commit()
     response = await client.post("/api/admin/message-campaigns", headers=headers, json={
         "user_ids": [], "study_group_ids": [group_a], "text": "Новый состав группы",
+        "recipient_set_sha256": preview.json()["recipient_set_sha256"],
+    })
+    assert response.status_code == 409
+    assert response.json()["detail"] == "campaign_recipient_set_changed"
+    async with session_factory() as session:
+        for table in (MessageCampaign, CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+    response = await client.post("/api/admin/message-campaigns", headers=headers, json={
+        "study_group_ids": [group_a], "text": "Новый состав группы",
+        "recipient_set_sha256": _digest(ids[1:3]),
     })
     assert response.status_code == 202
     assert response.json()["recipient_count"] == 2

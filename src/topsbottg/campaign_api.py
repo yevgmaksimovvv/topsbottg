@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from topsbottg.campaigns import (
+    CampaignRecipientSetChanged,
     campaign_detail,
     campaign_summaries,
     campaign_summary,
@@ -65,9 +66,14 @@ def register_campaign_routes(
             campaign, _ = await create_campaign(
                 session, actor_id=actor_id, key=idempotency_key, payload=payload,
             )
+        except CampaignRecipientSetChanged as exc:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="campaign_recipient_set_changed") from exc
         except IdempotencyConflict as exc:
+            await session.rollback()
             raise HTTPException(status_code=409, detail="idempotency key reused with different payload") from exc
         except ValueError as exc:
+            await session.rollback()
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         await session.commit()
         return await campaign_summary(session, campaign)

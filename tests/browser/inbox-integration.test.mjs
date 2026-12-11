@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, resolve, sep } from "node:path";
@@ -99,6 +100,9 @@ async function withBackend(run) {
         user_id: user.id, full_name: user.full_name,
         study_group_name: user.study_group?.code || null,
       }));
+  const recipientDigest = (recipients) => createHash("sha256").update(JSON.stringify(
+    [...new Set(recipients.map((row) => row.user_id))].sort((a, b) => a - b),
+  )).digest("hex");
   const campaignSummary = (item) => {
     const counts = { queued: 0, sending: 0, sent: 0, failed: 0 };
     for (const recipient of item.recipients) counts[recipient.status]++;
@@ -167,7 +171,8 @@ async function withBackend(run) {
       const actor = Number(identity.replace("admin:", ""));
       db.requests.push({ method, path, query: url.search, actor,
         contentType: req.headers()["content-type"] || "",
-        key: req.headers()["idempotency-key"] || null });
+        key: req.headers()["idempotency-key"] || null,
+        body: method === "POST" && path === "/api/admin/message-campaigns" ? req.postData() : null });
       if (path === "/api/admin/events") return json(route, { detail: "SSE mocked separately" }, 501);
       if (!db.granted.has(actor) && path !== "/api/admin/me") return json(route, { detail: "admin only" }, 403);
       if (path === "/api/admin/me") {
@@ -217,7 +222,8 @@ async function withBackend(run) {
         if (db.previewFailure) return json(route, { detail: "preview unavailable" }, 503);
         const body = JSON.parse(req.postData() || "{}");
         const recipients = resolveRecipients(body);
-        return json(route, { recipient_count: recipients.length, recipients });
+        return json(route, { recipient_count: recipients.length, recipients,
+          recipient_set_sha256: recipientDigest(recipients) });
       }
       if (path === "/api/admin/message-campaigns" && method === "POST") {
         const body = JSON.parse(req.postData() || "{}");
@@ -230,6 +236,8 @@ async function withBackend(run) {
         }
         if (!body.text?.trim()) return json(route, { detail: "blank text" }, 422);
         const recipients = resolveRecipients(body);
+        if (body.recipient_set_sha256 !== recipientDigest(recipients))
+          return json(route, { detail: "campaign_recipient_set_changed" }, 409);
         if (!recipients.length) return json(route, { detail: "no registered recipients" }, 422);
         const item = {
           id: db.nextCampaignId++, text: body.text, actor,
@@ -1049,6 +1057,7 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     const post = db.campaignKeys.values().next().value;
     assert.deepEqual(post.payload, {
       user_ids: [1, 2], study_group_ids: [9, 10], text: "Расписание встреч обновлено",
+      recipient_set_sha256: createHash("sha256").update("[1,2,4]").digest("hex"),
     });
     assert.deepEqual(await page.evaluate(async () => {
       const { state } = await import("/miniapp/js/store.js");
@@ -1105,6 +1114,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
       request.path === "/api/admin/message-campaigns");
     assert.equal(posts.length, 2);
     assert.ok(posts[0].key && posts[0].key === posts[1].key);
+    assert.equal(posts[0].body, posts[1].body);
     assert.equal(db.campaigns.length, 1);
 
     await page.locator("#inbox-back").click();
@@ -1236,6 +1246,37 @@ test("Late retry of campaign A must not override selected campaign B or expose s
     assert.equal(db.campaigns[0].recipients[0].retry_count, 0);
     assert.equal(db.campaigns[1].recipients[0].status, "queued");
     assert.equal(db.campaigns[1].recipients[0].retry_count, 1);
+    assert.deepEqual(errors, []);
+  });
+});
+
+
+
+test("Changed campaign recipients require a new explicit confirmation", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page, errors } = await createPage(123, 390);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-campaign-new").click();
+    await page.locator('[data-campaign-group="9"]').check();
+    await page.locator("#campaign-text").fill("Confirmed text");
+    await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview-users").getByText("Анна Петрова").waitFor();
+    db.users[0].study_group = null;
+    db.users[1].study_group = { id: 9, code: "Г-9" };
+    await page.locator("#campaign-confirm-button").click();
+    await page.locator("#campaign-preview-users").getByText("Иван Иванов").waitFor();
+    assert.match(await page.locator("#campaign-compose-error").innerText(), /Состав получателей изменился/);
+    assert.equal(await page.locator("#campaign-text").inputValue(), "Confirmed text");
+    assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
+    assert.equal(db.campaigns.length, 0);
+    const posts = () => db.requests.filter((r) =>
+      r.method === "POST" && r.path === "/api/admin/message-campaigns");
+    assert.equal(posts().length, 1);
+    await page.locator("#campaign-confirm-button").click();
+    await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
+    assert.equal(posts().length, 2);
+    assert.notEqual(posts()[0].key, posts()[1].key);
+    assert.deepEqual(db.campaigns[0].recipients.map((r) => r.user_id), [2]);
     assert.deepEqual(errors, []);
   });
 });
