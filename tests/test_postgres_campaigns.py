@@ -236,7 +236,7 @@ async def test_pg_campaign_failed_creation_rolls_back_every_outbox(
     monkeypatch.setattr(campaigns, "create_outgoing_message", original)
     good = await client.post("/api/admin/message-campaigns", json={
         "user_ids": ids[:10], "study_group_ids": [], "text": "rollback",
-            "recipient_set_sha256": _digest(ids[:10]),
+        "recipient_set_sha256": _digest(ids[:10]),
     }, headers=_headers(admin_init_data, key="atomic-rollback"))
     assert good.status_code == 202 and good.json()["recipient_count"] == 10
 
@@ -524,6 +524,9 @@ async def test_pg_confirmed_recipient_set_change_rolls_back(
     if change == "empty":
         assert fresh["recipient_set_sha256"] == _digest([])
         assert response.status_code == 422
+        async with factory() as session:
+            for table in (MessageCampaign, CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
+                assert await session.scalar(select(func.count()).select_from(table)) == 0
         return
     assert response.status_code == 202, response.text
     cid = response.json()["id"]

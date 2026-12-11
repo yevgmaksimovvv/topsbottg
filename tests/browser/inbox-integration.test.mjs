@@ -248,7 +248,10 @@ async function withBackend(run) {
         };
         db.campaigns.unshift(item);
         db.campaignKeys.set(key, { payload: body, item });
-        if (db.createWait) await new Promise((done) => { db.releaseCreate = done; });
+        if (db.createWait) await new Promise((done) => {
+          db.releaseCreate = done;
+          db.createWaitReached?.();
+        });
         if (db.createFailureAfterCommit) {
           db.createFailureAfterCommit = false;
           return route.abort("failed");
@@ -1108,6 +1111,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     await page.locator("#campaign-compose-error").getByText(/не удалось|Ошибка|недоступен|Failed to fetch|fetch/i).waitFor();
     assert.equal(await page.locator("#campaign-preview").isVisible(), true);
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
+    db.users[2].study_group = { id: 9, code: "Г-9" };
     await page.locator("#campaign-confirm-button").click();
     await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
     const posts = db.requests.filter((request) => request.method === "POST" &&
@@ -1116,6 +1120,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     assert.ok(posts[0].key && posts[0].key === posts[1].key);
     assert.equal(posts[0].body, posts[1].body);
     assert.equal(db.campaigns.length, 1);
+    assert.deepEqual(db.campaigns[0].recipients.map((r) => r.user_id), [1]);
 
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-campaign-new").click();
@@ -1277,6 +1282,40 @@ test("Changed campaign recipients require a new explicit confirmation", async ()
     assert.equal(posts().length, 2);
     assert.notEqual(posts()[0].key, posts()[1].key);
     assert.deepEqual(db.campaigns[0].recipients.map((r) => r.user_id), [2]);
+    assert.deepEqual(errors, []);
+  });
+});
+
+
+
+test("A late campaign creation response cannot navigate away from the new inbox screen", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page, errors } = await createPage(123, 390);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-campaign-new").click();
+    await page.locator('[data-campaign-group="9"]').check();
+    await page.locator("#campaign-text").fill("Confirmed before navigation");
+    await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview").waitFor({ state: "visible" });
+
+    db.createWait = true;
+    const committed = new Promise((done) => { db.createWaitReached = done; });
+    await page.locator("#campaign-confirm-button").click();
+    await committed;
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-new").click();
+    await page.locator("#inbox-new-screen").waitFor({ state: "visible" });
+
+    db.releaseCreate();
+    await page.waitForFunction(() => !document.getElementById("campaign-preview-button").disabled);
+    assert.equal(await page.locator("#inbox-new-screen").isVisible(), true);
+    assert.equal(await page.locator("#inbox-campaign-history-screen").isVisible(), false);
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-campaign-new").click();
+    assert.equal(await page.locator("#campaign-text").inputValue(), "");
+    assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), false);
+    assert.equal(await page.locator("#campaign-preview").isVisible(), false);
+    assert.equal(db.campaigns.length, 1);
     assert.deepEqual(errors, []);
   });
 });

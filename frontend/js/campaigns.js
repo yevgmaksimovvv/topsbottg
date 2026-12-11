@@ -354,18 +354,27 @@ async function confirmCampaign() {
   let refresh = false;
   try {
     const created = await campaign.client.campaignCreate(submission);
-    if (!sameDraft() || !sameScreen()) {
-      // Preserve the pending request for a safe replay if the composer was left.
-      setToast("Кампания #" + created.id + " создана.", "success");
-      return;
-    }
+    if (!sameDraft()) return;
     campaign.userIds.clear();
     campaign.groupIds.clear();
     campaign.text = "";
     campaign.preview = null;
     campaign.submission = null;
     campaign.version++;
+    // The completed draft can be cleared, but a late response must not navigate.
+    if (!sameScreen()) {
+      if (campaign.screen === "compose") {
+        el("campaign-text").value = "";
+        renderGroups();
+        renderUsers();
+        renderPreview();
+      }
+      message("campaign-send-status", "");
+      setToast("Кампания #" + created.id + " создана.", "success");
+      return;
+    }
     el("campaign-text").value = "";
+    message("campaign-send-status", "");
     openCampaignHistory(campaign.client, campaign.onAuthError);
     message("campaign-history-status", "Кампания #" + created.id +
       " поставлена в очередь для " + created.recipient_count + " получателей.");
