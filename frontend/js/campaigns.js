@@ -17,6 +17,8 @@ const campaign = {
   client: null,
   onAuthError: null,
   screen: null,
+  screenGeneration: 0,
+  recipientsChanged: false,
   userIds: new Set(),
   groupIds: new Set(),
   names: new Map(),
@@ -66,6 +68,8 @@ const failure = (error, target) => {
   message(target, error?.message || "Сервер временно недоступен. Повторите запрос.");
   return false;
 };
+const validDigest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const changedMessage = "Состав получателей изменился. Проверьте список заново";
 const criteria = () => ({
   user_ids: [...campaign.userIds].sort((a, b) => a - b),
   study_group_ids: [...campaign.groupIds].sort((a, b) => a - b),
@@ -93,6 +97,9 @@ function abortRequests() {
 function invalidatePreview() {
   campaign.version++;
   campaign.previewController?.abort();
+  campaign.previewController = null;
+  campaign.previewBusy = false;
+  campaign.recipientsChanged = false;
   campaign.preview = null;
   campaign.submission = null;
   setHidden("campaign-preview", true);
@@ -104,13 +111,14 @@ function invalidatePreview() {
 function updateSubmit() {
   const preview = el("campaign-preview-button");
   const confirm = el("campaign-confirm-button");
-  if (preview) preview.disabled = campaign.previewBusy || campaign.sending;
+  if (preview) preview.disabled = campaign.previewBusy || campaign.sending || Boolean(campaign.submission);
   if (confirm) confirm.disabled = campaign.sending || !campaign.preview ||
+    campaign.previewBusy || !validDigest(campaign.preview.recipient_set_sha256) ||
     campaign.preview.version !== campaign.version || campaign.preview.recipient_count === 0;
   for (const field of el("inbox-campaign-compose-screen")?.querySelectorAll(
-    'input, select, textarea') || []) field.disabled = campaign.sending;
+    'input, select, textarea') || []) field.disabled = campaign.sending || Boolean(campaign.submission);
   if (el("campaign-more-users")) el("campaign-more-users").disabled =
-    campaign.sending || campaign.userBusy;
+    campaign.sending || Boolean(campaign.submission) || campaign.userBusy;
   const count = campaign.userIds.size;
   const groups = campaign.groupIds.size;
   message("campaign-selection", "Выбрано вручную: " + count + " · Групп: " + groups +
@@ -210,7 +218,8 @@ export function campaignsActive() {
 
 export function leaveCampaignScreens() {
   if (!campaign.screen) return;
-  if (campaign.screen === "compose") {
+  campaign.screenGeneration++;
+  if (campaign.screen === "compose" && !campaign.submission) {
     campaign.preview = null;
     setHidden("campaign-preview", true);
   }
@@ -237,6 +246,7 @@ export function openCampaignCompose(client, onAuthError) {
   if (campaign.preview) renderPreview();
   updateSubmit();
   void loadUsers(true);
+  if (campaign.recipientsChanged) void previewCampaign();
 }
 
 export function openCampaignHistory(client, onAuthError) {
@@ -264,7 +274,8 @@ function renderPreview() {
 }
 
 async function previewCampaign() {
-  if (!campaign.client || campaign.previewBusy || campaign.sending) return;
+  if (campaign.screen !== "compose" || !campaign.client || campaign.previewBusy ||
+      campaign.sending || campaign.submission) return;
   const text = campaign.text;
   const selected = criteria();
   if (!text.trim() || text.length > 4096) {
@@ -280,78 +291,121 @@ async function previewCampaign() {
   campaign.previewController?.abort();
   campaign.previewController = controller;
   campaign.previewBusy = true;
-  message("campaign-compose-error", "");
+  campaign.preview = null;
+  setHidden("campaign-preview", true);
+  message("campaign-compose-error", campaign.recipientsChanged ? changedMessage : "");
   message("campaign-send-status", "Проверяем адресатов…");
   updateSubmit();
   try {
     const result = await campaign.client.campaignPreview(selected, { signal: controller.signal });
     if (campaign.screen !== "compose" || generation !== campaign.version ||
         controller.signal.aborted) return;
+    if (!validDigest(result.recipient_set_sha256)) {
+      throw new Error("Сервер не подтвердил состав получателей. Повторите проверку.");
+    }
     campaign.preview = { ...result, version: generation };
     if (!result.recipient_count) {
-      message("campaign-compose-error", "По выбранным критериям нет зарегистрированных адресатов.");
+      message("campaign-compose-error", (campaign.recipientsChanged ? changedMessage + ". " : "") +
+        "По выбранным критериям нет зарегистрированных адресатов.");
     }
     message("campaign-send-status", "");
     renderPreview();
   } catch (error) {
-    if (generation === campaign.version) {
+    if (generation === campaign.version && campaign.screen === "compose" &&
+        campaign.previewController === controller && !controller.signal.aborted) {
       campaign.preview = null;
       failure(error, "campaign-compose-error");
+      message("campaign-send-status", "");
     }
   } finally {
-    if (campaign.previewController === controller) campaign.previewController = null;
-    campaign.previewBusy = false;
-    updateSubmit();
+    if (campaign.previewController === controller) {
+      campaign.previewController = null;
+      campaign.previewBusy = false;
+      updateSubmit();
+    }
   }
 }
 
 async function confirmCampaign() {
-  if (campaign.sending || !campaign.preview ||
+  if (campaign.screen !== "compose" || campaign.sending || campaign.previewBusy ||
+      !campaign.preview || !validDigest(campaign.preview.recipient_set_sha256) ||
       campaign.preview.version !== campaign.version ||
       campaign.preview.recipient_count === 0) return;
-  const selected = criteria();
-  const text = campaign.text;
   const generation = campaign.version;
-  if (!campaign.submission || campaign.submission.version !== generation)
-    campaign.submission = {
-      ...selected, text, version: generation, idempotency_key: identityKey(),
-    };
+  const screenGeneration = campaign.screenGeneration;
+  if (!campaign.submission) {
+    const selected = criteria();
+    campaign.submission = Object.freeze({
+      user_ids: Object.freeze(selected.user_ids),
+      study_group_ids: Object.freeze(selected.study_group_ids),
+      text: campaign.text, version: generation, idempotency_key: identityKey(),
+      recipient_set_sha256: campaign.preview.recipient_set_sha256,
+    });
+  }
   const submission = campaign.submission;
+  const sameDraft = () => campaign.submission === submission && campaign.version === generation;
+  const sameScreen = () => campaign.screen === "compose" &&
+    campaign.screenGeneration === screenGeneration;
   campaign.sending = true;
+  campaign.recipientsChanged = false;
   message("campaign-compose-error", "");
   message("campaign-send-status", "Создаём кампанию…");
   updateSubmit();
+  let refresh = false;
   try {
     const created = await campaign.client.campaignCreate(submission);
-    if (generation !== campaign.version) {
-      setToast("Кампания #" + created.id + " создана.", "success");
-      return;
-    }
+    if (!sameDraft()) return;
     campaign.userIds.clear();
     campaign.groupIds.clear();
     campaign.text = "";
     campaign.preview = null;
     campaign.submission = null;
     campaign.version++;
-    message("campaign-send-status", "Кампания #" + created.id + " создана. Адресатов: " +
-      created.recipient_count + ".");
-    el("campaign-text").value = "";
-    if (campaign.screen === "compose") {
-      openCampaignHistory(campaign.client, campaign.onAuthError);
-      message("campaign-history-status", "Кампания #" + created.id +
-        " поставлена в очередь для " + created.recipient_count + " получателей.");
-    } else {
-      setToast("Кампания #" + created.id + " создана для " +
-        created.recipient_count + " адресатов.", "success");
+    // The completed draft can be cleared, but a late response must not navigate.
+    if (!sameScreen()) {
+      if (campaign.screen === "compose") {
+        el("campaign-text").value = "";
+        renderGroups();
+        renderUsers();
+        renderPreview();
+      }
+      message("campaign-send-status", "");
+      setToast("Кампания #" + created.id + " создана.", "success");
+      return;
     }
+    el("campaign-text").value = "";
+    message("campaign-send-status", "");
+    openCampaignHistory(campaign.client, campaign.onAuthError);
+    message("campaign-history-status", "Кампания #" + created.id +
+      " поставлена в очередь для " + created.recipient_count + " получателей.");
   } catch (error) {
-    if (generation === campaign.version) {
-      if (!failure(error, "campaign-compose-error") && campaign.screen !== "compose")
-        setToast("Не удалось подтвердить кампанию. Выбор и ключ повтора сохранены.", "warning");
+    if (error?.status === 401 || error?.status === 403) {
+      failure(error, "campaign-compose-error");
+    } else if (sameDraft() && error?.status === 409 &&
+        error.conflictType === "campaign_recipient_set_changed") {
+      invalidatePreview();
+      campaign.recipientsChanged = true;
+      if (campaign.screen === "compose") {
+        message("campaign-compose-error", changedMessage);
+        refresh = true;
+      } else {
+        setToast(changedMessage, "warning");
+      }
+    } else if (sameDraft() && sameScreen()) {
+      if (error?.status === 409 || error?.status === 422) {
+        campaign.submission = null;
+        campaign.preview = null;
+        setHidden("campaign-preview", true);
+      }
+      failure(error, "campaign-compose-error");
+      message("campaign-send-status", "");
+    } else {
+      setToast("Не удалось подтвердить кампанию. Выбор и ключ повтора сохранены.", "warning");
     }
   } finally {
     campaign.sending = false;
     updateSubmit();
+    if (refresh) void previewCampaign();
   }
 }
 

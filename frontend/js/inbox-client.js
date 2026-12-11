@@ -63,11 +63,11 @@ export function createInboxApiClient(request) {
         body: JSON.stringify({ user_ids, study_group_ids }),
       });
     },
-    campaignCreate({ user_ids, study_group_ids, text, idempotency_key }) {
+    campaignCreate({ user_ids, study_group_ids, text, recipient_set_sha256, idempotency_key }) {
       return request("/admin/message-campaigns", {
         method: "POST",
         headers: { "Idempotency-Key": idempotency_key },
-        body: JSON.stringify({ user_ids, study_group_ids, text }),
+        body: JSON.stringify({ user_ids, study_group_ids, text, recipient_set_sha256 }),
       });
     },
     campaignList({ cursor = null, limit = 50, signal } = {}) {

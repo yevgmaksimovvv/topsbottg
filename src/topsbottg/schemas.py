@@ -163,6 +163,14 @@ class CampaignRecipientsIn(BaseModel):
 
 class CampaignCreateIn(CampaignRecipientsIn):
     text: str = Field(min_length=1, max_length=4096)
+    recipient_set_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", strict=True)
+
+    @field_validator("recipient_set_sha256", mode="before")
+    @classmethod
+    def _recipient_digest(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("recipient_set_sha256 must be a SHA-256 hex string")
+        return value
 
     @field_validator("text")
     @classmethod
@@ -179,6 +187,7 @@ class CampaignPreviewRecipientOut(BaseModel):
 
 
 class CampaignPreviewOut(BaseModel):
+    recipient_set_sha256: str
     recipient_count: int
     recipients: list[CampaignPreviewRecipientOut]
 
