@@ -1,0 +1,4 @@
+Source: https://github.com/openai/skills/tree/49f948faa9258a0c61caceaf225e179651397431/skills/.curated/gh-fix-ci
+Upstream revision: 49f948faa9258a0c61caceaf225e179651397431
+Apache License 2.0 (see LICENSE.txt).
+Modified for TOPSBOT: Russian project-specific instructions; removed generic tooling requirements, scripts and unused references; aligned with existing CI, connector permissions and safety boundaries.
