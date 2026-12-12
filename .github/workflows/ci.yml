@@ -30,6 +30,8 @@ jobs:
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.browser == 'true' }}
       migrations: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.migrations == 'true' }}
       package: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.package == 'true' }}
+      deployment_filter: ${{ steps.filter.outputs.deployment }}
+      deployment: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.deployment == 'true' }}
     steps:
       - name: Check out repository for push diff
         if: github.event_name != 'workflow_dispatch'
@@ -375,6 +377,9 @@ jobs:
           RESULT_MIGRATIONS: ${{ needs.migrations.result }}
           RUN_PACKAGE: ${{ needs.changes.outputs.package }}
           RESULT_PACKAGE: ${{ needs.package.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEPLOYMENT_FILTER: ${{ needs.changes.outputs.deployment_filter }}
+          DEPLOYMENT_OUTPUT: ${{ needs.changes.outputs.deployment }}
         run: node scripts/ci/check-results.mjs
 
   deploy:
@@ -388,12 +393,7 @@ jobs:
         (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
         github.ref == 'refs/heads/main' &&
         (github.event_name == 'workflow_dispatch' ||
-         needs.changes.outputs.lint == 'true' ||
-         needs.changes.outputs.python == 'true' ||
-         needs.changes.outputs.postgres == 'true' ||
-         needs.changes.outputs.browser == 'true' ||
-         needs.changes.outputs.migrations == 'true' ||
-         needs.changes.outputs.package == 'true')
+         needs.changes.outputs.deployment == 'true')
       }}
     runs-on: ubuntu-latest
     environment: production

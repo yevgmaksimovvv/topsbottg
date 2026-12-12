@@ -71,3 +71,12 @@ unclassified:
   - '!package.json'
   - '!package-lock.json'
   - '!AGENTS.md'
+deployment:
+  - '**'
+  - '!.agents/**'
+  - '!AGENTS.md'
+  - '!docs/**'
+  - '!**/*.md'
+  - '!tests/**'
+  - '!.github/**'
+  - '!scripts/ci/**'
