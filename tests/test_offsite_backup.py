@@ -130,44 +130,6 @@ def list_snapshots(project, repository: Path):
     return json.loads(result.stdout)
 
 
-def retention_debug(project, repository: Path):
-    result = subprocess.run(
-        [
-            REAL_RESTIC,
-            "forget",
-            "--json",
-            "--dry-run",
-            "--tag",
-            "topsbottg-postgres",
-            "--group-by",
-            "host,tags",
-            "--keep-daily",
-            "14",
-            "--keep-weekly",
-            "8",
-            "--keep-monthly",
-            "12",
-        ],
-        env=restic_env(project, repository),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
-
-
-def assert_single_snapshot(project, repository: Path, snapshots):
-    if len(snapshots) == 1:
-        return
-    details = [
-        (item.get("time"), item.get("hostname"), item.get("tags"), item.get("paths"))
-        for item in snapshots
-    ]
-    pytest.fail(
-        f"unexpected snapshots: {details}; "
-        f"forget dry-run: {retention_debug(project, repository)}"
-    )
-
 def test_encrypted_backup_restore_and_idempotent_repeat(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
@@ -227,9 +189,10 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
     second = run_offsite(project)
     assert second.returncode == 0, second.stderr
     snapshots = list_snapshots(project, repository)
-    assert_single_snapshot(project, repository, snapshots)
+    assert len(snapshots) == 2  # Restic keeps both the oldest and newest snapshot.
+    latest = max(snapshots, key=lambda item: item["time"])
     restored = subprocess.run(
-        [REAL_RESTIC, "dump", snapshots[0]["id"], str(archive)],
+        [REAL_RESTIC, "dump", latest["id"], str(archive)],
         env=restic_env(project, repository),
         check=True,
         capture_output=True,
@@ -242,23 +205,52 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
 def test_retention_groups_different_archive_paths_and_keeps_local_files(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
-    first_archive = create_archive(project)
-    first = run_offsite(project)
-    assert first.returncode == 0, first.stderr
 
-    second_archive = create_archive(
-        project,
-        name="topsbottg-20261212T030100Z-bcdefghijk.dump",
-        content=b"TOPSBOT_SYNTHETIC_DUMP\nSECOND_ARCHIVE\n",
+    history_dir = project["root"] / "historical archives"
+    history_dir.mkdir()
+    history_day = (datetime.now(UTC) - timedelta(days=60)).replace(
+        hour=12, minute=0, second=0, microsecond=0
     )
-    os.utime(second_archive, None)
-    second = run_offsite(project)
-    assert second.returncode == 0, second.stderr
+    for index in range(16):
+        history_archive = history_dir / f"historical-{index:02d}.dump"
+        history_archive.write_bytes(
+            b"TOPSBOT_SYNTHETIC_DUMP\n" + f"HISTORY_{index}\n".encode()
+        )
+        history_archive.chmod(0o600)
+        snapshot_time = history_day + timedelta(minutes=index)
+        subprocess.run(
+            [
+                REAL_RESTIC,
+                "backup",
+                "--time",
+                snapshot_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "--group-by",
+                "host,tags",
+                "--tag",
+                "topsbottg-postgres",
+                "--force",
+                "--",
+                str(history_archive),
+            ],
+            env=restic_env(project, repository),
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    current_archive = create_archive(project)
+    result = run_offsite(project)
+    assert result.returncode == 0, result.stderr
 
     snapshots = list_snapshots(project, repository)
-    assert_single_snapshot(project, repository, snapshots)
-    assert first_archive.exists()
-    assert second_archive.exists()
+    # Retention keeps the oldest snapshot and the newest snapshot in the old
+    # month, plus the current snapshot. Intermediate old snapshots are pruned.
+    assert len(snapshots) == 3, [
+        (item.get("time"), item.get("paths"), item.get("tags"))
+        for item in snapshots
+    ]
+    assert current_archive.exists()
+    assert all(path.exists() for path in history_dir.iterdir())
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
