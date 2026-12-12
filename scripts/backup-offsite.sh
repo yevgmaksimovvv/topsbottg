@@ -329,6 +329,10 @@ archive_sha_after="$(sha256sum -- "$archive" | awk '{print $1}')" \
 [[ "$archive_sha_after" == "$archive_sha" ]] \
   || fail "The local archive content changed while it was being copied."
 
+# The remote upload and source verification are complete; local retention may resume.
+flock -u 9 || fail "Unable to release shared backup lock."
+exec 9>&-
+
 if ! restic_run forget --tag topsbottg-postgres --group-by host,tags \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
   fail "The archive is verified, but offsite retention forget failed."

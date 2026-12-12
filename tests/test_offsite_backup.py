@@ -254,6 +254,30 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
+def test_shared_backup_lock_is_released_before_remote_retention(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    wrapper = project["bin_dir"] / "restic"
+    wrapper.write_text(
+        """#!/usr/bin/env bash
+set -eu
+if [[ "${1:-}" == "forget" ]]; then
+  flock -n "$BACKUP_DIR/.backup.lock" -c true
+fi
+exec "$REAL_RESTIC" "$@"
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    result = run_offsite(project, REAL_RESTIC=REAL_RESTIC)
+    assert result.returncode == 0, result.stderr
+    assert "Offsite backup created:" in result.stdout
+    assert archive.exists()
+
+
+@pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
 def test_wrong_repository_password_fails_without_removing_local_archive(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
