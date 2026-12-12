@@ -192,7 +192,7 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
     assert len(snapshots) == 2  # Restic keeps both the oldest and newest snapshot.
     latest = max(snapshots, key=lambda item: item["time"])
     restored = subprocess.run(
-        [REAL_RESTIC, "dump", latest["id"], str(archive)],
+        [REAL_RESTIC, "dump", latest["id"], str(project["backup_dir"] / ".offsite-staging" / archive.name)],
         env=restic_env(project, repository),
         check=True,
         capture_output=True,
@@ -254,7 +254,7 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
-def test_shared_backup_lock_is_released_before_remote_retention(project):
+def test_staged_hard_link_allows_local_retention_during_remote_upload(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
     archive = create_archive(project)
@@ -262,6 +262,13 @@ def test_shared_backup_lock_is_released_before_remote_retention(project):
     wrapper.write_text(
         """#!/usr/bin/env bash
 set -eu
+if [[ "${1:-}" == "backup" ]]; then
+  staged="$BACKUP_DIR/.offsite-staging/$EXPECTED_ARCHIVE_NAME"
+  [[ -f "$staged" && ! -L "$staged" ]]
+  [[ "$(stat -c '%i' -- "$staged")" == "$(stat -c '%i' -- "$BACKUP_DIR/$EXPECTED_ARCHIVE_NAME")" ]]
+  flock -n "$BACKUP_DIR/.backup.lock" -c true
+  rm -- "$BACKUP_DIR/$EXPECTED_ARCHIVE_NAME"
+fi
 if [[ "${1:-}" == "forget" ]]; then
   flock -n "$BACKUP_DIR/.backup.lock" -c true
 fi
@@ -271,10 +278,15 @@ exec "$REAL_RESTIC" "$@"
     )
     wrapper.chmod(0o755)
 
-    result = run_offsite(project, REAL_RESTIC=REAL_RESTIC)
+    result = run_offsite(
+        project,
+        REAL_RESTIC=REAL_RESTIC,
+        EXPECTED_ARCHIVE_NAME=archive.name,
+    )
     assert result.returncode == 0, result.stderr
     assert "Offsite backup created:" in result.stdout
-    assert archive.exists()
+    assert not archive.exists()  # Simulated local retention after the inode was pinned.
+    assert not (project["backup_dir"] / ".offsite-staging" / archive.name).exists()
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")

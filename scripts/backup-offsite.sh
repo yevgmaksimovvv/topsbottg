@@ -144,9 +144,13 @@ chmod 600 -- "$offsite_lock" || fail "Unable to secure offsite lock."
 flock -w "$OFFSITE_TIMEOUT_SECONDS" 8 || fail "Another offsite operation is active or its lock is unavailable."
 
 snapshots_file=""
+spool_archive=""
 cleanup() {
   if [[ -n "$snapshots_file" ]]; then
     rm -f -- "$snapshots_file"
+  fi
+  if [[ -n "$spool_archive" ]]; then
+    rm -f -- "$spool_archive"
   fi
 }
 trap cleanup EXIT
@@ -250,8 +254,36 @@ archive_sha="$(sha256sum -- "$archive" | awk '{print $1}')" \
   || fail "Unable to calculate local archive SHA-256."
 [[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]] || fail "Unable to calculate local archive SHA-256."
 
+# Pin the selected inode so local retention can resume before the network transfer.
+spool_dir="$BACKUP_DIR/.offsite-staging"
+[[ ! -L "$spool_dir" ]] || fail "Invalid offsite staging directory."
+mkdir -p -m 700 -- "$spool_dir" || fail "Unable to create offsite staging directory."
+chmod 700 -- "$spool_dir" || fail "Unable to secure offsite staging directory."
+[[ "$(stat -c '%u' -- "$spool_dir" 2>/dev/null)" == "$EUID" ]] \
+  || fail "Offsite staging directory must be owned by the service user."
+[[ "$(stat -c '%a' -- "$spool_dir" 2>/dev/null)" == "700" ]] \
+  || fail "Offsite staging directory must have mode 0700."
+find "$spool_dir" -mindepth 1 -maxdepth 1 -type f -name 'topsbottg-*.dump' -delete \
+  || fail "Unable to clean stale offsite staging files."
+spool_archive="$spool_dir/${archive##*/}"
+[[ ! -L "$spool_archive" ]] || fail "Invalid offsite staging archive."
+ln -fT -- "$archive" "$spool_archive" || fail "Unable to pin the local archive for offsite transfer."
+[[ -f "$spool_archive" && ! -L "$spool_archive" ]] \
+  || fail "Offsite staging archive is missing or invalid."
+spool_identity="$(stat -c '%s:%Y:%i' -- "$spool_archive")" \
+  || fail "Unable to read staged archive metadata."
+[[ "$spool_identity" == "$archive_identity" ]] \
+  || fail "The local archive changed while it was being staged."
+spool_sha="$(sha256sum -- "$spool_archive" | awk '{print $1}')" \
+  || fail "Unable to calculate staged archive SHA-256."
+[[ "$spool_sha" == "$archive_sha" ]] \
+  || fail "The staged archive does not match the selected local archive."
+
+flock -u 9 || fail "Unable to release shared backup lock."
+exec 9>&-
+
 snapshot_ids_for_path() {
-  python3 - "$snapshots_file" "$archive" <<'PY'
+  python3 - "$snapshots_file" "$spool_archive" <<'PY'
 import json
 import sys
 from datetime import datetime
@@ -295,7 +327,7 @@ snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect offsit
 snapshot_id=""
 while IFS= read -r candidate; do
   [[ -n "$candidate" ]] || continue
-  if verify_snapshot "$candidate" "$archive" "$archive_sha"; then
+  if verify_snapshot "$candidate" "$spool_archive" "$spool_sha"; then
     snapshot_id="$candidate"
     break
   fi
@@ -305,7 +337,7 @@ backup_state="created"
 if [[ -n "$snapshot_id" ]]; then
   backup_state="already verified"
 else
-  if ! restic_run backup --group-by host,tags --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
+  if ! restic_run backup --group-by host,tags --tag topsbottg-postgres --force -- "$spool_archive" >/dev/null 2>&1; then
     fail "restic backup failed (network, repository or credentials error)."
   fi
   if ! fetch_snapshots; then
@@ -314,7 +346,7 @@ else
   snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect the uploaded snapshot metadata."
   while IFS= read -r candidate; do
     [[ -n "$candidate" ]] || continue
-    if verify_snapshot "$candidate" "$archive" "$archive_sha"; then
+    if verify_snapshot "$candidate" "$spool_archive" "$spool_sha"; then
       snapshot_id="$candidate"
       break
     fi
@@ -322,16 +354,12 @@ else
   [[ -n "$snapshot_id" ]] || fail "Uploaded snapshot does not restore to the source archive SHA-256."
 fi
 
-[[ "$(stat -c '%s:%Y:%i' -- "$archive" 2>/dev/null)" == "$archive_identity" ]] \
-  || fail "The local archive changed while it was being copied."
-archive_sha_after="$(sha256sum -- "$archive" | awk '{print $1}')" \
-  || fail "Unable to recheck local archive SHA-256."
-[[ "$archive_sha_after" == "$archive_sha" ]] \
-  || fail "The local archive content changed while it was being copied."
-
-# The remote upload and source verification are complete; local retention may resume.
-flock -u 9 || fail "Unable to release shared backup lock."
-exec 9>&-
+[[ "$(stat -c '%s:%Y:%i' -- "$spool_archive" 2>/dev/null)" == "$spool_identity" ]] \
+  || fail "The staged archive changed while it was being copied."
+spool_sha_after="$(sha256sum -- "$spool_archive" | awk '{print $1}')" \
+  || fail "Unable to recheck staged archive SHA-256."
+[[ "$spool_sha_after" == "$spool_sha" ]] \
+  || fail "The staged archive content changed while it was being copied."
 
 if ! restic_run forget --tag topsbottg-postgres --group-by host,tags \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
