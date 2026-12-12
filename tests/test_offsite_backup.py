@@ -130,6 +130,32 @@ def list_snapshots(project, repository: Path):
     return json.loads(result.stdout)
 
 
+def retention_debug(project, repository: Path):
+    result = subprocess.run(
+        [
+            REAL_RESTIC,
+            "forget",
+            "--json",
+            "--dry-run",
+            "--tag",
+            "topsbottg-postgres",
+            "--group-by",
+            "host,tags",
+            "--keep-daily",
+            "14",
+            "--keep-weekly",
+            "8",
+            "--keep-monthly",
+            "12",
+        ],
+        env=restic_env(project, repository),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+
 def test_encrypted_backup_restore_and_idempotent_repeat(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
@@ -189,7 +215,8 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
     second = run_offsite(project)
     assert second.returncode == 0, second.stderr
     snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 1, [(item["time"], item.get("tags"), item.get("paths")) for item in snapshots]
+    if len(snapshots) != 1:
+        pytest.fail(f"unexpected snapshots: {[(item['time'], item.get('hostname'), item.get('tags'), item.get('paths')) for item in snapshots]}; forget dry-run: {retention_debug(project, repository)}")
     restored = subprocess.run(
         [REAL_RESTIC, "dump", snapshots[0]["id"], str(archive)],
         env=restic_env(project, repository),
