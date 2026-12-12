@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly TOPSBOT PostgreSQL backup freshness check
+
+[Timer]
+OnCalendar=*-*-* *:15:00 UTC
+Persistent=true
+Unit=topsbottg-backup-check.service
+
+[Install]
+WantedBy=timers.target
