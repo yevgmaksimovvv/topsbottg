@@ -81,6 +81,9 @@ const cases = [
   { files: ["scripts/deploy.sh"], expected: ["lint", "package"], deployment: true },
   { files: ["uv.lock"], expected: suites, deployment: true },
   { files: ["package.json"], expected: suites, deployment: true },
+  { files: ["pyproject.toml"], expected: suites, deployment: true },
+  { files: ["Dockerfile"], expected: ["package"], deployment: true },
+  { files: ["docker-compose.yml"], expected: ["package"], deployment: true },
   { files: ["new-component/handler.ts"], expected: suites, deployment: true },
   { files: [".env.example"], expected: suites, deployment: true },
 ];

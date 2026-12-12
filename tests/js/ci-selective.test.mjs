@@ -112,6 +112,7 @@ test("deploy gate evaluates the workflow's actual expression and rejects unsafe 
   assert.match(workflow, /deployment_filter: \$\{\{ steps\.filter\.outputs\.deployment \}\}/u);
   assert.match(workflow, /deployment: \$\{\{ github\.event_name == 'workflow_dispatch' \|\| steps\.filter\.outputs\.deployment == 'true' \}\}/u);
   assert.match(workflow, /DEPLOYMENT_FILTER: \$\{\{ needs\.changes\.outputs\.deployment_filter \}\}/u);
+  assert.match(workflow, /DEPLOYMENT_OUTPUT: \$\{\{ needs\.changes\.outputs\.deployment \}\}/u);
 
   const match = /^\s{2}deploy:\r?\n[\s\S]*?^\s{4}if: >-\r?\n([\s\S]*?)^\s{4}runs-on:/mu.exec(workflow);
   assert.ok(match, "Deploy job must expose a block-scalar if condition");
@@ -135,6 +136,7 @@ test("deploy gate evaluates the workflow's actual expression and rejects unsafe 
     { name: "runtime push to main", input: base, expected: true },
     { name: "documentation-only push", input: { ...base, deployment: "false" }, expected: false },
     { name: "manual release on main", input: { ...base, eventName: "workflow_dispatch", deployment: "true" }, expected: true },
+    { name: "manual release on non-main", input: { ...base, eventName: "workflow_dispatch", ref: "refs/heads/feature", deployment: "true" }, expected: false },
     { name: "pull request", input: { ...base, eventName: "pull_request" }, expected: false },
     { name: "push to non-main", input: { ...base, ref: "refs/heads/feature" }, expected: false },
     { name: "failed checks", input: { ...base, checks: "failure" }, expected: false },
