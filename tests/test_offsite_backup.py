@@ -189,7 +189,7 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
     second = run_offsite(project)
     assert second.returncode == 0, second.stderr
     snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 1
+    assert len(snapshots) == 1, [(item["time"], item.get("tags"), item.get("paths")) for item in snapshots]
     restored = subprocess.run(
         [REAL_RESTIC, "dump", snapshots[0]["id"], str(archive)],
         env=restic_env(project, repository),
@@ -218,7 +218,7 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
     assert second.returncode == 0, second.stderr
 
     snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 1
+    assert len(snapshots) == 1, [(item["time"], item.get("tags"), item.get("paths")) for item in snapshots]
     assert first_archive.exists()
     assert second_archive.exists()
 
@@ -320,7 +320,7 @@ def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
     init_repository(project, repository)
     archive = create_archive(project)
     snapshot_time = datetime.now(UTC) - timedelta(hours=27)
-    old_time = snapshot_time.isoformat()
+    old_time = snapshot_time.strftime("%Y-%m-%d %H:%M:%S")
     old_mtime = snapshot_time.timestamp() - 1
     os.utime(archive, (old_mtime, old_mtime))
     subprocess.run(

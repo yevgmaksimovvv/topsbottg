@@ -303,7 +303,7 @@ backup_state="created"
 if [[ -n "$snapshot_id" ]]; then
   backup_state="already verified"
 else
-  if ! restic_run backup --group-by "" --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
+  if ! restic_run backup --group-by tags --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
     fail "restic backup failed (network, repository or credentials error)."
   fi
   if ! fetch_snapshots; then
@@ -327,7 +327,7 @@ archive_sha_after="$(sha256sum -- "$archive" | awk '{print $1}')" \
 [[ "$archive_sha_after" == "$archive_sha" ]] \
   || fail "The local archive content changed while it was being copied."
 
-if ! restic_run forget --tag topsbottg-postgres --group-by "" \
+if ! restic_run forget --tag topsbottg-postgres --group-by tags \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
   fail "The archive is verified, but offsite retention forget failed."
 fi
