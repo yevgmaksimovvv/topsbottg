@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-fail() { printf 'Offsite backup failed: %s\n' "$*"; exit 1; }
+fail() { printf 'Offsite backup failed: %s\n' "$*" >&2; exit 1; }
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
@@ -139,7 +139,7 @@ offsite_lock="$OFFSITE_CONFIG_DIR/.backup-offsite.lock"
 [[ ! -L "$offsite_lock" ]] || fail "Invalid offsite lock file."
 exec 8>>"$offsite_lock" || fail "Unable to open offsite lock."
 chmod 600 -- "$offsite_lock" || fail "Unable to secure offsite lock."
-flock -w 30 8 || fail "Another offsite operation is active or its lock is unavailable."
+flock -w "$OFFSITE_TIMEOUT_SECONDS" 8 || fail "Another offsite operation is active or its lock is unavailable."
 
 snapshots_file=""
 cleanup() {
@@ -216,7 +216,7 @@ backup_lock="$BACKUP_DIR/.backup.lock"
 [[ ! -L "$backup_lock" ]] || fail "Invalid shared backup lock."
 exec 9>>"$backup_lock" || fail "Unable to open shared backup lock."
 chmod 600 -- "$backup_lock" || fail "Unable to secure shared backup lock."
-flock -w 30 9 || fail "A local backup is active or its lock is unavailable."
+flock -w "$OFFSITE_TIMEOUT_SECONDS" 9 || fail "A local backup is active or its lock is unavailable."
 
 archive_listing="$(
   LC_ALL=C find "$BACKUP_DIR" -maxdepth 1 -regextype posix-extended -type f \
@@ -303,7 +303,7 @@ backup_state="created"
 if [[ -n "$snapshot_id" ]]; then
   backup_state="already verified"
 else
-  if ! restic_run backup --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
+  if ! restic_run backup --group-by "" --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
     fail "restic backup failed (network, repository or credentials error)."
   fi
   if ! fetch_snapshots; then
@@ -327,7 +327,7 @@ archive_sha_after="$(sha256sum -- "$archive" | awk '{print $1}')" \
 [[ "$archive_sha_after" == "$archive_sha" ]] \
   || fail "The local archive content changed while it was being copied."
 
-if ! restic_run forget --tag topsbottg-postgres --group-by tags \
+if ! restic_run forget --tag topsbottg-postgres --group-by "" \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
   fail "The archive is verified, but offsite retention forget failed."
 fi

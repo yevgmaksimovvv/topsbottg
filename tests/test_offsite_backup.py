@@ -234,7 +234,7 @@ def test_wrong_repository_password_fails_without_removing_local_archive(project)
 
     result = run_offsite(project)
     assert result.returncode != 0
-    assert "repository password" in result.stderr or "repository" in result.stderr
+    assert "repository password" in result.stderr
     assert "wrong-password" not in result.stdout + result.stderr
     assert archive.exists()
 
@@ -319,7 +319,10 @@ def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
     archive = create_archive(project)
-    old_time = (datetime.now(UTC) - timedelta(hours=27)).isoformat()
+    snapshot_time = datetime.now(UTC) - timedelta(hours=27)
+    old_time = snapshot_time.isoformat()
+    old_mtime = snapshot_time.timestamp() - 1
+    os.utime(archive, (old_mtime, old_mtime))
     subprocess.run(
         [
             REAL_RESTIC,
