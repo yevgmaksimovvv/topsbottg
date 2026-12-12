@@ -434,6 +434,8 @@ sleep 5
     assert elapsed < 4
     assert archive.exists()
     assert not list(project["config_dir"].glob(".snapshots.*"))
+    staging_dir = project["backup_dir"] / ".offsite-staging"
+    assert not list(staging_dir.glob("topsbottg-*.dump"))
 
 
 def test_sftp_command_enforces_private_identity_and_host_verification(project):
