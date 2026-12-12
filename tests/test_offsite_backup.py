@@ -7,7 +7,7 @@ import shlex
 import shutil
 import subprocess
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -319,7 +319,7 @@ def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
     archive = create_archive(project)
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+    old_time = (datetime.now(UTC) - timedelta(hours=27)).isoformat()
     subprocess.run(
         [
             REAL_RESTIC,
