@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -311,6 +312,59 @@ def test_stale_local_archive_is_rejected(project):
     assert result.returncode != 0
     assert "older than 26 hours" in result.stderr
     assert archive.exists()
+
+
+@pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
+def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    old_time = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+    subprocess.run(
+        [
+            REAL_RESTIC,
+            "backup",
+            "--time",
+            old_time,
+            "--tag",
+            "topsbottg-postgres",
+            "--",
+            str(archive),
+        ],
+        env=restic_env(project, repository),
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    result = run_offsite(project, "--check")
+    assert result.returncode != 0
+    assert "stale or future snapshot" in result.stderr
+    assert archive.exists()
+
+
+@pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
+def test_timeout_stops_remote_operation_without_removing_local_archive(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    wrapper = project["bin_dir"] / "restic"
+    wrapper.write_text(
+        """#!/usr/bin/env bash
+set -eu
+sleep 5
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    started = time.monotonic()
+    result = run_offsite(project, OFFSITE_TIMEOUT_SECONDS="1")
+    elapsed = time.monotonic() - started
+    assert result.returncode != 0
+    assert elapsed < 4
+    assert archive.exists()
+    assert not list(project["config_dir"].glob(".snapshots.*"))
 
 
 def test_sftp_command_enforces_private_identity_and_host_verification(project):

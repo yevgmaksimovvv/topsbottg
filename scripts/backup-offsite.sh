@@ -248,10 +248,11 @@ archive_sha="$(sha256sum -- "$archive" | awk '{print $1}')" \
   || fail "Unable to calculate local archive SHA-256."
 [[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]] || fail "Unable to calculate local archive SHA-256."
 
-snapshot_id_for_path() {
+snapshot_ids_for_path() {
   python3 - "$snapshots_file" "$archive" <<'PY'
 import json
 import sys
+from datetime import datetime
 
 try:
     with open(sys.argv[1], encoding="utf-8") as source:
@@ -262,9 +263,14 @@ try:
         and sys.argv[2] in item.get("paths", [])
         and isinstance(item.get("id"), str)
     ]
-    matches.sort(key=lambda item: item.get("time", ""))
-    if matches:
-        print(matches[-1]["id"])
+    def snapshot_time(item):
+        try:
+            return datetime.fromisoformat(item["time"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, TypeError, ValueError):
+            return 0
+    matches.sort(key=snapshot_time, reverse=True)
+    for item in matches:
+        print(item["id"])
 except (OSError, ValueError, TypeError, json.JSONDecodeError):
     sys.exit(1)
 PY
@@ -283,10 +289,18 @@ verify_snapshot() {
 if ! fetch_snapshots; then
   fail "Unable to access the offsite repository (network, credentials or repository password)."
 fi
-snapshot_id="$(snapshot_id_for_path)" || fail "Unable to inspect offsite snapshot metadata."
+snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect offsite snapshot metadata."
+snapshot_id=""
+while IFS= read -r candidate; do
+  [[ -n "$candidate" ]] || continue
+  if verify_snapshot "$candidate" "$archive" "$archive_sha"; then
+    snapshot_id="$candidate"
+    break
+  fi
+done <<< "$snapshot_candidates"
 backup_state="created"
 
-if [[ -n "$snapshot_id" ]] && verify_snapshot "$snapshot_id" "$archive" "$archive_sha"; then
+if [[ -n "$snapshot_id" ]]; then
   backup_state="already verified"
 else
   if ! restic_run backup --tag topsbottg-postgres --force -- "$archive" >/dev/null 2>&1; then
@@ -295,10 +309,15 @@ else
   if ! fetch_snapshots; then
     fail "Upload returned success but the resulting snapshot could not be confirmed."
   fi
-  snapshot_id="$(snapshot_id_for_path)" || fail "Unable to inspect the uploaded snapshot metadata."
-  [[ -n "$snapshot_id" ]] || fail "Upload returned success but no matching snapshot exists."
-  verify_snapshot "$snapshot_id" "$archive" "$archive_sha" \
-    || fail "Uploaded snapshot does not restore to the source archive SHA-256."
+  snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect the uploaded snapshot metadata."
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    if verify_snapshot "$candidate" "$archive" "$archive_sha"; then
+      snapshot_id="$candidate"
+      break
+    fi
+  done <<< "$snapshot_candidates"
+  [[ -n "$snapshot_id" ]] || fail "Uploaded snapshot does not restore to the source archive SHA-256."
 fi
 
 [[ "$(stat -c '%s:%Y:%i' -- "$archive" 2>/dev/null)" == "$archive_identity" ]] \
