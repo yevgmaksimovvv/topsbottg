@@ -16,7 +16,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 | Обычные Python-тесты | `lint`, `python` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
 | `nginx/**`, `Dockerfile`, `docker-compose.yml` | `package` |
-| `.github/**`, `AGENTS.md`, зависимости, `scripts/ci/**`, нетекстовые файлы `.agents/**`, неизвестный не-Markdown путь вне известных групп | Все проверки |
+| `.github/**`, `AGENTS.md`, зависимости, `scripts/ci/**`, не-Markdown-файлы `.agents/**`, неизвестный не-Markdown путь вне известных групп | Все проверки |
 
 При изменении нескольких частей наборы объединяются. Например, изменение Python-сервиса запускает PostgreSQL-тесты даже без изменения схемы: поведение транзакций от схемы не зависит.
 
