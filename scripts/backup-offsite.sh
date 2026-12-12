@@ -117,6 +117,8 @@ PY
     -o PasswordAuthentication=no
     -o KbdInteractiveAuthentication=no
     -o ConnectTimeout=15
+    -o ServerAliveInterval=60
+    -o ServerAliveCountMax=5
   )
   if [[ -n "$SSH_PORT" ]]; then
     ssh_args+=(-p "$SSH_PORT")

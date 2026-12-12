@@ -49,7 +49,7 @@ docker exec topsbottg-restore-test psql -X -v ON_ERROR_STOP=1 -U restore_test -d
 
 Внешняя копия создаётся `./scripts/backup-offsite.sh`. Скрипт не запускает `pg_dump`: он выбирает самый свежий завершённый `topsbottg-*.dump`, удерживает отдельную блокировку внешнего копирования и общий `.backup.lock` до окончания чтения файла. Проверяются формат имени, размер, права 0600, возраст не более 26 часов и `pg_restore --list` через PostgreSQL 16. Локальный архив не удаляется.
 
-Для production используется отдельный SFTP-репозиторий restic. Скрипт не выполняет `restic init`: репозиторий должен быть создан вручную после согласования endpoint. Установите `restic`, `openssh-client`, `python3` и стандартные Linux-утилиты (`flock`, `timeout`, `sha256sum`). Конфигурация хранится у пользователя службы в закрытом каталоге:
+Для production используется отдельный SFTP-репозиторий restic. Скрипт не выполняет `restic init`: репозиторий должен быть создан вручную после согласования endpoint. Установите `restic`, `openssh-client`, `openssl`, `python3` и стандартные Linux-утилиты (`flock`, `timeout`, `sha256sum`). Конфигурация хранится у пользователя службы в закрытом каталоге:
 
 ```bash
 config_dir="$HOME/.config/topsbottg/offsite"
@@ -74,7 +74,7 @@ set -a
 . "$config_dir/config"
 set +a
 export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no backup-user@backup.example.net -s sftp" init
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" init
 ```
 
 Храните копию содержимого `restic-password` отдельно от VPS и отдельно от SFTP-доступа. Потеря пароля шифрования делает данные невосстановимыми. Не помещайте конфигурацию, пароль или SSH-ключ в Git, `.env`, unit-файлы или логи.
@@ -114,10 +114,10 @@ set -a
 . "$config_dir/config"
 set +a
 export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no backup-user@backup.example.net -s sftp" snapshots --tag topsbottg-postgres
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" snapshots --tag topsbottg-postgres
 restore_dir=/var/tmp/topsbottg-offsite-restore
 install -d -m 0700 "$restore_dir"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no backup-user@backup.example.net -s sftp" restore SNAPSHOT_ID --target "$restore_dir"
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" restore SNAPSHOT_ID --target "$restore_dir"
 find "$restore_dir" -type f -name 'topsbottg-*.dump' -print
 ```
 

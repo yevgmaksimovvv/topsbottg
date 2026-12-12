@@ -156,6 +156,18 @@ def retention_debug(project, repository: Path):
     return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
 
 
+def assert_single_snapshot(project, repository: Path, snapshots):
+    if len(snapshots) == 1:
+        return
+    details = [
+        (item.get("time"), item.get("hostname"), item.get("tags"), item.get("paths"))
+        for item in snapshots
+    ]
+    pytest.fail(
+        f"unexpected snapshots: {details}; "
+        f"forget dry-run: {retention_debug(project, repository)}"
+    )
+
 def test_encrypted_backup_restore_and_idempotent_repeat(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
@@ -215,8 +227,7 @@ def test_changed_archive_with_same_path_and_size_is_uploaded(project):
     second = run_offsite(project)
     assert second.returncode == 0, second.stderr
     snapshots = list_snapshots(project, repository)
-    if len(snapshots) != 1:
-        pytest.fail(f"unexpected snapshots: {[(item['time'], item.get('hostname'), item.get('tags'), item.get('paths')) for item in snapshots]}; forget dry-run: {retention_debug(project, repository)}")
+    assert_single_snapshot(project, repository, snapshots)
     restored = subprocess.run(
         [REAL_RESTIC, "dump", snapshots[0]["id"], str(archive)],
         env=restic_env(project, repository),
@@ -245,7 +256,7 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
     assert second.returncode == 0, second.stderr
 
     snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 1, [(item["time"], item.get("tags"), item.get("paths")) for item in snapshots]
+    assert_single_snapshot(project, repository, snapshots)
     assert first_archive.exists()
     assert second_archive.exists()
 
@@ -429,6 +440,8 @@ exit 1
     assert "BatchMode=yes" in command
     assert "StrictHostKeyChecking=yes" in command
     assert "GlobalKnownHostsFile=/dev/null" in command
+    assert "ServerAliveInterval=60" in command
+    assert "ServerAliveCountMax=5" in command
     assert "backup-user@backup.example.invalid" in command
     assert "-s sftp" in command
     assert archive.exists()
