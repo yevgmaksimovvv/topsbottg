@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backup-offsite.sh"
+REAL_RESTIC = shutil.which("restic")
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux offsite backup harness")
+
+
+@pytest.fixture
+def project(tmp_path: Path):
+    root = tmp_path / "project"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(SCRIPT, scripts / "backup-offsite.sh")
+
+    backup_dir = tmp_path / "backups with spaces"
+    backup_dir.mkdir(mode=0o700)
+    backup_dir.chmod(0o700)
+
+    config_dir = tmp_path / "offsite config"
+    config_dir.mkdir(mode=0o700)
+    config_dir.chmod(0o700)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        """#!/usr/bin/env bash
+set -eu
+[[ "$*" == *"pg_restore --list"* ]] || exit 90
+[[ "${DOCKER_MODE:-ok}" != "restore_fail" ]] || exit 1
+grep -q '^TOPSBOT_SYNTHETIC_DUMP' || exit 1
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+
+    env = os.environ | {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "BACKUP_DIR": str(backup_dir),
+        "OFFSITE_CONFIG_DIR": str(config_dir),
+        "OFFSITE_TIMEOUT_SECONDS": "120",
+        "TOPSBOT_OFFSITE_TESTING": "1",
+    }
+    env.pop("RESTIC_PASSWORD", None)
+    env.pop("RESTIC_PASSWORD_COMMAND", None)
+    return {
+        "root": root,
+        "backup_dir": backup_dir,
+        "config_dir": config_dir,
+        "bin_dir": bin_dir,
+        "env": env,
+    }
+
+
+def write_config(project, repository: str, password: str = "synthetic-restic-password"):
+    config_dir = project["config_dir"]
+    config = config_dir / "config"
+    config.write_text(f"RESTIC_REPOSITORY={shlex.quote(repository)}\n", encoding="utf-8")
+    config.chmod(0o600)
+    password_file = config_dir / "restic-password"
+    password_file.write_text(password + "\n", encoding="utf-8")
+    password_file.chmod(0o600)
+    return password_file
+
+
+def create_archive(project, name="topsbottg-20261212T030000Z-abcdefghij.dump", content=None):
+    if content is None:
+        content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"SYNTHETIC_ONLY_PAYLOAD\n"
+    path = project["backup_dir"] / name
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def restic_env(project, repository: Path):
+    env = project["env"] | {
+        "RESTIC_REPOSITORY": str(repository),
+        "RESTIC_PASSWORD_FILE": str(project["config_dir"] / "restic-password"),
+    }
+    env.pop("RESTIC_PASSWORD", None)
+    env.pop("RESTIC_PASSWORD_COMMAND", None)
+    return env
+
+
+def init_repository(project, repository: Path):
+    if REAL_RESTIC is None:
+        pytest.skip("restic is not installed")
+    write_config(project, str(repository))
+    subprocess.run(
+        [REAL_RESTIC, "init"],
+        env=restic_env(project, repository),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def run_offsite(project, *args, **changes):
+    return subprocess.run(
+        ["bash", str(project["root"] / "scripts" / "backup-offsite.sh"), *args],
+        env=project["env"] | changes,
+        capture_output=True,
+        text=True,
+        timeout=130,
+    )
+
+
+def list_snapshots(project, repository: Path):
+    result = subprocess.run(
+        [REAL_RESTIC, "snapshots", "--json", "--tag", "topsbottg-postgres"],
+        env=restic_env(project, repository),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+def test_encrypted_backup_restore_and_idempotent_repeat(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    marker = b"TOPSBOT_SYNTHETIC_SECRET_MARKER_NOT_FOR_PRODUCTION"
+    archive = create_archive(project, content=b"TOPSBOT_SYNTHETIC_DUMP\n" + marker + b"\n")
+
+    first = run_offsite(project)
+    assert first.returncode == 0, first.stderr
+    assert "Offsite backup created:" in first.stdout
+    snapshots = list_snapshots(project, repository)
+    assert len(snapshots) == 1
+
+    restore_dir = project["root"] / "restored"
+    restore_dir.mkdir(mode=0o700)
+    subprocess.run(
+        [REAL_RESTIC, "restore", snapshots[0]["id"], "--target", str(restore_dir)],
+        env=restic_env(project, repository),
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    restored = next(restore_dir.rglob(archive.name))
+    assert hashlib.sha256(restored.read_bytes()).digest() == hashlib.sha256(archive.read_bytes()).digest()
+
+    repository_files = [path for path in repository.rglob("*") if path.is_file()]
+    assert repository_files
+    assert all(marker not in path.read_bytes() for path in repository_files)
+    assert archive.exists()
+
+    second = run_offsite(project)
+    assert second.returncode == 0, second.stderr
+    assert "Offsite backup already verified:" in second.stdout
+    assert len(list_snapshots(project, repository)) == 1
+    assert archive.exists()
+
+    check = run_offsite(project, "--check")
+    assert check.returncode == 0, check.stderr
+    assert "Offsite backup status: ok;" in check.stdout
+    assert len(list_snapshots(project, repository)) == 1
+
+
+def test_changed_archive_with_same_path_and_size_is_uploaded(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    first_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"A" * 128
+    second_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"B" * 128
+    assert len(first_content) == len(second_content)
+    archive = create_archive(project, content=first_content)
+
+    first = run_offsite(project)
+    assert first.returncode == 0, first.stderr
+    old_stat = archive.stat()
+    archive.write_bytes(second_content)
+    archive.chmod(0o600)
+    os.utime(archive, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+
+    second = run_offsite(project)
+    assert second.returncode == 0, second.stderr
+    snapshots = list_snapshots(project, repository)
+    assert len(snapshots) == 1
+    restored = subprocess.run(
+        [REAL_RESTIC, "dump", snapshots[0]["id"], str(archive)],
+        env=restic_env(project, repository),
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert hashlib.sha256(restored.stdout).digest() == hashlib.sha256(second_content).digest()
+    assert archive.exists()
+
+
+def test_retention_groups_different_archive_paths_and_keeps_local_files(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    first_archive = create_archive(project)
+    first = run_offsite(project)
+    assert first.returncode == 0, first.stderr
+
+    second_archive = create_archive(
+        project,
+        name="topsbottg-20261212T030100Z-bcdefghijk.dump",
+        content=b"TOPSBOT_SYNTHETIC_DUMP\nSECOND_ARCHIVE\n",
+    )
+    os.utime(second_archive, None)
+    second = run_offsite(project)
+    assert second.returncode == 0, second.stderr
+
+    snapshots = list_snapshots(project, repository)
+    assert len(snapshots) == 1
+    assert first_archive.exists()
+    assert second_archive.exists()
+
+
+@pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
+def test_wrong_repository_password_fails_without_removing_local_archive(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    password_file = project["config_dir"] / "restic-password"
+    password_file.write_text("wrong-password\n", encoding="utf-8")
+    password_file.chmod(0o600)
+
+    result = run_offsite(project)
+    assert result.returncode != 0
+    assert "repository password" in result.stderr or "repository" in result.stderr
+    assert "wrong-password" not in result.stdout + result.stderr
+    assert archive.exists()
+
+
+@pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
+def test_network_failure_does_not_run_retention_or_remove_local_archive(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    calls = project["root"] / "restic-calls"
+    wrapper = project["bin_dir"] / "restic"
+    wrapper.write_text(
+        """#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$RESTIC_CALLS"
+if [[ "${1:-}" == "backup" ]]; then
+  echo "synthetic-network-failure" >&2
+  exit 1
+fi
+exec "$REAL_RESTIC" "$@"
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    result = run_offsite(
+        project,
+        REAL_RESTIC=REAL_RESTIC,
+        RESTIC_CALLS=str(calls),
+    )
+    assert result.returncode != 0
+    assert "synthetic-network-failure" not in result.stdout + result.stderr
+    recorded = calls.read_text(encoding="utf-8")
+    assert "backup" in recorded
+    assert "forget" not in recorded
+    assert "prune" not in recorded
+    assert archive.exists()
+
+
+def test_invalid_or_missing_local_archive_is_rejected(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+
+    missing = run_offsite(project)
+    assert missing.returncode != 0
+    assert "No completed" in missing.stderr
+
+    empty = create_archive(project, content=b"")
+    empty_result = run_offsite(project)
+    assert empty_result.returncode != 0
+    assert empty.exists()
+
+    empty.unlink()
+    invalid = create_archive(project)
+    invalid.chmod(0o644)
+    invalid_result = run_offsite(project)
+    assert invalid_result.returncode != 0
+    assert invalid.exists()
+
+    invalid.chmod(0o600)
+    restore_failure = run_offsite(project, DOCKER_MODE="restore_fail")
+    assert restore_failure.returncode != 0
+    assert invalid.exists()
+    assert list_snapshots(project, repository) == []
+
+
+def test_stale_local_archive_is_rejected(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    old = time.time() - 27 * 3600
+    os.utime(archive, (old, old))
+
+    result = run_offsite(project)
+    assert result.returncode != 0
+    assert "older than 26 hours" in result.stderr
+    assert archive.exists()
+
+
+def test_sftp_command_enforces_private_identity_and_host_verification(project):
+    archive = create_archive(project)
+    config_dir = project["config_dir"]
+    write_config(project, "sftp://backup-user@backup.example.invalid//srv/restic/topsbottg")
+    identity = config_dir / "id_ed25519"
+    identity.write_text("synthetic-private-key\n", encoding="utf-8")
+    identity.chmod(0o600)
+    known_hosts = config_dir / "known_hosts"
+    known_hosts.write_text("backup.example.invalid ssh-ed25519 AAAATESTKEY\n", encoding="utf-8")
+    known_hosts.chmod(0o600)
+
+    calls = project["root"] / "sftp-restic-calls"
+    wrapper = project["bin_dir"] / "restic"
+    wrapper.write_text(
+        """#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$RESTIC_CALLS"
+exit 1
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    result = run_offsite(project, RESTIC_CALLS=str(calls))
+    assert result.returncode != 0
+    command = calls.read_text(encoding="utf-8")
+    assert "sftp.command=ssh" in command
+    assert "-i" in command and "id_ed25519" in command
+    assert "UserKnownHostsFile=" in command and "known_hosts" in command
+    assert "BatchMode=yes" in command
+    assert "StrictHostKeyChecking=yes" in command
+    assert "GlobalKnownHostsFile=/dev/null" in command
+    assert "backup-user@backup.example.invalid" in command
+    assert "-s sftp" in command
+    assert archive.exists()

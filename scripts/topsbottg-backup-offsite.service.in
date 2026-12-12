@@ -1,0 +1,15 @@
+[Unit]
+Description=TOPSBOT encrypted offsite PostgreSQL backup
+Wants=network-online.target
+After=network-online.target topsbottg-backup.service
+
+[Service]
+Type=oneshot
+User=@DEPLOY_USER@
+WorkingDirectory=@PROJECT_DIR@
+Environment=OFFSITE_CONFIG_DIR=%h/.config/topsbottg/offsite
+ExecStart=/bin/bash "@PROJECT_DIR@/scripts/backup-offsite.sh"
+ExecStartPost=/bin/bash "@PROJECT_DIR@/scripts/backup-offsite.sh" --check
+UMask=0077
+TimeoutStartSec=2h30m
+TimeoutStopSec=45s
