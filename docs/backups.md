@@ -76,28 +76,28 @@ docker exec topsbottg-restore-test psql -X -v ON_ERROR_STOP=1 -U restore_test -d
 
 ```bash
 config_dir="$HOME/.config/topsbottg/offsite"
+# Используйте порт согласованного SFTP endpoint (22 или, например, 2222).
+PORT=22
 install -d -m 0700 "$config_dir"
 umask 077
-cat > "$config_dir/config" <<'EOF'
-RESTIC_REPOSITORY='sftp://backup-user@backup.example.net//srv/restic/topsbottg'
-EOF
+printf "RESTIC_REPOSITORY='sftp://backup-user@backup.example.net:%s//srv/restic/topsbottg'\n" "$PORT" > "$config_dir/config"
 openssl rand -base64 48 > "$config_dir/restic-password"
 ssh-keygen -t ed25519 -N '' -f "$config_dir/id_ed25519"
-ssh-keyscan -H backup.example.net > "$config_dir/known_hosts"
+ssh-keyscan -p "$PORT" -H backup.example.net > "$config_dir/known_hosts"
 chmod 0600 "$config_dir/config" "$config_dir/restic-password" \
   "$config_dir/id_ed25519" "$config_dir/known_hosts"
 ```
 
-Замените только пример endpoint после согласования отдельного хранилища. `ssh-keyscan` сам по себе не подтверждает подлинность сервера: до использования сравните fingerprint ключа с независимым доверенным источником. Служба использует `BatchMode=yes` и `StrictHostKeyChecking=yes`, отдельный identity и только указанный `known_hosts`; пароль SSH-интерактивно не запрашивается. Владелец конфигурационного каталога должен совпадать с пользователем systemd-службы.
+Замените только пример endpoint после согласования отдельного хранилища. `ssh-keyscan` сам по себе не подтверждает подлинность сервера: до использования сравните fingerprint ключа для того же hostname и порта с независимым доверенным источником. Служба использует `BatchMode=yes` и `StrictHostKeyChecking=yes`, отдельный identity и только указанный `known_hosts`; пароль SSH-интерактивно не запрашивается. Владелец конфигурационного каталога должен совпадать с пользователем systemd-службы (`User=`). Скрипт определяет каталог через `$HOME` этого пользователя; системный unit не переопределяет его.
 
-Однократная инициализация — только вручную после согласования endpoint. Команда ниже показывает параметры SSH для примера; при нестандартном порте добавьте `-p PORT`:
+Однократная инициализация — только вручную после согласования endpoint. Во всех ручных командах `PORT` должен совпадать с портом в `RESTIC_REPOSITORY` и использованным при формировании `known_hosts`:
 
 ```bash
 set -a
 . "$config_dir/config"
 set +a
 export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" init
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" init
 ```
 
 Храните копию содержимого `restic-password` отдельно от VPS и отдельно от SFTP-доступа. Потеря пароля шифрования делает данные невосстановимыми. Не помещайте конфигурацию, пароль или SSH-ключ в Git, `.env`, unit-файлы или логи.
@@ -123,24 +123,24 @@ sudo systemctl start topsbottg-backup-offsite.service
 sudo systemctl enable --now topsbottg-backup-offsite.timer
 systemctl list-timers --all topsbottg-backup-offsite.timer
 sudo journalctl -u topsbottg-backup-offsite.service --no-pager -n 50
-sudo -u deploy /home/deploy/apps/topsbottg/scripts/backup-offsite.sh --check
+sudo -H -u deploy /home/deploy/apps/topsbottg/scripts/backup-offsite.sh --check
 ```
 
 Локальный timer из предыдущего раздела запускается в 03:00 UTC, внешний — в 03:30 UTC. Внешний запуск не зависит от deploy; свежесть и пригодность локального архива проверяются перед чтением. `Persistent=true` восполняет пропущенный запуск. CI/CD не устанавливает и не включает timer. Отключение: `sudo systemctl disable --now topsbottg-backup-offsite.timer`.
 
 ### Восстановление внешнего snapshot
 
-Сначала выберите snapshot с нужной датой, затем восстановите его только в отдельный закрытый каталог:
+Сначала задайте `config_dir` и `PORT` как при инициализации, выберите snapshot с нужной датой, затем восстановите его только в отдельный закрытый каталог:
 
 ```bash
 set -a
 . "$config_dir/config"
 set +a
 export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" snapshots --tag topsbottg-postgres
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" snapshots --tag topsbottg-postgres
 restore_dir=/var/tmp/topsbottg-offsite-restore
 install -d -m 0700 "$restore_dir"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 backup-user@backup.example.net -s sftp" restore SNAPSHOT_ID --target "$restore_dir"
+restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" restore SNAPSHOT_ID --target "$restore_dir"
 find "$restore_dir" -type f -name 'topsbottg-*.dump' -print
 ```
 

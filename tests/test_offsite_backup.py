@@ -52,6 +52,7 @@ grep -q '^TOPSBOT_SYNTHETIC_DUMP' || exit 1
         "OFFSITE_CONFIG_DIR": str(config_dir),
         "OFFSITE_TIMEOUT_SECONDS": "120",
         "TOPSBOT_OFFSITE_TESTING": "1",
+        "TZ": "UTC",
     }
     env.pop("RESTIC_PASSWORD", None)
     env.pop("RESTIC_PASSWORD_COMMAND", None)
@@ -128,6 +129,57 @@ def list_snapshots(project, repository: Path):
         timeout=30,
     )
     return json.loads(result.stdout)
+
+
+def test_offsite_unit_uses_service_user_home():
+    unit = SCRIPT.with_name("topsbottg-backup-offsite.service.in").read_text()
+    assert "User=@DEPLOY_USER@" in unit.splitlines()
+    assert "%h" not in unit
+    assert "OFFSITE_CONFIG_DIR" not in unit
+    assert "HOME=" not in unit
+    assert "SetLoginEnvironment=no" not in unit
+
+
+@pytest.mark.skipif(
+    os.environ.get("GITHUB_ACTIONS") != "true",
+    reason="Requires an isolated GitHub-hosted systemd system manager",
+)
+def test_system_service_receives_login_home():
+    username = subprocess.check_output(["id", "-un"], text=True).strip()
+    expected_home = subprocess.check_output(
+        ["getent", "passwd", username], text=True
+    ).split(":")[5]
+    result = subprocess.run(
+        [
+            "sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+            f"--property=User={username}", "/usr/bin/printenv", "HOME",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.stdout.strip() == expected_home
+
+
+def test_default_config_is_resolved_from_service_user_home(project):
+    home = project["root"] / "service home"
+    config_dir = home / ".config" / "topsbottg" / "offsite"
+    config_dir.mkdir(parents=True, mode=0o700)
+    project["config_dir"] = config_dir
+    project["env"]["HOME"] = str(home)
+    project["env"].pop("OFFSITE_CONFIG_DIR")
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+
+    result = run_offsite(project)
+    assert result.returncode == 0, result.stderr
+    assert "Offsite backup created:" in result.stdout
+    check = run_offsite(project, "--check")
+    assert check.returncode == 0, check.stderr
+    assert "Offsite backup status: ok;" in check.stdout
+    assert archive.exists()
 
 
 def test_encrypted_backup_restore_and_idempotent_repeat(project):
@@ -208,16 +260,31 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
 
     history_dir = project["root"] / "historical archives"
     history_dir.mkdir()
-    history_day = (datetime.now(UTC) - timedelta(days=60)).replace(
-        hour=12, minute=0, second=0, microsecond=0
-    )
-    for index in range(16):
-        history_archive = history_dir / f"historical-{index:02d}.dump"
+    # Fixed UTC history makes calendar boundaries independent of the test date.
+    # The current upload occupies one daily, weekly and monthly slot.
+    daily = [
+        datetime(2025, 5, 25, 12, tzinfo=UTC) - timedelta(days=index)
+        for index in range(16)
+    ]
+    weekly = [
+        datetime(2025, 5, 4, 12, tzinfo=UTC) - timedelta(weeks=index)
+        for index in range(10)
+    ]
+    monthly = []
+    for index in range(14):
+        year, month = divmod(2025 * 12 - index, 12)
+        monthly.append(datetime(year, month + 1, 15, 12, tzinfo=UTC))
+    history = daily + weekly + monthly + [daily[0] - timedelta(hours=1)]
+    history_paths = {}
+    for snapshot_time in history:
+        history_archive = history_dir / snapshot_time.strftime("historical-%Y%m%dT%H%M%SZ.dump")
+        history_paths[snapshot_time] = history_archive
         history_archive.write_bytes(
-            b"TOPSBOT_SYNTHETIC_DUMP\n" + f"HISTORY_{index}\n".encode()
+            b"TOPSBOT_SYNTHETIC_DUMP\n" + history_archive.name.encode()
         )
         history_archive.chmod(0o600)
-        snapshot_time = history_day + timedelta(minutes=index)
+        old_mtime = snapshot_time.timestamp() - 1
+        os.utime(history_archive, (old_mtime, old_mtime))
         subprocess.run(
             [
                 REAL_RESTIC,
@@ -242,15 +309,19 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
     result = run_offsite(project)
     assert result.returncode == 0, result.stderr
 
+    # 14 daily = current + 13 historical days.
+    # 8 weekly = current + three recent weeks + four older weeks.
+    # 12 monthly = current + May, April, March + eight earlier months.
+    # Representatives overlap: compare the union, not the sum of the limits.
+    expected_history = set(daily[:13] + [daily[14]] + weekly[:4] + [weekly[5]] + monthly[:8])
+    expected = {history_paths[stamp].name for stamp in expected_history}
+    expected.add(current_archive.name)
     snapshots = list_snapshots(project, repository)
-    # Retention keeps the oldest snapshot and the newest snapshot in the old
-    # month, plus the current snapshot. Intermediate old snapshots are pruned.
-    assert len(snapshots) == 3, [
-        (item.get("time"), item.get("paths"), item.get("tags"))
-        for item in snapshots
-    ]
+    actual = [Path(item["paths"][0]).name for item in snapshots]
+    assert len(actual) == len(expected)
+    assert set(actual) == expected
     assert current_archive.exists()
-    assert all(path.exists() for path in history_dir.iterdir())
+    assert all(path.exists() for path in history_paths.values())
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
