@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily TOPSBOT encrypted offsite PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+Unit=topsbottg-backup-offsite.service
+
+[Install]
+WantedBy=timers.target

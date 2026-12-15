@@ -109,6 +109,17 @@ jobs:
       - name: Install project and development dependencies
         run: uv sync --locked --extra dev
 
+      - name: Install restic for encrypted backup integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=/tmp/restic_0.20.0_linux_amd64.bz2
+          curl --fail --silent --show-error --location https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2 --output "$archive"
+          echo "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  $archive" | sha256sum --check
+          bzip2 --decompress --stdout "$archive" > /tmp/restic
+          sudo install -m 0755 /tmp/restic /usr/local/bin/restic
+          restic version
+
       - name: Run pytest without PostgreSQL-only cases
         run: uv run --locked --with pytest-cov==6.3.0 python -m pytest -q -m "not postgres" --cov=topsbottg --cov-branch --cov-report=term-missing --cov-report=xml:coverage.xml
 
