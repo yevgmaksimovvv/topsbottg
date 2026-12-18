@@ -45,6 +45,7 @@ from topsbottg.services import (
     claim_pending_recipients,
     claim_ready_notifications,
     finalize_payout_after_worker,
+    finalize_settled_payouts,
     get_payment_profile,
     payout_send_lock,
     queue_admin_event,
@@ -426,6 +427,7 @@ async def run_worker(
             if now >= next_recovery:
                 async with session_factory() as session:
                     await recover_stale_sending(session)
+                    await finalize_settled_payouts(session)
                     await session.commit()
                 next_recovery = loop.time() + 60
             if now >= next_notification:
@@ -460,13 +462,13 @@ async def run_worker(
                 await asyncio.sleep(1 / max(1, int(settings.broadcast_rate_per_second)))
             async with session_factory() as session:
                 payouts = await session.scalars(
-                    select(Payout).where(
+                    select(Payout)
+                    .where(
                         Payout.id.in_(payout_ids),
                         Payout.deleted_at.is_(None),
-                        Payout.status.in_(
-                            [PayoutStatus.sending.value, PayoutStatus.sent.value, PayoutStatus.partially_failed.value]
-                        ),
+                        Payout.status == PayoutStatus.sending.value,
                     )
+                    .order_by(Payout.id)
                 )
                 for payout in payouts:
                     await finalize_payout_after_worker(session, payout)

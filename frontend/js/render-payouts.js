@@ -2,6 +2,9 @@ import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
   state,
   canUseApi,
+  canSendPayout,
+  payoutSendMode,
+  payoutMemberIds,
   clearError,
   setError,
   setLoading,
@@ -9,9 +12,12 @@ import {
   payoutPeriodLabel,
   $,
 } from "./store.js";
-import { api, scheduleAdminStateRefresh, upsertPayoutInList } from "./api.js";
+import {
+  api, applySelectedPayoutSnapshot, loadPayouts, prunePayoutSelection,
+  reconcileAdditionalPayout, refreshSelectedPayout, scheduleAdminStateRefresh, upsertPayoutInList,
+} from "./api.js";
 import { renderApp } from "./render-app.js";
-import { parsePeriodInput } from "./utils.js";
+import { parsePeriodInput, plural } from "./utils.js";
 let sendInFlight = false;
 export function payoutDatesValid() {
   return Boolean(
@@ -62,12 +68,16 @@ export async function createPayout() {
       method: "POST",
       body: JSON.stringify(payload),
     });
+    const selectNewPayout = isStartingContextCurrent() && canUseApi();
     state.selectedUsersByPayout.set(Number(payout.id), new Set());
-    if (isStartingContextCurrent()) {
+    if (selectNewPayout) {
+      ++state.selectedPayoutRequestId;
+      ++state.payoutSelectionRevision;
       state.selectedUsers.clear();
       state.selectedPayoutId = payout.id;
       state.selectedPayoutDetail = { payout };
       state.recipients = [];
+      state.recipientsLoadError = null;
     }
     upsertPayoutInList(payout);
     setToast(`Выплата #${payout.id} создана.`, "success");
@@ -85,7 +95,7 @@ export async function createPayout() {
     c.append(text, button);
     c.classList.remove("hidden");
     void scheduleAdminStateRefresh({
-      selected: isStartingContextCurrent(),
+      selected: selectNewPayout,
       payouts: true,
       silent: true,
     });
@@ -96,60 +106,74 @@ export async function createPayout() {
     renderApp();
   }
 }
-export async function sendPayout(selectedIds = [...state.selectedUsers]) {
-  if (
-    sendInFlight ||
-    state.loading.sendPayout ||
-    !canUseApi() ||
-    !state.selectedPayoutId ||
-    state.selectedPayoutDetail?.payout?.status !== "draft" ||
-    !state.selectedUsers.size
-  )
-    return;
+export async function sendPayout(selectedIds) {
+  if (sendInFlight || !canSendPayout()) return;
+  const additional = payoutSendMode() === "additional";
   const id = Number(state.selectedPayoutId);
   const payoutRequestId = state.selectedPayoutRequestId;
+  const listRequestId = state.payoutsRequestId;
   const selectionGeneration = state.selectionGenerationByPayout.get(id) || 0;
+  const initData = state.initData;
   const ids = [...selectedIds];
-  const submittedUsers = new Set(ids);
-  const isCurrentPayout = () => Number(state.selectedPayoutId) === id && state.selectedPayoutRequestId === payoutRequestId;
-  if (!ids.length || !isCurrentPayout()) return;
+  const isSameSession = () => state.initData === initData;
+  const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
+  const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
+  if (!ids.length || ids.some((userId) => !state.selectedUsers.has(userId))) return;
   sendInFlight = true;
   setLoading("sendPayout", true);
   renderApp();
   try {
-    if (
-      !isCurrentPayout() ||
-      state.selectedPayoutDetail?.payout?.status !== "draft" ||
-      state.loading.sendPayout !== true
-    )
-      return;
-    const snapshot = await api(`/admin/payouts/${id}/send-selected`, {
+    const snapshot = await api(`/admin/payouts/${id}/${additional ? "send-additional" : "send-selected"}`, {
       method: "POST",
       body: JSON.stringify({ user_ids: ids }),
     });
+    if (!isSameSession()) return;
     const payout = snapshot?.detail?.payout || snapshot?.payout;
-    if (payout) upsertPayoutInList(payout);
+    const recipients = snapshot?.recipients;
+    if (Number(payout?.id) !== id || !Array.isArray(recipients) ||
+        (additional && !Number.isInteger(snapshot.added_count))) {
+      throw new Error("Сервер вернул неполный снимок выплаты.");
+    }
     if ((state.selectionGenerationByPayout.get(id) || 0) === selectionGeneration) {
-      const savedSelection = new Set(state.selectedUsersByPayout.get(id) || submittedUsers);
-      submittedUsers.forEach((userId) => savedSelection.delete(userId));
-      state.selectedUsersByPayout.set(id, savedSelection);
+      prunePayoutSelection(id, additional ? payoutMemberIds(recipients) : ids);
     }
-    if (isCurrentPayout()) {
-      state.selectedPayoutDetail = payout
-        ? { payout }
-        : state.selectedPayoutDetail;
-      state.recipients = snapshot?.recipients || [];
-      submittedUsers.forEach((userId) => state.selectedUsers.delete(userId));
-      state.selectedUsersByPayout.set(id, new Set(state.selectedUsers));
+    if (isCurrent()) {
+      applySelectedPayoutSnapshot({ payout }, recipients);
+    } else if (!isSelected() && state.payoutsRequestId === listRequestId) {
+      upsertPayoutInList(payout);
     }
-    setToast(`Рассылка для выплаты #${id} запущена.`, "success");
-    void scheduleAdminStateRefresh({
-      selected: isCurrentPayout(),
-      payouts: true,
-      silent: true,
-    });
-  } catch (e) {
-    setError(`Не удалось запустить рассылку для выплаты #${id}: ${e.message}`);
+    const count = snapshot.added_count;
+    setToast(additional
+      ? count
+        ? `${plural(count, "Добавлен", "Добавлено", "Добавлено")} ${count} ${plural(count, "получатель", "получателя", "получателей")}. Рассылка запущена`
+        : "Все выбранные уже входят в выплату"
+      : `Рассылка для выплаты #${id} запущена.`, "success");
+    if (isSelected()) void refreshSelectedPayout({ silent: true });
+    void loadPayouts({ silent: true });
+  } catch (error) {
+    if (!isSameSession()) return;
+    if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
+      let members = null;
+      try {
+        members = await reconcileAdditionalPayout(id, initData);
+      } catch {
+        // Keep the remaining selection until a server snapshot is available.
+      }
+      if (!isSameSession()) return;
+      if (members && ids.every((userId) => members.has(userId))) {
+        setToast("Все выбранные уже входят в выплату", "success");
+        void loadPayouts({ silent: true });
+        return;
+      }
+    }
+    const message = additional && error.conflictType === "payout_sending"
+      ? "Дождитесь завершения текущей рассылки."
+      : additional && error.conflictType === "payout_closed"
+        ? "Выплата закрыта."
+        : additional && error.conflictType === "payout_cancelled"
+          ? "Выплата отменена."
+          : error.message;
+    setError(`Не удалось запустить рассылку для выплаты #${id}: ${message}`);
   } finally {
     sendInFlight = false;
     setLoading("sendPayout", false);
