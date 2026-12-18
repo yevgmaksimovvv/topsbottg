@@ -8,47 +8,56 @@ COMPOSE_TIMEOUT_SECONDS="${COMPOSE_TIMEOUT_SECONDS:-240}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-180}"
 PROJECT_NAME=""
 RELEASE_ROOT="${DEPLOY_RELEASE_ROOT:-$(dirname "$PROJECT_DIR")/.topsbottg-deploy/releases}"
-RELEASE_DIR="$RELEASE_ROOT/$DEPLOY_SHA"
-RELEASE_CREATED=0
-NGINX_SWITCH_STARTED=0
 DEPLOY_PHASE="preflight"
 FAILURE_LOG="$PROJECT_DIR/.deploy-failures.log"
+DEPLOY_LOCKED=0
+STATE_DIR=""
+CURRENT_SHA=""
+DEPLOYED_SHA=""
 
 log() { printf '[deploy] %s\n' "$*"; }
 fail() {
   log "ERROR: phase=$DEPLOY_PHASE $*" >&2
-  if [[ -d "$PROJECT_DIR" ]]; then
-    touch "$FAILURE_LOG" 2>/dev/null || true
-    chmod 600 "$FAILURE_LOG" 2>/dev/null || true
-    printf '%s sha=%s phase=%s message=%s\n' "$(date -u +%FT%TZ)" "$DEPLOY_SHA" "$DEPLOY_PHASE" "$*" >>"$FAILURE_LOG" 2>/dev/null || true
-  fi
   exit 1
 }
-compose() {
-  docker compose --project-name "$PROJECT_NAME" --project-directory "$RELEASE_DIR" \
-    --env-file "$PROJECT_DIR/.env" --file "$RELEASE_DIR/docker-compose.yml" "$@"
-}
-on_error() {
-  local status=$?
-  log "FAILED phase=$DEPLOY_PHASE exit=$status; detailed diagnostics are retained on VPS in .deploy-failures.log" >&2
-  if [[ -d "$PROJECT_DIR" ]]; then
-    touch "$FAILURE_LOG" 2>/dev/null || true
-    chmod 600 "$FAILURE_LOG" 2>/dev/null || true
-    {
-      printf '%s sha=%s phase=%s exit=%s line=%s\n' "$(date -u +%FT%TZ)" "$DEPLOY_SHA" \
-        "$DEPLOY_PHASE" "$status" "${BASH_LINENO[0]}"
-      (cd "$PROJECT_DIR" && timeout 20s docker compose --project-name "$PROJECT_NAME" \
-        --project-directory "$PROJECT_DIR" --env-file "$PROJECT_DIR/.env" \
-        --file "$PROJECT_DIR/docker-compose.yml" logs --tail=80 app nginx) || true
-    } >>"$FAILURE_LOG" 2>&1
+on_exit() {
+  local status=$? report="runtime unavailable" log_sha="invalid"
+  local journal_header="deploy failure journal v1"
+  if (( status != 0 && DEPLOY_LOCKED == 1 )); then
+    [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || log_sha="$DEPLOY_SHA"
+    if [[ -n "$PROJECT_NAME" && -f "$STATE_DIR/deploy-state.py" ]]; then
+      report="$(python3 "$STATE_DIR/deploy-state.py" report "$PROJECT_NAME" "$DEPLOYED_SHA" "$CURRENT_SHA" \
+        | sed -n '/^\[deploy\] runtime /p')" || report="runtime unavailable"
+    fi
+    log "FAILED phase=$DEPLOY_PHASE exit=$status" >&2
+    printf '%s\n' "$report" >&2
+    # Replace atomically to retain bounded, private diagnostics, including when a legacy log was large.
+    if [[ ! -L "$FAILURE_LOG" && ( ! -e "$FAILURE_LOG" || -f "$FAILURE_LOG" ) ]]; then
+      (
+        local log_tmp
+        log_tmp="$(mktemp "$PROJECT_DIR/.deploy-failures.XXXXXXXX")" || exit 1
+        if {
+          # The old deploy script wrote raw logs. Start a fresh journal even if it is small.
+          if [[ -f "$FAILURE_LOG" ]] && [[ "$(head -c "$((${#journal_header} + 1))" "$FAILURE_LOG")" == "$journal_header" ]]; then
+            printf '%s\n' "$journal_header"
+            tail -c 8192 "$FAILURE_LOG" | sed '/^deploy failure journal v1$/d'
+          else
+            printf '%s\n' "$journal_header"
+          fi
+          printf '%s sha=%s phase=%s exit=%s\n%s\n' "$(date -u +%FT%TZ)" \
+            "$log_sha" "$DEPLOY_PHASE" "$status" "$report"
+        } >"$log_tmp"; then
+          mv -fT -- "$log_tmp" "$FAILURE_LOG" || true
+        fi
+        rm -f -- "$log_tmp"
+      ) 2>/dev/null || true
+    fi
   fi
-  if (( RELEASE_CREATED == 1 && NGINX_SWITCH_STARTED == 0 )); then
-    log "Removing incomplete staging worktree $RELEASE_DIR."
-    git -C "$PROJECT_DIR" worktree remove "$RELEASE_DIR" || true
-  fi
-  exit "$status"
+  [[ -z "$STATE_DIR" ]] || rm -rf -- "$STATE_DIR"
 }
-trap on_error ERR
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Expected a full 40-character lowercase commit SHA."
 [[ -d "$PROJECT_DIR/.git" ]] || fail "Project directory is missing its .git repository: $PROJECT_DIR"
@@ -56,59 +65,111 @@ cd "$PROJECT_DIR"
 [[ "$(git rev-parse --show-toplevel)" == "$PROJECT_DIR" ]] || fail "Git root does not match the configured production directory."
 [[ "$(git remote get-url origin)" == "https://github.com/yevgmaksimovvv/topsbottg.git" ]] || fail "Unexpected origin URL."
 
+DEPLOY_PHASE="lock"
+exec 9>"$PROJECT_DIR/.deploy.lock"
+flock -n 9 || fail "Another production deployment is active; this attempt made no changes."
+DEPLOY_LOCKED=1
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
   fail "Tracked production files have local modifications. Resolve them before deploying."
 fi
 
-DEPLOY_PHASE="lock"
-exec 9>"$PROJECT_DIR/.deploy.lock"
-flock -n 9 || fail "Another production deployment is active; this attempt made no changes."
-
-DEPLOY_PHASE="compose-project-discovery"
-if ! project_config="$(docker compose --project-directory "$PROJECT_DIR" --env-file "$PROJECT_DIR/.env" \
-  --file "$PROJECT_DIR/docker-compose.yml" config --format json 2>>"$FAILURE_LOG")"; then
-  fail "Unable to resolve the existing production Compose project configuration."
-fi
-PROJECT_NAME="$(printf '%s\n' "$project_config" | sed -n 's/^[[:space:]]*"name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-[[ -n "$PROJECT_NAME" ]] || fail "Compose did not report the existing production project name."
-unset project_config
-
-DEPLOY_PHASE="postgres-readiness"
-
-log "Checking PostgreSQL readiness."
-# These environment variables are intentionally expanded by the shell inside the postgres container.
-# shellcheck disable=SC2016
-timeout 20s docker compose --project-name "$PROJECT_NAME" --project-directory "$PROJECT_DIR" \
-  --env-file "$PROJECT_DIR/.env" --file "$PROJECT_DIR/docker-compose.yml" \
-  exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-
-DEPLOY_PHASE="backup"
-log "Creating a database backup before any code update or migration."
-backup_output="$(timeout 120s ./scripts/backup.sh)" || fail "Backup script failed; migration and deploy were not started."
-printf '%s\n' "$backup_output"
-backup_path="$(printf '%s\n' "$backup_output" | sed -n 's/^Backup completed: //p' | tail -n 1)"
-[[ -n "$backup_path" && -s "$backup_path" ]] || fail "Backup script did not produce a non-empty database backup."
-log "Verified database backup: $backup_path"
+check_latest_main() {
+  local latest_main
+  git fetch --quiet origin main || fail "Could not fetch origin/main."
+  latest_main="$(git rev-parse refs/remotes/origin/main)"
+  [[ "$latest_main" == "$DEPLOY_SHA" ]] || fail "Refusing stale deploy: requested $DEPLOY_SHA, current origin/main is $latest_main."
+}
 
 DEPLOY_PHASE="sha-validation"
 log "Checking requested SHA is still the latest main commit."
-git fetch --quiet origin main
-latest_main="$(git rev-parse refs/remotes/origin/main)"
-[[ "$latest_main" == "$DEPLOY_SHA" ]] || fail "Refusing stale deploy: requested $DEPLOY_SHA, current origin/main is $latest_main."
+check_latest_main
 git cat-file -e "$DEPLOY_SHA^{commit}" || fail "Requested SHA is not a commit in this repository."
-current="$(git rev-parse HEAD)"
-git merge-base --is-ancestor "$current" "$DEPLOY_SHA" || fail "Requested SHA is not a fast-forward from current production HEAD."
+CURRENT_SHA="$(git rev-parse HEAD)"
+git merge-base --is-ancestor "$CURRENT_SHA" "$DEPLOY_SHA" || fail "Requested SHA is not a fast-forward from current production HEAD."
 
-if [[ ! -e "$RELEASE_DIR" ]]; then
-  DEPLOY_PHASE="release-worktree"
-  mkdir -p "$RELEASE_ROOT"
+DEPLOY_PHASE="compose-project-discovery"
+STATE_DIR="$(mktemp -d)"
+# CI transfers only this bootstrap; load its helper from the validated commit, never from a mutable path.
+git show "$DEPLOY_SHA:scripts/deploy-state.py" >"$STATE_DIR/deploy-state.py"
+current_compose=(docker compose --project-directory "$PROJECT_DIR" --env-file "$PROJECT_DIR/.env"
+  --file "$PROJECT_DIR/docker-compose.yml")
+timeout 30s "${current_compose[@]}" config --format json >"$STATE_DIR/current.json" 2>/dev/null \
+  || fail "Unable to resolve the existing production Compose project configuration."
+PROJECT_NAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])' <"$STATE_DIR/current.json" 2>/dev/null)" \
+  || fail "Compose did not report the existing production project name."
+[[ "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Invalid existing production Compose project name."
+
+read_revision() {
+  local value
+  [[ ! -e "$1" && ! -L "$1" ]] && return 0
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  value="$(<"$1")"
+  [[ "$value" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s\n' "$value"
+}
+DEPLOYED_SHA="$(read_revision .deployed-sha)" || log "WARNING: invalid deployed SHA marker."
+previous_sha="$(read_revision .previous-deployed-sha)" || log "WARNING: invalid previous deployed SHA marker."
+[[ -n "$DEPLOYED_SHA" ]] || previous_sha=""
+if [[ -e .deploy-in-progress || -L .deploy-in-progress ]]; then
+  log "A previous deployment did not finish. Checking actual runtime before continuing from main."
+fi
+python3 "$STATE_DIR/deploy-state.py" report "$PROJECT_NAME" "$DEPLOYED_SHA" "$CURRENT_SHA" \
+  || fail "Unable to inspect the existing production Compose project."
+
+DEPLOY_PHASE="release-worktree"
+mkdir -p -- "$RELEASE_ROOT"
+RELEASE_ROOT="$(cd -- "$RELEASE_ROOT" && pwd -P)"
+RELEASE_DIR="$RELEASE_ROOT/$DEPLOY_SHA"
+if [[ ! -e "$RELEASE_DIR" && ! -L "$RELEASE_DIR" ]]; then
   log "Preparing an isolated release worktree for $DEPLOY_SHA."
   git worktree add --detach "$RELEASE_DIR" "$DEPLOY_SHA"
-  RELEASE_CREATED=1
 else
-  [[ "$(git -C "$RELEASE_DIR" rev-parse HEAD)" == "$DEPLOY_SHA" ]] || fail "Existing release staging directory has the wrong SHA."
   log "Reusing isolated release worktree for $DEPLOY_SHA."
 fi
+python3 "$STATE_DIR/deploy-state.py" worktree "$RELEASE_DIR" \
+  || fail "Release path must be a clean detached worktree at the requested SHA."
+
+override="$STATE_DIR/revision.yml"
+cat >"$override" <<EOF
+services:
+  app:
+    labels:
+      org.opencontainers.image.revision: "$DEPLOY_SHA"
+  nginx:
+    labels:
+      org.opencontainers.image.revision: "$DEPLOY_SHA"
+EOF
+release_compose=(docker compose --project-name "$PROJECT_NAME" --project-directory "$RELEASE_DIR"
+  --env-file "$PROJECT_DIR/.env" --file "$RELEASE_DIR/docker-compose.yml" --file "$override")
+
+DEPLOY_PHASE="compose-validation"
+log "Validating Docker Compose configuration from the isolated release."
+timeout 30s "${release_compose[@]}" config --format json >"$STATE_DIR/candidate.json" 2>/dev/null \
+  || fail "Unable to resolve the release Compose configuration."
+
+check_postgres_config() {
+  if ! timeout 30s "${release_compose[@]}" config --hash postgres >"$STATE_DIR/postgres.hash" 2>/dev/null \
+    || ! python3 "$STATE_DIR/deploy-state.py" postgres "$PROJECT_NAME" "$STATE_DIR/current.json" \
+      "$STATE_DIR/candidate.json" "$STATE_DIR/postgres.hash"; then
+    fail "PostgreSQL Compose configuration differs or could not be verified. Manual PostgreSQL operation required before deploy."
+  fi
+}
+
+DEPLOY_PHASE="postgres-configuration"
+check_postgres_config
+DEPLOY_PHASE="postgres-readiness"
+log "Checking PostgreSQL readiness."
+# The environment variables are expanded inside the postgres container.
+# shellcheck disable=SC2016
+timeout 20s "${current_compose[@]}" exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+  >/dev/null 2>&1 || fail "PostgreSQL readiness check failed."
+
+DEPLOY_PHASE="backup"
+log "Creating a database backup before any code update or migration."
+backup_output="$(timeout 120s ./scripts/backup.sh 2>/dev/null)" || fail "Backup script failed; migration and deploy were not started."
+backup_path="$(printf '%s\n' "$backup_output" | sed -n 's/^Backup completed: //p' | tail -n 1)"
+[[ -n "$backup_path" && -s "$backup_path" ]] || fail "Backup script did not produce a non-empty database backup."
+log "Verified non-empty database backup."
 
 DEPLOY_PHASE="frontend-permissions"
 frontend_dir="$RELEASE_DIR/frontend"
@@ -124,38 +185,46 @@ unsearchable_dir="$(find "$frontend_dir" -type d ! -perm -o+rx -print -quit)"
 [[ -z "$unreadable_file" && -z "$unsearchable_dir" ]] \
   || fail "Release frontend permissions do not allow the Nginx user to read static assets."
 
-DEPLOY_PHASE="compose-validation"
-log "Validating Docker Compose configuration from the isolated release."
-compose config --quiet
 DEPLOY_PHASE="app-build"
 log "Building app image from the isolated release."
-timeout "$COMPOSE_TIMEOUT_SECONDS"s docker compose --project-name "$PROJECT_NAME" \
-  --project-directory "$RELEASE_DIR" --env-file "$PROJECT_DIR/.env" \
-  --file "$RELEASE_DIR/docker-compose.yml" build app
+timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
+  || fail "App build failed."
+
+DEPLOY_PHASE="sha-revalidation"
+check_latest_main
+DEPLOY_PHASE="postgres-configuration"
+check_postgres_config
+
+write_marker() {
+  local target="$1" value="$2" tmp
+  tmp="$(mktemp "$PROJECT_DIR/.deploy-marker.XXXXXXXX")"
+  if ! printf '%s\n' "$value" >"$tmp" || ! mv -fT -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 DEPLOY_PHASE="app-replacement-and-health"
+write_marker .deploy-in-progress "$DEPLOY_SHA"
 log "Replacing the app container and waiting for health; this Compose project runs one app/polling instance."
-timeout "$COMPOSE_TIMEOUT_SECONDS"s docker compose --project-name "$PROJECT_NAME" \
-  --project-directory "$RELEASE_DIR" --env-file "$PROJECT_DIR/.env" \
-  --file "$RELEASE_DIR/docker-compose.yml" \
-  up -d --no-deps --wait --wait-timeout "$HEALTH_TIMEOUT_SECONDS" app
+timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" \
+  up -d --no-deps --no-build --scale app=1 --wait --wait-timeout "$HEALTH_TIMEOUT_SECONDS" app >/dev/null 2>&1 \
+  || fail "App replacement or health check failed."
+verify_runtime() {
+  python3 "$STATE_DIR/deploy-state.py" verify "$PROJECT_NAME" "$STATE_DIR/candidate.json" \
+    "$RELEASE_DIR" "$DEPLOY_SHA" "$@" || fail "Runtime project, revision, health or bind mounts do not match the release ($*)."
+}
+verify_runtime app
 
 DEPLOY_PHASE="alembic-verification"
 log "Verifying Alembic reached head."
-timeout 30s docker compose --project-name "$PROJECT_NAME" --project-directory "$RELEASE_DIR" \
-  --env-file "$PROJECT_DIR/.env" --file "$RELEASE_DIR/docker-compose.yml" exec -T app alembic current \
-  | grep -q '(head)' || fail "Alembic is not at head. Do not run downgrade automatically."
-
-DEPLOY_PHASE="checkout-fast-forward"
-log "Fast-forwarding the production checkout after the new app is healthy."
-git merge --ff-only "$DEPLOY_SHA"
+timeout 30s "${release_compose[@]}" exec -T app alembic current 2>/dev/null \
+  | grep '(head)' >/dev/null || fail "Alembic is not at head. Do not run downgrade automatically."
 
 log "Recreating only the Compose nginx service after the new app passed health checks."
 DEPLOY_PHASE="nginx-recreate"
-NGINX_SWITCH_STARTED=1
-timeout 90s docker compose --project-name "$PROJECT_NAME" --project-directory "$RELEASE_DIR" \
-  --env-file "$PROJECT_DIR/.env" --file "$RELEASE_DIR/docker-compose.yml" \
-  up -d --no-deps --force-recreate --wait \
-  --wait-timeout "$HEALTH_TIMEOUT_SECONDS" nginx
+timeout 90s "${release_compose[@]}" up -d --no-deps --force-recreate --wait \
+  --wait-timeout "$HEALTH_TIMEOUT_SECONDS" nginx >/dev/null 2>&1 || fail "Nginx replacement or health check failed."
 
 DEPLOY_PHASE="endpoint-verification"
 app_domain="$(sed -n 's/^APP_DOMAIN=//p' .env | tail -n 1 | tr -d '\r"' | sed "s/^'//; s/'$//")"
@@ -163,10 +232,9 @@ app_domain="$(sed -n 's/^APP_DOMAIN=//p' .env | tail -n 1 | tr -d '\r"' | sed "s
 base_url="http://127.0.0.1:18080"
 log "Checking app and Mini App through local Nginx."
 endpoint_deadline=$((SECONDS + 60))
-endpoint_body="$(mktemp)"
-endpoint_headers="$(mktemp)"
-endpoint_error="$(mktemp)"
-trap 'rm -f "$endpoint_body" "$endpoint_headers" "$endpoint_error"' EXIT
+endpoint_body="$STATE_DIR/endpoint-body"
+endpoint_headers="$STATE_DIR/endpoint-headers"
+endpoint_error="$STATE_DIR/endpoint-error"
 check_endpoint() {
   local url="$1" attempt=0 http_code curl_exit request_timeout remaining
   while (( attempt < 5 && SECONDS < endpoint_deadline )); do
@@ -210,15 +278,35 @@ check_endpoint "$base_url/healthz"
 check_endpoint "$base_url/miniapp/"
 html="$(cat "$endpoint_body")"
 check_endpoint "$base_url/miniapp/styles.css"
-js_path="$(printf '%s' "$html" | grep -Eo 'src="/miniapp/[^" ]+\.js([?][^" ]*)?"' | head -n 1 | sed 's/^src="//; s/"$//')"
-[[ -n "$js_path" ]] || fail "Mini App HTML did not reference a JavaScript module."
+js_path="$(printf '%s' "$html" | grep -Eo 'src="/miniapp/[^" ]+\.js([?][^" ]*)?"' \
+  | sed -n '1{s/^src="//; s/"$//; p;}')" || fail "Mini App HTML did not reference a JavaScript module."
 check_endpoint "$base_url$js_path"
 grep -Eiq '^Content-Type: (application|text)/javascript([;[:space:]]|$)' "$endpoint_headers" \
   || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; invalid JavaScript MIME type."
 grep -Eiq '^X-Content-Type-Options: nosniff[[:space:]]*$' "$endpoint_headers" \
   || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; missing nosniff."
 
-printf '%s\n' "$DEPLOY_SHA" > .deployed-sha.tmp
-mv .deployed-sha.tmp .deployed-sha
+DEPLOY_PHASE="runtime-verification"
+verify_runtime app nginx
+
+DEPLOY_PHASE="checkout-fast-forward"
+log "Fast-forwarding the production checkout after both services and endpoints passed health checks."
+git merge --ff-only "$DEPLOY_SHA"
+
+DEPLOY_PHASE="record-release"
+if [[ -n "$DEPLOYED_SHA" && "$DEPLOYED_SHA" != "$DEPLOY_SHA" ]]; then
+  previous_sha="$DEPLOYED_SHA"
+  write_marker .previous-deployed-sha "$previous_sha"
+fi
+write_marker .deployed-sha "$DEPLOY_SHA"
+DEPLOYED_SHA="$DEPLOY_SHA"
+rm -f -- .deploy-in-progress
+
+DEPLOY_PHASE="release-cleanup"
+if [[ -z "$previous_sha" ]]; then
+  log "WARNING: skipping release cleanup until a previous successful release is recorded." >&2
+elif ! python3 "$STATE_DIR/deploy-state.py" cleanup "$PROJECT_NAME" "$RELEASE_ROOT" "$DEPLOY_SHA" "$previous_sha"; then
+  log "WARNING: release worktree cleanup skipped or stopped; container references or worktree state could not be verified." >&2
+fi
 DEPLOY_PHASE="complete"
 log "SUCCESS: deployed $DEPLOY_SHA"

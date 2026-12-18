@@ -11,7 +11,90 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy-production.sh"
 CI_DEPLOY_SCRIPT = ROOT / "scripts" / "ci-deploy.sh"
+DEPLOY_STATE = ROOT / "scripts" / "deploy-state.py"
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Deployment integration harness runs on Linux CI.")
+
+
+FAKE_DOCKER = r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+real = os.environ["REAL_DOCKER"]
+directory = Path(os.environ["DOCKER_CALL_LOG"]).parent
+with (directory / "docker.log").open("a") as logfile:
+    print(" ".join(args), file=logfile)
+state_file = directory / "docker-state.json"
+containers = json.loads(state_file.read_text()) if state_file.exists() else {}
+project = "custom-topsbottg"
+if not state_file.exists():
+    pg_hash = subprocess.check_output(
+        [real, "compose", "--project-directory", os.environ["PROJECT_DIR"], "config", "--hash", "postgres"],
+        text=True,
+    ).split()[1]
+    containers["postgres"] = {
+        "Id": "postgres", "State": {"Status": "running", "Running": True}, "Mounts": [],
+        "Config": {"Labels": {
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": "postgres",
+            "com.docker.compose.config-hash": pg_hash,
+            "com.docker.compose.project.working_dir": os.environ["PROJECT_DIR"],
+            "com.docker.compose.project.config_files": os.environ["PROJECT_DIR"] + "/docker-compose.yml",
+        }},
+    }
+    state_file.write_text(json.dumps(containers))
+if args[0] == "ps":
+    if os.getenv("FAIL_CLEANUP") == "1" and (Path(os.environ["PROJECT_DIR"]) / ".deployed-sha").exists() and not (
+        Path(os.environ["PROJECT_DIR"]) / ".deploy-in-progress"
+    ).exists():
+        sys.exit(1)
+    print("\n".join(c["Id"] for c in containers.values()))
+elif args[0] == "inspect":
+    print(json.dumps([containers[id_] for id_ in args[3:]]))
+elif "config" in args:
+    result = subprocess.run([real, *args], capture_output=True)
+    if "--format" in args and "--project-name" in args and result.returncode == 0:
+        (directory / "compose-resolved.json").write_bytes(result.stdout)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    sys.exit(result.returncode)
+elif "up" in args:
+    service = args[-1]
+    model = json.loads(subprocess.check_output([real, *args[:args.index("up")], "config", "--format", "json"]))
+    service_model = model["services"][service]
+    workdir = args[args.index("--project-directory") + 1]
+    files = [args[i + 1] for i, arg in enumerate(args) if arg == "--file"]
+    labels = service_model["labels"]
+    if os.getenv("BAD_REVISION") == service:
+        labels["org.opencontainers.image.revision"] = "0" * 40
+    labels |= {
+        "com.docker.compose.project": project,
+        "com.docker.compose.service": service,
+        "com.docker.compose.project.working_dir": workdir,
+        "com.docker.compose.project.config_files": ",".join(files),
+    }
+    mounts = [
+        {"Type": "bind", "Source": v["source"], "Destination": v["target"], "RW": not v.get("read_only", False)}
+        for v in service_model.get("volumes", []) if v["type"] == "bind"
+    ]
+    if os.getenv("BAD_MOUNT") == service:
+        mounts[0]["Source"] = os.environ["PROJECT_DIR"] + "/frontend"
+    fail = os.getenv("FAIL_" + service.upper() + "_START") == "1"
+    containers[service] = {
+        "Id": service, "State": {"Status": "running", "Running": True,
+                                "Health": {"Status": "unhealthy" if fail else "healthy"}},
+        "Config": {"Labels": labels}, "Mounts": mounts,
+    }
+    state_file.write_text(json.dumps(containers))
+    if fail:
+        print("SECRET_PRODUCTION_LOG_LINE_DO_NOT_EMIT", file=sys.stderr)
+        sys.exit(1)
+elif "alembic" in args:
+    print("abc123 (head)")
+"""
 
 
 def _production_checkout(tmp_path: Path, *, backup_fails: bool = False) -> tuple[Path, str, Path]:
@@ -57,10 +140,12 @@ volumes:
     (frontend / "app.js").write_text("new frontend js\n", encoding="utf-8")
     (frontend_js / "module.js").write_text("new module\n", encoding="utf-8")
     (project / "docker-compose.yml").write_text(compose, encoding="utf-8")
+    (project / "scripts").mkdir()
+    shutil.copyfile(DEPLOY_STATE, project / "scripts" / "deploy-state.py")
     subprocess.run(
         [
             "git", "-C", str(project), "add", "tracked.txt", "frontend/index.html", "frontend/app.js",
-            "frontend/js/module.js", "docker-compose.yml",
+            "frontend/js/module.js", "docker-compose.yml", "scripts/deploy-state.py",
         ],
         check=True,
     )
@@ -74,7 +159,7 @@ volumes:
     subprocess.run(["git", "-C", str(project), "checkout", "HEAD^"], check=True, capture_output=True)
     (project / ".env").write_text("APP_DOMAIN=example.com\nCOMPOSE_PROJECT_NAME=custom-topsbottg\n", encoding="utf-8")
     backup_dir = project / "scripts"
-    backup_dir.mkdir()
+    backup_dir.mkdir(exist_ok=True)
     backup_script = "#!/usr/bin/env bash\nset -e\n"
     if backup_fails:
         backup_script += "exit 1\n"
@@ -92,27 +177,15 @@ volumes:
     real_git = subprocess.check_output(["which", "git"], text=True).strip()
     (bin_dir / "git").write_text(
         "#!/usr/bin/env bash\n"
-        "if [[ $1 == fetch ]]; then exit 0; fi\n"
+        "if [[ $1 == fetch ]]; then "
+        "if [[ -f $DOCKER_CALL_LOG && -n ${NEXT_MAIN_ON_REFETCH:-} ]]; then "
+        f"{real_git} update-ref refs/remotes/origin/main \"$NEXT_MAIN_ON_REFETCH\"; fi; exit 0; fi\n"
         f"if [[ $1 == worktree && $2 == add ]]; then {real_git} \"$@\" || exit $?; "
         "find \"$4/frontend\" -printf '%m %y\\n' | sort > \"$WORKTREE_MODE_LOG\"; exit $?; fi\n"
         f"exec {real_git} \"$@\"\n",
         encoding="utf-8",
     )
-    (bin_dir / "docker").write_text(
-        "#!/usr/bin/env bash\n"
-        "echo \"$*\" >> \"$DOCKER_CALL_LOG\"\n"
-        "if [[ $* == *' config --quiet' ]]; then\n"
-        "  \"$REAL_DOCKER\" \"$@\" || exit $?\n"
-        "  args=(\"$@\"); unset 'args[-1]'; args+=(--format json); "
-        "\"$REAL_DOCKER\" \"${args[@]}\" > \"$COMPOSE_RESOLVED_FILE\" || exit $?\n"
-        "fi\n"
-        "if [[ $* == *' config --format json' ]]; then \"$REAL_DOCKER\" \"$@\"; exit $?; fi\n"
-        "if [[ ${FAIL_APP_START:-0} == 1 && $* == *'up -d --no-deps --wait'* && $* == *' app'* ]]; then exit 1; fi\n"
-        "if [[ $* == *' logs --tail=80 app nginx'* ]]; then echo 'SECRET_PRODUCTION_LOG_LINE_DO_NOT_EMIT'; fi\n"
-        "if [[ $* == *'alembic current'* ]]; then echo 'abc123 (head)'; fi\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
+    (bin_dir / "docker").write_text(FAKE_DOCKER, encoding="utf-8")
     (bin_dir / "curl").write_text(
         "#!/usr/bin/env bash\n"
         "echo \"$*\" >> \"$CURL_CALL_LOG\"\n"
@@ -170,13 +243,39 @@ def _run_deploy(
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "PROJECT_DIR": str(project),
         "DOCKER_CALL_LOG": str(tmp_path / "docker.log"),
-        "COMPOSE_RESOLVED_FILE": str(tmp_path / "compose-resolved.json"),
         "REAL_DOCKER": real_docker or "docker",
         "CURL_CALL_LOG": str(tmp_path / "curl.log"),
         "CURL_STATE_DIR": str(tmp_path / "curl-state"),
         "WORKTREE_MODE_LOG": str(tmp_path / "worktree-modes.log"),
     }
     return subprocess.run(["bash", str(DEPLOY_SCRIPT), sha], env=env, text=True, capture_output=True, timeout=30)
+
+
+def _release_root(project: Path) -> Path:
+    return project.parent / ".topsbottg-deploy" / "releases"
+
+
+def _git(project: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(project), *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+def _next_release(project: Path, parent: str, *, postgres_change: bool = False) -> str:
+    old_head = _git(project, "rev-parse", "HEAD")
+    _git(project, "checkout", "--detach", parent)
+    if postgres_change:
+        compose_path = project / "docker-compose.yml"
+        compose_path.write_text(
+            compose_path.read_text().replace(
+                "    image: postgres:16",
+                "    image: postgres:16\n    environment: {POSTGRES_PASSWORD: SYNTHETIC_SECRET_MUST_NOT_LEAK}",
+            )
+        )
+        _git(project, "add", "docker-compose.yml")
+    _git(project, "commit", "--allow-empty", "-m", "Follow-up release")
+    sha = _git(project, "rev-parse", "HEAD")
+    _git(project, "update-ref", "refs/remotes/origin/main", sha)
+    _git(project, "checkout", "--detach", old_head)
+    return sha
 
 
 def test_deploy_rejects_invalid_sha_before_touching_project() -> None:
@@ -190,7 +289,8 @@ def test_deploy_rejects_valid_but_stale_sha(tmp_path: Path) -> None:
     result = _run_deploy(tmp_path, project, "0" * 40, bin_dir)
     assert result.returncode != 0
     assert "Refusing stale deploy" in result.stderr
-    assert "build app" not in (tmp_path / "docker.log").read_text(encoding="utf-8")
+    assert not (tmp_path / "docker.log").exists()
+    assert not (project / "backups").exists()
 
 
 def test_deploy_rejects_tracked_local_changes(tmp_path: Path) -> None:
@@ -231,10 +331,14 @@ def test_app_health_failure_stops_before_frontend_switch_without_leaking_logs(tm
     result = _run_deploy(tmp_path, project, sha, bin_dir, FAIL_APP_START="1")
     assert result.returncode != 0
     assert "SECRET_PRODUCTION_LOG_LINE_DO_NOT_EMIT" not in result.stdout + result.stderr
-    assert "diagnostics are retained on VPS" in result.stderr
     failure_log = project / ".deploy-failures.log"
     assert failure_log.exists()
-    assert "SECRET_PRODUCTION_LOG_LINE_DO_NOT_EMIT" in failure_log.read_text(encoding="utf-8")
+    journal = failure_log.read_text(encoding="utf-8")
+    assert "SECRET_PRODUCTION_LOG_LINE_DO_NOT_EMIT" not in journal
+    assert "phase=app-replacement-and-health exit=1" in journal
+    assert f"runtime app count=1 revision={sha} status=running" in journal
+    assert (project / ".deploy-in-progress").read_text().strip() == sha
+    assert _release_root(project).joinpath(sha).is_dir()
     assert failure_log.stat().st_mode & 0o777 == 0o600
     assert (project / "frontend/index.html").read_text(encoding="utf-8") == "old frontend\n"
     assert subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], text=True).strip() != sha
@@ -254,7 +358,7 @@ def test_endpoint_health_failure_fails_release_after_nginx_check(tmp_path: Path)
     assert "endpoint-verification" in result.stderr
     assert "URL=http://127.0.0.1:18080/healthz HTTP=403 curl_exit=0" in result.stderr
     assert not (project / ".deployed-sha").exists()
-    assert (project / "frontend/index.html").read_text(encoding="utf-8") == "new frontend\n"
+    assert (project / "frontend/index.html").read_text(encoding="utf-8") == "old frontend\n"
     docker_calls = (tmp_path / "docker.log").read_text(encoding="utf-8")
     nginx_calls = [line for line in docker_calls.splitlines() if "up -d" in line and line.endswith("nginx")]
     assert len(nginx_calls) == 1
@@ -337,7 +441,9 @@ def test_deploy_happy_path_records_sha_and_recreates_only_nginx(tmp_path: Path) 
     docker_calls = (tmp_path / "docker.log").read_text(encoding="utf-8")
     release_file = f"--file {tmp_path}/apps/.topsbottg-deploy/releases/{sha}/docker-compose.yml"
     for line in docker_calls.splitlines():
-        if any(token in line for token in (" config --quiet", " build app", "up -d", "alembic current")):
+        if any(token in line for token in (" config --format json", " build app", "up -d", "alembic current")):
+            if "config --format json" in line and "--project-name" not in line:
+                continue
             assert release_file in line
             assert "--project-name custom-topsbottg" in line
     assert f"--file {project}/docker-compose.yml config --format json" in docker_calls
@@ -393,6 +499,130 @@ def test_frontend_created_under_restrictive_umask_is_readable_by_nginx(tmp_path:
     )
 
 
+def test_sha_changes_between_backup_and_container_replacement(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    next_sha = _next_release(project, sha)
+    _git(project, "update-ref", "refs/remotes/origin/main", sha)
+    result = _run_deploy(tmp_path, project, sha, bin_dir, NEXT_MAIN_ON_REFETCH=next_sha)
+    assert result.returncode != 0
+    assert "phase=sha-revalidation Refusing stale deploy" in result.stderr
+    assert (project / "backups/backup.sql").is_file()
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+    assert not (project / ".deploy-in-progress").exists()
+
+
+@pytest.mark.parametrize("failure", ["FAIL_APP_START", "FAIL_NGINX_START"])
+def test_failed_release_resumes_latest_main(tmp_path: Path, failure: str) -> None:
+    project, base_sha, bin_dir = _production_checkout(tmp_path)
+    result = _run_deploy(tmp_path, project, base_sha, bin_dir)
+    assert result.returncode == 0, result.stderr + result.stdout
+    bad_sha = _next_release(project, base_sha)
+    result = _run_deploy(tmp_path, project, bad_sha, bin_dir, **{failure: "1"})
+    assert result.returncode != 0
+    assert (project / ".deployed-sha").read_text().strip() == base_sha
+    assert _git(project, "rev-parse", "HEAD") == base_sha
+    assert _release_root(project).joinpath(bad_sha).is_dir()
+    next_sha = _next_release(project, bad_sha)
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "A previous deployment did not finish" in result.stdout
+    assert f"runtime app count=1 revision={bad_sha}" in result.stdout
+    assert (project / ".deployed-sha").read_text().strip() == next_sha
+    assert (project / ".previous-deployed-sha").read_text().strip() == base_sha
+    assert _git(project, "rev-parse", "HEAD") == next_sha
+    assert not (project / ".deploy-in-progress").exists()
+    assert set(p.name for p in _release_root(project).iterdir()) == {base_sha, next_sha}
+
+
+@pytest.mark.parametrize("fault", [{"BAD_REVISION": "app"}, {"BAD_MOUNT": "nginx"}])
+def test_runtime_labels_and_mounts_are_verified(tmp_path: Path, fault: dict[str, str]) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    result = _run_deploy(tmp_path, project, sha, bin_dir, **fault)
+    assert result.returncode != 0
+    assert "Runtime project, revision, health or bind mounts do not match" in result.stderr
+    assert _release_root(project).joinpath(sha).is_dir()
+    assert not (project / ".deployed-sha").exists()
+
+
+@pytest.mark.parametrize("reference", ["mount", "config", "unknown"])
+def test_release_cleanup_accounts_for_stopped_container_references(tmp_path: Path, reference: str) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    assert _run_deploy(tmp_path, project, sha, bin_dir).returncode == 0
+    prev_sha = _next_release(project, sha)
+    assert _run_deploy(tmp_path, project, prev_sha, bin_dir).returncode == 0
+    next_sha = _next_release(project, prev_sha)
+    root = _release_root(project)
+    state_path = tmp_path / "docker-state.json"
+    containers = json.loads(state_path.read_text())
+    labels = {
+        "com.docker.compose.project": "custom-topsbottg",
+        "com.docker.compose.service": "oneoff",
+        "com.docker.compose.project.working_dir": str(project),
+        "com.docker.compose.project.config_files": str(project / "docker-compose.yml"),
+    }
+    mounts = []
+    if reference == "mount":
+        mounts.append({"Type": "bind", "Source": str(root / sha / "frontend")})
+    elif reference == "config":
+        labels["com.docker.compose.project.config_files"] += f",{root / sha / 'docker-compose.yml'}"
+    else:
+        del labels["com.docker.compose.project.config_files"]
+    containers["reference"] = {
+        "Id": "reference", "State": {"Status": "exited", "Running": False},
+        "Config": {"Labels": labels}, "Mounts": mounts,
+    }
+    state_path.write_text(json.dumps(containers))
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert root.joinpath(sha).is_dir()
+    assert ("cleanup skipped or stopped" in result.stderr) == (reference == "unknown")
+
+    del containers["reference"]
+    state_path.write_text(json.dumps(containers))
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert set(p.name for p in root.iterdir()) == {prev_sha, next_sha}
+
+
+def test_cleanup_error_preserves_success_and_unused_worktree(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    old_sha = _git(project, "rev-parse", "HEAD")
+    assert _run_deploy(tmp_path, project, sha, bin_dir).returncode == 0
+    root = _release_root(project)
+    _git(project, "worktree", "add", "--detach", str(root / old_sha), old_sha)
+    next_sha = _next_release(project, sha)
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir, FAIL_CLEANUP="1")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "cleanup skipped or stopped" in result.stderr
+    assert root.joinpath(old_sha).is_dir()
+    assert (project / ".deployed-sha").read_text().strip() == next_sha
+
+
+def test_postgres_configuration_drift_blocks_deploy_without_leaking_values(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    next_sha = _next_release(project, sha, postgres_change=True)
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir)
+    assert result.returncode != 0
+    assert "Manual PostgreSQL operation required" in result.stderr
+    journal = (project / ".deploy-failures.log").read_text()
+    assert "SYNTHETIC_SECRET_MUST_NOT_LEAK" not in (result.stdout + result.stderr + journal)
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+    assert not (project / "backups").exists()
+
+
+def test_failure_journal_is_private_bounded_and_replaces_raw_legacy_log(tmp_path: Path) -> None:
+    project, _, bin_dir = _production_checkout(tmp_path)
+    journal = project / ".deploy-failures.log"
+    journal.write_text("SECRET_LEGACY_LOG\n" * 1000)
+    assert _run_deploy(tmp_path, project, "0" * 40, bin_dir).returncode != 0
+    assert "SECRET_LEGACY_LOG" not in journal.read_text()
+    journal.write_text("deploy failure journal v1\n" + "old entry\n" * 1000)
+    assert _run_deploy(tmp_path, project, "0" * 40, bin_dir).returncode != 0
+    assert "phase=sha-validation exit=1" in journal.read_text()
+    assert 8192 <= journal.stat().st_size < 8704
+    assert journal.stat().st_mode & 0o777 == 0o600
+
+
 def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_path: Path) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     remote_home = tmp_path / "remote-home"
@@ -428,7 +658,6 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "PROJECT_DIR": str(project),
         "DOCKER_CALL_LOG": str(tmp_path / "docker.log"),
-        "COMPOSE_RESOLVED_FILE": str(tmp_path / "compose-resolved.json"),
         "REAL_DOCKER": shutil.which("docker") or "docker",
         "CURL_CALL_LOG": str(tmp_path / "curl.log"),
         "WORKTREE_MODE_LOG": str(tmp_path / "worktree-modes.log"),

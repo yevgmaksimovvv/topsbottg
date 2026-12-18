@@ -229,6 +229,10 @@ __marimo__/
 .deploy/
 .deployed-sha
 .deployed-sha.tmp
+.previous-deployed-sha
+.deploy-in-progress
+.deploy-failures.*
+.deploy-marker.*
 .deploy.lock
 .deploy-failures.log
 
