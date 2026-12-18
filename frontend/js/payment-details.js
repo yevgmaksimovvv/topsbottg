@@ -26,11 +26,13 @@ const fieldLabel = new RegExp(
   String.raw`(?<![\p{L}\p{N}_])(?:${phoneLabels}|${otherLabels}|${extensionLabel})(?![\p{L}\p{N}_])`,
   "giu",
 );
+const fieldDelimiter = /[;|]|,(?![\p{Zs}\t]*(?:₽|руб(?:л\p{L}*)?\.?|RUB)[\p{Zs}\t]*:)/iu;
+const labelAnnotation = /\([^()]*\p{L}[^()]*\)(?=[\p{Zs}\t]*:)/gu;
 const amountUnit = /^[\p{Zs}\t]*(?:₽|руб\p{L}*(?!\p{L})|RUB\b)/iu;
 const suffixNonPhoneLabel = new RegExp(
   [
     String.raw`^\)*[\p{Zs}\t]*(?:`,
-    String.raw`\([\p{Zs}\t]*(?:${otherLabels})[\p{Zs}\t]*\)|`,
+    String.raw`\([\p{Zs}\t]*(?:${otherLabels})(?![\p{L}\p{N}_])[^()]*\)|`,
     String.raw`[\p{Dash}:][\p{Zs}\t]*(?:${otherLabels})(?![\p{L}\p{N}_])|`,
     String.raw`(?:${otherLabels})\.?[\p{Zs}\t]*(?=$|[,;|]))`,
   ].join(""),
@@ -40,27 +42,31 @@ const suffixNonPhoneLabel = new RegExp(
 export function extractPaymentPhone(text) {
   const phones = new Set();
   let heading;
-  for (const line of text.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/u)) {
-    if (!line.trim()) continue;
+  for (const source of text.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/u)) {
+    if (!source.trim()) continue;
+    // A parenthetical qualifier before a colon is part of the field label.
+    const line = source.replace(labelAnnotation, (annotation) => annotation.replace(/\d/g, " "));
     const fragments = [...line.matchAll(numericFragment)];
     if (!fragments.length) {
-      const label = [...line.matchAll(fieldLabel)].at(-1);
-      heading = label && /^\s*[.:]?\s*$/.test(line.slice(label.index + label[0].length))
-        ? label[0]
-        : undefined;
+      const field = line.split(fieldDelimiter).at(-1).trim();
+      const label = [...field.matchAll(fieldLabel)].at(-1);
+      heading = label && (
+        label.index === 0 || field.endsWith(":") ||
+        /^\s*\.?$/.test(field.slice(label.index + label[0].length))
+      ) ? label[0] : undefined;
       continue;
     }
 
     let previousEnd = 0;
     for (const { 0: fragment, index } of fragments) {
-      const field = line.slice(previousEnd, index).split(/[,;|]/u);
+      const field = line.slice(previousEnd, index).split(fieldDelimiter);
       const label = [...field.at(-1).matchAll(fieldLabel)].at(-1)?.[0]
         ?? (previousEnd === 0 && field.length === 1 ? heading : undefined);
       previousEnd = index + fragment.length;
       if (label && !phoneLabel.test(label)) continue;
 
       const before = line.slice(0, index);
-      const after = line.slice(previousEnd);
+      const after = source.slice(previousEnd);
       if (/[\p{L}\p{N}_+]$/u.test(before) || /^[\p{L}\p{N}_]/u.test(after))
         continue;
       if (amountUnit.test(after) || suffixNonPhoneLabel.test(after)) continue;
