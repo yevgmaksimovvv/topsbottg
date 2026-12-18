@@ -280,12 +280,17 @@ if [[ "$snapshot_state" == "pending" ]]; then
   [[ "$backup_state" == "created" ]] || backup_state="verified pending"
 fi
 
-if ! restic_run forget --tag "$ready_tags" --group-by host \
+# An occupied calendar slot can otherwise discard the snapshot verified by this run.
+if ! restic_run forget --tag "$ready_tags" --group-by host --keep-tag "$sha_tag" \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
   fail "The archive is verified, but offsite retention forget failed."
 fi
 if ! restic_run prune >/dev/null 2>&1; then
   fail "The archive is verified, but offsite repository prune failed."
 fi
+
+fetch_snapshots "$snapshot_id" || fail "Unable to inspect the verified snapshot after retention."
+matching="$(find_snapshot "$snapshot_id")" || fail "Unable to read the verified snapshot metadata after retention."
+[[ "$matching" == "ready $snapshot_id" ]] || fail "The verified snapshot is missing after retention."
 
 printf 'Offsite backup %s: snapshot %.12s\n' "$backup_state" "$snapshot_id"

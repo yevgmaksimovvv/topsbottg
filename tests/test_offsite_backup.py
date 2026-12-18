@@ -233,40 +233,54 @@ def test_encrypted_backup_restore_and_idempotent_repeat(project):
     assert len(list_snapshots(project, repository)) == 1
 
 
-def test_changed_archive_with_same_path_and_size_is_uploaded(project):
+def test_retention_keeps_the_current_version_in_an_occupied_calendar_slot(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
-    first_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"A" * 128
-    second_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"B" * 128
-    assert len(first_content) == len(second_content)
-    archive = create_archive(project, content=first_content)
+    source_time = (datetime.now(UTC) - timedelta(minutes=10)).replace(second=30, microsecond=0)
+    history_dir = project["root"] / "history" / ".offsite-staging"
+    history_dir.mkdir(parents=True)
+    for seconds in (-1, 1):
+        stamp = source_time + timedelta(seconds=seconds)
+        history_archive = history_dir / f"topsbottg-{stamp:%Y%m%dT%H%M%SZ}-abcdefghij.dump"
+        history_archive.write_bytes(b"synthetic history")
+        subprocess.run(
+            [
+                REAL_RESTIC, "backup", "--time", stamp.strftime("%F %T"),
+                "--tag", READY, "--", str(history_archive),
+            ],
+            env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
+        )
+    history_ids = {item["id"] for item in list_snapshots(project, repository)}
 
-    first = run_offsite(project)
-    assert first.returncode == 0, first.stderr
-    old_stat = archive.stat()
-    archive.write_bytes(second_content)
-    archive.chmod(0o600)
-    os.utime(archive, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    old_snapshot_ids = set()
+    for version in range(5):
+        content = b"TOPSBOT_SYNTHETIC_DUMP\n" + bytes([ord("A") + version]) * 128
+        archive = create_archive(project, content=content, source_time=source_time)
 
-    second = run_offsite(project)
-    assert second.returncode == 0, second.stderr
-    snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 2  # Restic keeps both the oldest and newest snapshot.
-    assert len({item["time"] for item in snapshots}) == 1
-    result = run_offsite(project)
-    assert result.returncode == 0, result.stderr
-    assert "Offsite backup already verified:" in result.stdout
-    assert len(list_snapshots(project, repository)) == 2
-    latest_id = next(item["id"] for item in snapshots if item["id"].startswith(result.stdout.split()[-1]))
+        result = run_offsite(project)
+        assert result.returncode == 0, result.stderr
+        assert "Offsite backup created:" in result.stdout
+        prefix = result.stdout.split()[-1]
+        snapshots = list_snapshots(project, repository)
+        matches = [item for item in snapshots if item["id"].startswith(prefix)]
+        assert len(matches) == 1, f"Reported snapshot disappeared during retention: {prefix}"
+        (snapshot,) = matches
+        snapshot_id = snapshot["id"]
+        assert datetime.fromisoformat(snapshot["time"]) == source_time
+        assert {item["id"] for item in snapshots} == history_ids | {snapshot_id}
+        assert snapshot_id not in old_snapshot_ids
+        old_snapshot_ids.add(snapshot_id)
+
+    repeat = run_offsite(project)
+    assert repeat.returncode == 0, repeat.stderr
+    assert "Offsite backup already verified:" in repeat.stdout
+    assert repeat.stdout.split()[-1] == snapshot_id[:12]
     restored = subprocess.run(
-        [REAL_RESTIC, "dump", latest_id, str(project["backup_dir"] / ".offsite-staging" / archive.name)],
-        env=restic_env(project, repository),
-        check=True,
-        capture_output=True,
-        timeout=30,
+        [REAL_RESTIC, "dump", snapshot_id, str(project["backup_dir"] / ".offsite-staging" / archive.name)],
+        env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
     )
-    assert hashlib.sha256(restored.stdout).digest() == hashlib.sha256(second_content).digest()
-    assert archive.exists()
+    assert hashlib.sha256(restored.stdout).digest() == hashlib.sha256(content).digest()
+    assert archive.read_bytes() == content
 
 
 def test_retention_groups_different_archive_paths_and_keeps_local_files(project):
