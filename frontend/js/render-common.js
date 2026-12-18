@@ -1,4 +1,6 @@
-import { state, canUseApi, $, payoutPeriodLabel } from "./store.js";
+import {
+  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout, additionalSendLabel,
+} from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
   composerMessageText,
@@ -54,14 +56,13 @@ export function renderActionState() {
     b.disabled = !canUseApi() || state.loading.createPayout;
   }
   const send = document.querySelector('[data-action="send-payout"]');
-  const payoutIsDraft =
-    state.selectedPayoutDetail?.payout?.status === "draft";
-  const canSend =
-    canUseApi() &&
-    payoutIsDraft &&
-    state.selectedUsers.size > 0 &&
-    !state.loading.sendPayout;
-  if (send) send.disabled = !canSend;
+  const canSend = canSendPayout();
+  if (send) {
+    send.disabled = !canSend;
+    send.textContent = payoutSendMode() === "additional"
+      ? additionalSendLabel(state.selectedUsers.size)
+      : "Разослать";
+  }
   $("selection-bar")?.classList.toggle(
     "hidden",
     state.activeMobileView !== "users" || !canSend,

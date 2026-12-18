@@ -1,0 +1,306 @@
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from test_payout_additional import FakeTelegram, make_payout
+
+import topsbottg.services as services
+from topsbottg.api import create_app
+from topsbottg.models import Base, Payout, PayoutReadyNotification
+from topsbottg.services import (
+    claim_pending_recipients,
+    claim_ready_notifications,
+    finalize_payout_after_worker,
+    finalize_settled_payouts,
+    get_payout_recipients,
+    queue_payout_ready,
+    send_additional_payout,
+)
+from topsbottg.worker import deliver_ready_notification, process_recipient
+
+pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
+
+
+@pytest.fixture
+async def pg_payouts():
+    url = os.getenv("POSTGRES_TEST_URL")
+    if not url:
+        pytest.skip("POSTGRES_TEST_URL is not configured")
+    schema = f"additional_{uuid4().hex}"
+    observer = create_async_engine(url)
+    engines = [
+        create_async_engine(
+            url, connect_args={"server_settings": {"search_path": schema, "application_name": f"{schema}_{index}"}}
+        )
+        for index in range(2)
+    ]
+    try:
+        async with observer.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        async with engines[0].begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        first, second = [async_sessionmaker(engine, expire_on_commit=False) for engine in engines]
+
+        async def wait_for_second_transaction_lock():
+            async with observer.connect() as conn:
+                async with asyncio.timeout(5):
+                    while not await conn.scalar(
+                        text(
+                            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name = :name "
+                            "AND wait_event_type = 'Lock')"
+                        ),
+                        {"name": f"{schema}_1"},
+                    ):
+                        await conn.commit()
+                        await asyncio.sleep(0.01)
+
+        yield first, second, wait_for_second_transaction_lock
+    finally:
+        for engine in engines:
+            await engine.dispose()
+        async with observer.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await observer.dispose()
+
+
+@asynccontextmanager
+async def pause_transaction(monkeypatch, action, operation):
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    log_audit = services.log_audit
+
+    async def gated_audit(session, **kwargs):
+        await log_audit(session, **kwargs)
+        if kwargs["action"] == action and not reached.is_set():
+            reached.set()
+            await release.wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(services, "log_audit", gated_audit)
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(operation)
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=5)
+                # The second session models a different process and must use PostgreSQL to serialize.
+                services._send_locks.clear()
+                yield first, release, tasks
+            finally:
+                release.set()
+
+
+@pytest.fixture
+def admin_headers(admin_init_data):
+    return {"X-Telegram-Init-Data": admin_init_data}
+
+
+def api_client(settings, sessions, headers):
+    return AsyncClient(
+        transport=ASGITransport(app=create_app(settings, sessions)), base_url="http://test", headers=headers
+    )
+
+
+async def test_two_overlapping_additional_requests_and_worker(pg_payouts, settings, admin_headers, monkeypatch):
+    first, second, wait_locked = pg_payouts
+    payout, users, old = await make_payout(first)
+    path = f"/api/admin/payouts/{payout.id}/send-additional"
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        async with pause_transaction(
+            monkeypatch, "send_additional_payout", left.post(path, json={"user_ids": [users[4].id, users[5].id]})
+        ) as (winner, release, tasks):
+            competing = tasks.create_task(right.post(path, json={"user_ids": [users[5].id, users[6].id]}))
+            await wait_locked()
+            release.set()
+        assert winner.result().json()["added_user_ids"] == [users[4].id, users[5].id]
+        assert competing.result().status_code == 409
+        assert competing.result().json()["detail"] == "payout_sending"
+        repeat = await right.post(path, json={"user_ids": [users[5].id, users[4].id]})
+        assert repeat.json()["added_count"] == 0
+        assert repeat.json()["already_present_user_ids"] == [users[5].id, users[4].id]
+
+        async with second() as session:
+            claimed = await claim_pending_recipients(session, limit=20)
+            await session.commit()
+        bot = FakeTelegram()
+        for row in claimed:
+            await process_recipient(bot, first, settings, row.id)
+        # Restart through the existing recovery path before any per-batch finalization.
+        async with second() as session:
+            await finalize_settled_payouts(session)
+            await session.commit()
+        assert [chat_id for chat_id, _ in bot.messages] == [users[4].telegram_id, users[5].telegram_id]
+        retry = await right.post(path, json={"user_ids": [users[5].id, users[6].id]})
+        assert retry.json()["added_user_ids"] == [users[6].id]
+        assert retry.json()["already_present_user_ids"] == [users[5].id]
+    async with second() as session:
+        recipients = await get_payout_recipients(session, payout.id)
+        assert [row.user_id for row in recipients] == [user.id for user in users[:7]]
+        assert [row.status for row in recipients[:4]] == [row.status for row in old]
+        assert [row.id for row in recipients[:4]] == [row.id for row in old]
+
+
+@pytest.mark.parametrize(
+    ("operation", "action", "rejection"),
+    [
+        ("close", "complete_payout", "payout_closed"),
+        ("cancel", "cancel_payout", "payout_cancelled"),
+        ("delete", "delete_payout", "payout not found"),
+    ],
+)
+@pytest.mark.parametrize("additional_first", [False, True])
+async def test_additional_races_lifecycle_actions(
+    pg_payouts, settings, admin_headers, monkeypatch, operation, action, rejection, additional_first
+):
+    first, second, wait_locked = pg_payouts
+    payout, users, old = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+
+    def lifecycle(client):
+        return client.delete(path) if operation == "delete" else client.post(f"{path}/{operation}")
+
+    def additional(client):
+        return client.post(f"{path}/send-additional", json={"user_ids": [users[1].id]})
+
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        if additional_first:
+            first_op, second_op = additional(left), lifecycle(right)
+        else:
+            first_op, second_op = lifecycle(left), additional(right)
+        async with pause_transaction(
+            monkeypatch, "send_additional_payout" if additional_first else action, first_op
+        ) as (winner, release, tasks):
+            contender = tasks.create_task(second_op)
+            await wait_locked()
+            release.set()
+        assert winner.result().status_code in {200, 204}
+        response = contender.result()
+        if additional_first:
+            assert response.status_code == {"close": 400, "cancel": 200, "delete": 409}[operation]
+        else:
+            assert response.status_code == (404 if operation == "delete" else 409)
+            assert response.json()["detail"] == rejection
+    async with second() as session:
+        rows = await get_payout_recipients(session, payout.id)
+        expected_ids = [users[0].id, users[1].id] if additional_first else [users[0].id]
+        assert [row.user_id for row in rows] == expected_ids
+        assert rows[0].id == old[0].id
+        if additional_first and operation == "cancel":
+            assert await claim_pending_recipients(session, limit=20) == []
+
+
+@pytest.mark.parametrize("additional_first", [False, True])
+async def test_additional_races_mark_paid(pg_payouts, settings, admin_headers, monkeypatch, additional_first):
+    first, second, wait_locked = pg_payouts
+    payout, users, [recipient] = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+
+    def additional(client):
+        return client.post(f"{path}/send-additional", json={"user_ids": [users[0].id, users[1].id]})
+
+    def pay(client):
+        return client.post(f"{path}/recipients/{recipient.id}/mark-paid", json={"expected_snapshot_version": 3})
+
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        if additional_first:
+            first_op, second_op = additional(left), pay(right)
+        else:
+            first_op, second_op = pay(left), additional(right)
+        async with pause_transaction(
+            monkeypatch, "send_additional_payout" if additional_first else "recipient_marked_paid", first_op
+        ) as (winner, release, tasks):
+            contender = tasks.create_task(second_op)
+            await wait_locked()
+            release.set()
+        assert winner.result().status_code == contender.result().status_code == 200
+    async with second() as session:
+        paid, pending = await get_payout_recipients(session, payout.id)
+        assert paid.status == "paid"
+        assert paid.paid_at is not None
+        assert paid.paid_by_admin_id == 123
+        assert paid.payment_profile_snapshot == recipient.payment_profile_snapshot
+        assert paid.payment_snapshot_version == recipient.payment_snapshot_version
+        assert pending.status == "pending"
+
+
+async def test_claim_and_finalize_respect_an_in_flight_addition(pg_payouts, settings, admin_headers, monkeypatch):
+    first, second, wait_locked = pg_payouts
+    payout, users, _ = await make_payout(first, "sent", ("payment_received",))
+
+    async def worker_finalize():
+        async with second() as session:
+            stale = await session.get(Payout, payout.id)
+            assert stale.status == "sent"
+            result = await finalize_payout_after_worker(session, stale)
+            await session.commit()
+            return result
+
+    async with api_client(settings, first, admin_headers) as client:
+        async with pause_transaction(
+            monkeypatch,
+            "send_additional_payout",
+            client.post(f"/api/admin/payouts/{payout.id}/send-additional", json={"user_ids": [users[1].id]}),
+        ) as (winner, release, tasks):
+            async with second() as session:
+                assert await claim_pending_recipients(session, limit=20) == []
+            worker = tasks.create_task(worker_finalize())
+            await wait_locked()
+            release.set()
+        assert winner.result().status_code == 200
+        assert worker.result() is None
+    async with second() as session:
+        [new] = await claim_pending_recipients(session, limit=20)
+        assert new.user_id == users[1].id
+
+
+@pytest.mark.parametrize("additional_first", [False, True])
+async def test_ready_delivery_serializes_with_additional(pg_payouts, settings, monkeypatch, additional_first):
+    first, second, wait_locked = pg_payouts
+    payout, users, _ = await make_payout(first, "sent", ("payment_received",))
+    async with first() as session:
+        assert await queue_payout_ready(session, payout.id)
+        [notice] = await claim_ready_notifications(session)
+        await session.commit()
+
+    async def add(sessions):
+        async with sessions() as session:
+            await send_additional_payout(session, payout.id, actor_telegram_id=123, user_ids=[users[1].id])
+
+    if additional_first:
+        bot = FakeTelegram()
+        async with pause_transaction(monkeypatch, "send_additional_payout", add(first)) as (_, release, tasks):
+            tasks.create_task(deliver_ready_notification(bot, second, notice.id, 123, notice.message, settings))
+            await wait_locked()
+            release.set()
+        assert bot.messages == []
+    else:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowBot(FakeTelegram):
+            async def send_message(self, chat_id, message):
+                await super().send_message(chat_id, message)
+                started.set()
+                await release.wait()
+
+        bot = SlowBot()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(deliver_ready_notification(bot, first, notice.id, 123, notice.message, settings))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                services._send_locks.clear()
+                tasks.create_task(add(second))
+                await wait_locked()
+            finally:
+                release.set()
+        assert bot.messages == [(123, notice.message)]
+
+    async with second() as session:
+        old = await session.scalar(select(PayoutReadyNotification).where(PayoutReadyNotification.id == notice.id))
+        if additional_first:
+            assert old is None
+        else:
+            assert old.delivered_at is not None
