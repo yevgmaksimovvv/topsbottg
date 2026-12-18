@@ -49,6 +49,7 @@ ADMIN_ROUTES = [
     ("DELETE", "/api/admin/payouts/10/recipients/20", None),
     ("POST", "/api/admin/payouts/10/send", None),
     ("POST", "/api/admin/payouts/10/send-selected", {"user_ids": [10]}),
+    ("POST", "/api/admin/payouts/10/send-additional", {"user_ids": [10]}),
     ("POST", "/api/admin/payouts/10/close", None),
     ("POST", "/api/admin/payouts/10/cancel", None),
     ("POST", "/api/admin/payouts/10/recipients/20/retry", None),

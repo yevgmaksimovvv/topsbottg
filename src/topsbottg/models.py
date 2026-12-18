@@ -365,6 +365,7 @@ class Payout(Base, TimestampMixin):
 
 class PayoutRecipient(Base, TimestampMixin):
     __tablename__ = "payout_recipients"
+    __table_args__ = (UniqueConstraint("payout_id", "user_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), nullable=False)
@@ -401,7 +402,11 @@ class PaymentReply(Base, TimestampMixin):
 
 class PayoutReadyNotification(Base, TimestampMixin):
     __tablename__ = "payout_ready_notifications"
-    __table_args__ = (UniqueConstraint("payout_id", name="uq_payout_ready_payout"),)
+    __table_args__ = (
+        UniqueConstraint("payout_id", name="uq_payout_ready_payout"),
+        # A stale worker claim must not target a replacement notification.
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), nullable=False)

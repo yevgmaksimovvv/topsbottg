@@ -10,6 +10,11 @@ import {
 import {
   canUseApi,
   clearNotification,
+  additionalSendLabel,
+  canSendPayout,
+  payoutMemberIds,
+  payoutSendMode,
+  savePayoutSelection,
   payoutPeriodLabel,
   refreshTelegramAuthState,
   setToast,
@@ -33,7 +38,7 @@ import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { parsePeriodInput, plural } from "./utils.js";
+import { parsePeriodInput } from "./utils.js";
 
 let lastFocusedElement = null;
 let goSelectionInFlight = false;
@@ -286,26 +291,26 @@ function bindEvents() {
           }
           return;
         case "send-payout": {
-          const payout = state.selectedPayoutDetail?.payout;
+          if (!canSendPayout()) return;
+          const payout = state.selectedPayoutDetail.payout;
+          const mode = payoutSendMode();
+          const additional = mode === "additional";
+          const revision = state.payoutSelectionRevision;
           const recipientIds = [...state.selectedUsers];
-          const payoutId = Number(state.selectedPayoutId);
           const count = recipientIds.length;
-          if (
-            !canUseApi() ||
-            payout?.status !== "draft" ||
-            !count ||
-            state.loading.sendPayout
-          )
-            return;
           showConfirmation({
-            title: "\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c \u0440\u0430\u0441\u0441\u044b\u043b\u043a\u0443",
-            content: `\u0412\u044b\u043f\u043b\u0430\u0442\u0430: #${payout.id}\n\u041f\u0435\u0440\u0438\u043e\u0434: ${payoutPeriodLabel(payout)}\n\u041f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439: ${count}`,
+            title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
+            content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
             hideClose: true,
-            confirmLabel: `\u0420\u0430\u0437\u043e\u0441\u043b\u0430\u0442\u044c ${count} \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f\u043c`,
+            confirmLabel: additional ? additionalSendLabel(count) : `Разослать ${count} пользователям`,
             onConfirm: () => {
-              const current = state.selectedPayoutDetail?.payout;
-              const stillSelected = [...state.selectedUsers];
-              if (Number(state.selectedPayoutId) !== payoutId || Number(payout.id) !== payoutId || current?.status !== "draft" || state.loading.sendPayout || stillSelected.length !== recipientIds.length || recipientIds.some((id) => !state.selectedUsers.has(id))) return;
+              if (!canSendPayout() || payoutSendMode() !== mode || state.payoutSelectionRevision !== revision) {
+                if (canUseApi()) {
+                  setToast("Выплата или выбор изменились. Подтвердите отправку заново.", "warning");
+                  renderApp();
+                }
+                return;
+              }
               return sendPayout(recipientIds);
             },
           });
@@ -313,13 +318,8 @@ function bindEvents() {
         }
         case "clear-selection":
           state.selectedUsers.clear();
-          state.selectedUsersByPayout.set(
-            Number(state.selectedPayoutId),
-            new Set(),
-          );
+          savePayoutSelection();
           renderUsers();
-          document.querySelector('[data-action="send-payout"]').disabled = true;
-          document.getElementById("selection-bar").classList.add("hidden");
           return;
         case "load-more-users":
           await loadUsers({ reset: false });
@@ -336,7 +336,7 @@ function bindEvents() {
           if (
             !recipient || !payout || state.loading.markPaid ||
             recipient.status !== "payment_received" ||
-            ["draft", "sending", "completed", "cancelled"].includes(payout.status)
+            ["draft", "completed", "cancelled"].includes(payout.status)
           ) return;
           const confirmedPayoutId = Number(payout.id);
           showConfirmation({
@@ -358,7 +358,7 @@ function bindEvents() {
     }
 
     if (event.target.closest("[data-dialog-cancel]")) return;
-    const payoutButton = event.target.closest("[data-payout-id]");
+    const payoutButton = event.target.closest(".payout-row[data-payout-id]");
     if (payoutButton) {
       await selectPayout(Number(payoutButton.dataset.payoutId));
       renderApp();
@@ -377,33 +377,16 @@ function bindEvents() {
     const checkbox = event.target.closest?.("input[data-user-id]");
     if (!checkbox) return;
     const id = Number(checkbox.dataset.userId);
-    if (
-      !canUseApi() ||
-      state.selectedPayoutDetail?.payout?.status !== "draft" ||
-      state.loading.sendPayout
-    ) {
-      checkbox.checked = false;
-      checkbox.closest(".user-row")?.classList.remove("selected");
+    const mode = payoutSendMode();
+    if (!mode || state.loading.sendPayout || (mode === "additional" && payoutMemberIds().has(id))) {
+      checkbox.checked = state.selectedUsers.has(id);
       return;
     }
     checkbox.checked
       ? state.selectedUsers.add(id)
       : state.selectedUsers.delete(id);
-    state.selectedUsersByPayout.set(
-      Number(state.selectedPayoutId),
-      new Set(state.selectedUsers),
-    );
-    checkbox
-      .closest(".user-row")
-      ?.classList.toggle("selected", checkbox.checked);
-    const count = state.selectedUsers.size;
-    document.getElementById("selected-count").textContent =
-      `${count} ${plural(count, "получатель", "получателя", "получателей")}`;
-    document
-      .getElementById("selection-bar")
-      .classList.toggle("hidden", !count || state.activeMobileView !== "users");
-    document.querySelector('[data-action="send-payout"]').disabled =
-      !count || state.loading.sendPayout;
+    savePayoutSelection();
+    renderUsers();
   });
 
   document.addEventListener("submit", (event) => {

@@ -484,7 +484,8 @@ textarea::placeholder {
   gap: 3px;
   min-width: 0;
 }
-.user-group {
+.user-group,
+.user-membership {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;
@@ -1090,13 +1091,12 @@ textarea::placeholder {
   }
   .selection-bar {
     padding: 6px 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(65%);
   }
   .selection-bar strong {
     font-size: 12px;
-  }
-  .selection-bar {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    overflow-wrap: anywhere;
   }
   .selection-bar > div {
     display: flex;
