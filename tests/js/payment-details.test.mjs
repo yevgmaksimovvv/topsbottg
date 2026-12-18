@@ -79,6 +79,26 @@ test("two distinct phones are ambiguous", () => {
   }
 });
 
+test("payment field labels apply to the neighboring fragment only", () => {
+  for (const text of [
+    "9110073893 — ИНН, +79110000001",
+    "9110073893 ИНН; +79110000001",
+    "9110073893 (ИНН) | +79110000001",
+    "ИНН: 9110073893, +79110000001",
+    "ИНН\n9110073893, +79110000001",
+    "ИНН\n\n9110073893\n+79110000001",
+  ]) {
+    assert.deepEqual(extractPaymentPhone(text), {
+      status: "unique",
+      phone: "+79110000001",
+    }, text);
+  }
+  assert.deepEqual(
+    extractPaymentPhone("Моб. +79110073893, карта 0000 0000 0000 0000, +79110000001"),
+    { status: "ambiguous" },
+  );
+});
+
 test("non-phone, partial and unsupported fragments do not yield a number", () => {
   const samples = [
     "",
@@ -105,6 +125,9 @@ test("non-phone, partial and unsupported fragments do not yield a number", () =>
     "Номер карты 9110073893",
     "счёт: + 7 (911) 00-7-38 93",
     "ИНН: 9110073893",
+    "ИНН\n9110073893",
+    "9110073893 — ИНН",
+    "9110073893 — ИНН +79110000001",
     "ИНН:\n9110073893",
     "ИНН:\r\n9110073893",
     "Сумма 9110073893",

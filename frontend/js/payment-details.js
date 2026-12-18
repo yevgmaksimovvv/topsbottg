@@ -27,8 +27,13 @@ const fieldLabel = new RegExp(
   "giu",
 );
 const amountUnit = /^[\p{Zs}\t]*(?:₽|руб\p{L}*(?!\p{L})|RUB\b)/iu;
-const parentheticalNonPhoneLabel = new RegExp(
-  String.raw`^[\p{Zs}\t]*\([\p{Zs}\t]*(?:${otherLabels})[\p{Zs}\t]*\)`,
+const suffixNonPhoneLabel = new RegExp(
+  [
+    String.raw`^\)*[\p{Zs}\t]*(?:`,
+    String.raw`\([\p{Zs}\t]*(?:${otherLabels})[\p{Zs}\t]*\)|`,
+    String.raw`[\p{Dash}:][\p{Zs}\t]*(?:${otherLabels})(?![\p{L}\p{N}_])|`,
+    String.raw`(?:${otherLabels})\.?[\p{Zs}\t]*(?=$|[,;|]))`,
+  ].join(""),
   "iu",
 );
 
@@ -36,23 +41,29 @@ export function extractPaymentPhone(text) {
   const phones = new Set();
   let heading;
   for (const line of text.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/u)) {
-    const labels = [...line.matchAll(fieldLabel)];
-    let labelIndex = 0;
-    let label = heading;
-    const lastLabel = labels.at(-1);
-    heading = lastLabel && /^\s*:\s*$/.test(line.slice(lastLabel.index + lastLabel[0].length))
-      ? lastLabel[0]
-      : undefined;
-    for (const { 0: fragment, index } of line.matchAll(numericFragment)) {
-      while (labelIndex < labels.length && labels[labelIndex].index < index)
-        label = labels[labelIndex++][0];
+    if (!line.trim()) continue;
+    const fragments = [...line.matchAll(numericFragment)];
+    if (!fragments.length) {
+      const label = [...line.matchAll(fieldLabel)].at(-1);
+      heading = label && /^\s*[.:]?\s*$/.test(line.slice(label.index + label[0].length))
+        ? label[0]
+        : undefined;
+      continue;
+    }
+
+    let previousEnd = 0;
+    for (const { 0: fragment, index } of fragments) {
+      const field = line.slice(previousEnd, index).split(/[,;|]/u);
+      const label = [...field.at(-1).matchAll(fieldLabel)].at(-1)?.[0]
+        ?? (previousEnd === 0 && field.length === 1 ? heading : undefined);
+      previousEnd = index + fragment.length;
       if (label && !phoneLabel.test(label)) continue;
 
       const before = line.slice(0, index);
-      const after = line.slice(index + fragment.length);
+      const after = line.slice(previousEnd);
       if (/[\p{L}\p{N}_+]$/u.test(before) || /^[\p{L}\p{N}_]/u.test(after))
         continue;
-      if (amountUnit.test(after) || parentheticalNonPhoneLabel.test(after)) continue;
+      if (amountUnit.test(after) || suffixNonPhoneLabel.test(after)) continue;
 
       // Validate the entire fragment before considering any shorter format.
       const digits = fragment.replace(/\D/g, "");
@@ -64,6 +75,7 @@ export function extractPaymentPhone(text) {
         phones.add(`+7${digits}`);
       }
     }
+    heading = undefined;
   }
 
   if (phones.size === 1) return { status: "unique", phone: [...phones][0] };

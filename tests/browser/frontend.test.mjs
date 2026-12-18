@@ -867,7 +867,7 @@ test("responsive Mini App and payout workflows", async (t) => {
           : recipient,
       );
     };
-    const newDetails = "Тестовый банк · + 7 (911) 00-0-00 01";
+    const newDetails = "9110073893 — ИНН, +79110000001";
     replaceSnapshot(newDetails);
     const pendingSnapshot = delayNextRequest("/api/admin/payouts/38/recipients");
     const refreshStarted = page.waitForRequest(
@@ -890,7 +890,8 @@ test("responsive Mini App and payout workflows", async (t) => {
 
     for (const [text, message] of [
       ["Карта: 0000 0000 0000 0000", "Телефон не найден"],
-      ["9110073893\n+7 (911) 000-00-01", "Найдено несколько номеров. Выберите нужный вручную"],
+      ["ИНН\n9110073893", "Телефон не найден"],
+      ["Моб. +79110073893, карта 0000 0000 0000 0000, +79110000001", "Найдено несколько номеров. Выберите нужный вручную"],
     ]) {
       replaceSnapshot(text);
       notifySnapshotChange();
