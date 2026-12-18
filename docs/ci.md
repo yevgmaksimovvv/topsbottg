@@ -15,7 +15,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 | `tests/js/**` | `lint` (внутри него запускаются JS-тесты) |
 | Обычные Python-тесты | `lint`, `python` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
-| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` также `postgres`, для `scripts/ci/**` все проверки) |
+| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres`, для `scripts/ci/**` все проверки) |
 | `scripts/check_nginx_mime.py` | `lint`, `python`, `package` |
 | `nginx/**`, `docker-compose.yml` | `python`, `package` |
 | `.env.example` | `python` |
@@ -81,4 +81,4 @@ POSTGRES_TEST_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/topsbott
 
 Для запрета слияния PR с красным CI задайте `checks` как обязательную проверку в правилах защиты `main`. Сам workflow не блокирует ручное слияние на уровне GitHub.
 
-Интеграционные тесты внешнего резервирования находятся в `tests/test_offsite_backup.py`. Python job устанавливает официальный restic 0.20.0 с проверкой SHA-256; тесты используют только синтетический архив и локальный зашифрованный restic-репозиторий, не production endpoint и не пользовательские данные.
+Интеграционные тесты внешнего резервирования находятся в `tests/test_offsite_backup.py`. Python job устанавливает официальный restic 0.20.0 с проверкой SHA-256; тесты используют синтетические архивы в локальных зашифрованных репозиториях restic, включая подключение к отдельному OpenSSH на loopback.

@@ -45,7 +45,7 @@ function renderRow(recipient, payoutStatus) {
   const details = paymentSnapshotText(recipient.payment_profile_snapshot);
   const canMarkPaid =
     recipient.status === "payment_received" &&
-    !["draft", "sending", "completed", "cancelled"].includes(payoutStatus) &&
+    !["draft", "completed", "cancelled"].includes(payoutStatus) &&
     !state.recipientRefreshRequired[id];
   const operationError = state.recipientOperationError[id];
   const payoutIsFinal = ["completed", "cancelled"].includes(payoutStatus);

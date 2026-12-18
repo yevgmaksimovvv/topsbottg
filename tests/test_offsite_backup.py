@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backup-offsite.sh"
 REAL_RESTIC = shutil.which("restic")
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux offsite backup harness")
+READY = "topsbottg-postgres,topsbottg-postgres-verified"
+PENDING = "topsbottg-postgres-pending"
 
 
 @pytest.fixture
@@ -22,7 +25,8 @@ def project(tmp_path: Path):
     root = tmp_path / "project"
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    shutil.copy2(SCRIPT, scripts / "backup-offsite.sh")
+    for name in (SCRIPT.name, "backup-archive.sh", "backup-offsite-snapshots.py"):
+        shutil.copy2(SCRIPT.with_name(name), scripts / name)
 
     backup_dir = tmp_path / "backups with spaces"
     backup_dir.mkdir(mode=0o700)
@@ -76,12 +80,18 @@ def write_config(project, repository: str, password: str = "synthetic-restic-pas
     return password_file
 
 
-def create_archive(project, name="topsbottg-20261212T030000Z-abcdefghij.dump", content=None):
+def create_archive(project, name=None, content=None, *, source_time=None, write_delay=5):
+    if source_time is None:
+        source_time = datetime.now(UTC) - timedelta(seconds=10)
+    if name is None:
+        name = f"topsbottg-{source_time:%Y%m%dT%H%M%SZ}-abcdefghij.dump"
     if content is None:
         content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"SYNTHETIC_ONLY_PAYLOAD\n"
     path = project["backup_dir"] / name
     path.write_bytes(content)
     path.chmod(0o600)
+    mtime = int(source_time.timestamp()) + write_delay
+    os.utime(path, (mtime, mtime))
     return path
 
 
@@ -119,9 +129,9 @@ def run_offsite(project, *args, **changes):
     )
 
 
-def list_snapshots(project, repository: Path):
+def list_snapshots(project, repository: Path, tag=READY):
     result = subprocess.run(
-        [REAL_RESTIC, "snapshots", "--json", "--tag", "topsbottg-postgres"],
+        [REAL_RESTIC, "snapshots", "--json", *(["--tag", tag] if tag else [])],
         env=restic_env(project, repository),
         check=True,
         capture_output=True,
@@ -223,43 +233,62 @@ def test_encrypted_backup_restore_and_idempotent_repeat(project):
     assert len(list_snapshots(project, repository)) == 1
 
 
-def test_changed_archive_with_same_path_and_size_is_uploaded(project):
+def test_retention_keeps_the_current_version_in_an_occupied_calendar_slot(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
-    first_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"A" * 128
-    second_content = b"TOPSBOT_SYNTHETIC_DUMP\n" + b"B" * 128
-    assert len(first_content) == len(second_content)
-    archive = create_archive(project, content=first_content)
+    source_time = (datetime.now(UTC) - timedelta(minutes=10)).replace(second=30, microsecond=0)
+    history_dir = project["root"] / "history" / ".offsite-staging"
+    history_dir.mkdir(parents=True)
+    for seconds in (-1, 1):
+        stamp = source_time + timedelta(seconds=seconds)
+        history_archive = history_dir / f"topsbottg-{stamp:%Y%m%dT%H%M%SZ}-abcdefghij.dump"
+        history_archive.write_bytes(b"synthetic history")
+        subprocess.run(
+            [
+                REAL_RESTIC, "backup", "--time", stamp.strftime("%F %T"),
+                "--tag", READY, "--", str(history_archive),
+            ],
+            env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
+        )
+    history_ids = {item["id"] for item in list_snapshots(project, repository)}
 
-    first = run_offsite(project)
-    assert first.returncode == 0, first.stderr
-    old_stat = archive.stat()
-    archive.write_bytes(second_content)
-    archive.chmod(0o600)
-    os.utime(archive, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    old_snapshot_ids = set()
+    for version in range(5):
+        content = b"TOPSBOT_SYNTHETIC_DUMP\n" + bytes([ord("A") + version]) * 128
+        archive = create_archive(project, content=content, source_time=source_time)
 
-    second = run_offsite(project)
-    assert second.returncode == 0, second.stderr
-    snapshots = list_snapshots(project, repository)
-    assert len(snapshots) == 2  # Restic keeps both the oldest and newest snapshot.
-    latest = max(snapshots, key=lambda item: item["time"])
+        result = run_offsite(project)
+        assert result.returncode == 0, result.stderr
+        assert "Offsite backup created:" in result.stdout
+        prefix = result.stdout.split()[-1]
+        snapshots = list_snapshots(project, repository)
+        matches = [item for item in snapshots if item["id"].startswith(prefix)]
+        assert len(matches) == 1, f"Reported snapshot disappeared during retention: {prefix}"
+        (snapshot,) = matches
+        snapshot_id = snapshot["id"]
+        assert datetime.fromisoformat(snapshot["time"]) == source_time
+        assert {item["id"] for item in snapshots} == history_ids | {snapshot_id}
+        assert snapshot_id not in old_snapshot_ids
+        old_snapshot_ids.add(snapshot_id)
+
+    repeat = run_offsite(project)
+    assert repeat.returncode == 0, repeat.stderr
+    assert "Offsite backup already verified:" in repeat.stdout
+    assert repeat.stdout.split()[-1] == snapshot_id[:12]
     restored = subprocess.run(
-        [REAL_RESTIC, "dump", latest["id"], str(project["backup_dir"] / ".offsite-staging" / archive.name)],
-        env=restic_env(project, repository),
-        check=True,
-        capture_output=True,
-        timeout=30,
+        [REAL_RESTIC, "dump", snapshot_id, str(project["backup_dir"] / ".offsite-staging" / archive.name)],
+        env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
     )
-    assert hashlib.sha256(restored.stdout).digest() == hashlib.sha256(second_content).digest()
-    assert archive.exists()
+    assert hashlib.sha256(restored.stdout).digest() == hashlib.sha256(content).digest()
+    assert archive.read_bytes() == content
 
 
 def test_retention_groups_different_archive_paths_and_keeps_local_files(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
 
-    history_dir = project["root"] / "historical archives"
-    history_dir.mkdir()
+    history_dir = project["root"] / "historical archives" / ".offsite-staging"
+    history_dir.mkdir(parents=True)
     # Fixed UTC history makes calendar boundaries independent of the test date.
     # The current upload occupies one daily, weekly and monthly slot.
     daily = [
@@ -276,14 +305,14 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
         monthly.append(datetime(year, month + 1, 15, 12, tzinfo=UTC))
     history = daily + weekly + monthly + [daily[0] - timedelta(hours=1)]
     history_paths = {}
-    for snapshot_time in history:
-        history_archive = history_dir / snapshot_time.strftime("historical-%Y%m%dT%H%M%SZ.dump")
+    for index, snapshot_time in enumerate(history):
+        history_archive = history_dir / f"topsbottg-{snapshot_time:%Y%m%dT%H%M%SZ}-{index:010d}.dump"
         history_paths[snapshot_time] = history_archive
         history_archive.write_bytes(
             b"TOPSBOT_SYNTHETIC_DUMP\n" + history_archive.name.encode()
         )
         history_archive.chmod(0o600)
-        old_mtime = snapshot_time.timestamp() - 1
+        old_mtime = snapshot_time.timestamp() + 1
         os.utime(history_archive, (old_mtime, old_mtime))
         subprocess.run(
             [
@@ -291,10 +320,8 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
                 "backup",
                 "--time",
                 snapshot_time.strftime("%Y-%m-%d %H:%M:%S"),
-                "--group-by",
-                "host,tags",
                 "--tag",
-                "topsbottg-postgres",
+                f"{READY},topsbottg-sha256-{hashlib.sha256(history_archive.read_bytes()).hexdigest()}",
                 "--force",
                 "--",
                 str(history_archive),
@@ -304,6 +331,19 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
             capture_output=True,
             timeout=30,
         )
+
+    legacy = history_dir / "topsbottg-20200101T010000Z-legacy2020.dump"
+    legacy.write_bytes(b"synthetic legacy bytes")
+    pending = history_dir / "topsbottg-20200101T010000Z-pending123.dump"
+    pending.write_bytes(b"synthetic pending bytes")
+    for tag, path in (("topsbottg-postgres", legacy), (PENDING, pending)):
+        subprocess.run(
+            [REAL_RESTIC, "backup", "--time", "2020-01-01 01:00:00", "--tag", tag, "--", str(path)],
+            env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
+        )
+    protected = {item["id"] for item in list_snapshots(project, repository, None)} - {
+        item["id"] for item in list_snapshots(project, repository)
+    }
 
     current_archive = create_archive(project)
     result = run_offsite(project)
@@ -322,6 +362,8 @@ def test_retention_groups_different_archive_paths_and_keeps_local_files(project)
     assert set(actual) == expected
     assert current_archive.exists()
     assert all(path.exists() for path in history_paths.values())
+    assert protected <= {item["id"] for item in list_snapshots(project, repository, None)}
+    assert legacy.exists() and pending.exists()
 
 
 @pytest.mark.skipif(REAL_RESTIC is None, reason="restic is not installed")
@@ -438,16 +480,110 @@ def test_invalid_or_missing_local_archive_is_rejected(project):
     assert list_snapshots(project, repository) == []
 
 
-def test_stale_local_archive_is_rejected(project):
+@pytest.mark.parametrize(
+    ("stamp_seconds_ago", "write_delay", "name", "error"),
+    [
+        (27 * 3600, 5, None, "older than 26 hours"),
+        (-600, 5, None, "future timestamp"),
+        (600, -1, None, "mtime does not agree"),
+        (600, 121, None, "mtime does not agree"),
+        (600, 601, None, "mtime does not agree"),
+        (600, 5, "topsbottg-20260230T030000Z-abcdefghij.dump", "invalid timestamp"),
+    ],
+)
+def test_invalid_local_archive_timestamp_is_rejected(
+    project, stamp_seconds_ago, write_delay, name, error,
+):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
-    archive = create_archive(project)
-    old = time.time() - 27 * 3600
-    os.utime(archive, (old, old))
+    source_time = datetime.now(UTC) - timedelta(seconds=stamp_seconds_ago)
+    archive = create_archive(project, name, source_time=source_time, write_delay=write_delay)
 
     result = run_offsite(project)
     assert result.returncode != 0
-    assert "older than 26 hours" in result.stderr
+    assert error in result.stderr
+    assert list_snapshots(project, repository, None) == []
+    assert archive.exists()
+
+
+def test_recently_uploaded_archive_uses_source_time_and_utc(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    source_time = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=25)
+    archive = create_archive(project, source_time=source_time, write_delay=23)
+
+    result = run_offsite(project, TZ="America/New_York")
+    assert result.returncode == 0, result.stderr
+    (snapshot,) = list_snapshots(project, repository)
+    assert datetime.fromisoformat(snapshot["time"]) == source_time
+    result = run_offsite(project, "--check", TZ="America/New_York")
+    assert result.returncode == 0, result.stderr
+    assert 25 * 3600 <= int(result.stdout.split("age=")[1].strip().removesuffix("s")) < 26 * 3600
+    assert archive.exists()
+
+
+def test_legacy_and_invalid_snapshot_formats_are_untrusted(project):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    source_time = datetime.now(UTC) - timedelta(hours=27)
+    archive = create_archive(project, source_time=source_time)
+    staging = project["backup_dir"] / ".offsite-staging"
+    staging.mkdir()
+    old = staging / archive.name
+    os.link(archive, old)
+    unknown = staging / "unknown-format.dump"
+    unknown.write_bytes(b"synthetic unknown path")
+
+    for path, tag in ((old, "topsbottg-postgres"), (old, READY), (unknown, READY)):
+        subprocess.run(
+            [REAL_RESTIC, "backup", "--tag", tag, "--", str(path)],
+            env=restic_env(project, repository), check=True, capture_output=True, timeout=30,
+        )
+
+    result = run_offsite(project, "--check")
+    assert result.returncode != 0
+    assert "missing or invalid verified snapshot" in result.stderr
+    assert len(list_snapshots(project, repository, None)) == 3
+    assert archive.exists()
+
+
+@pytest.mark.parametrize("failure", ["exit 1", "printf 'synthetic wrong content'"])
+def test_failed_readback_stays_pending_and_retries_without_duplicate(project, failure):
+    repository = project["root"] / "restic repository"
+    init_repository(project, repository)
+    archive = create_archive(project)
+    wrapper = project["bin_dir"] / "restic"
+    wrapper.write_text(
+        f'''#!/usr/bin/env bash
+set -eu
+if [[ "$1" == "dump" ]]; then
+  {failure}
+  exit 0
+fi
+exec "$REAL_RESTIC" "$@"
+''',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    pending_id = None
+    for _ in range(2):
+        result = run_offsite(project, REAL_RESTIC=REAL_RESTIC)
+        assert result.returncode != 0
+        assert "could not be read back" in result.stderr
+        assert run_offsite(project, "--check", REAL_RESTIC=REAL_RESTIC).returncode != 0
+        (snapshot,) = list_snapshots(project, repository, None)
+        assert PENDING in snapshot["tags"]
+        assert pending_id is None or snapshot["id"] == pending_id
+        pending_id = snapshot["id"]
+
+    wrapper.unlink()
+    result = run_offsite(project)
+    assert result.returncode == 0, result.stderr
+    assert "Offsite backup verified pending:" in result.stdout
+    (snapshot,) = list_snapshots(project, repository, None)
+    assert snapshot["original"] == pending_id
+    assert PENDING not in snapshot["tags"]
+    assert run_offsite(project, "--check").returncode == 0
     assert archive.exists()
 
 
@@ -455,10 +591,14 @@ def test_stale_local_archive_is_rejected(project):
 def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
     repository = project["root"] / "restic repository"
     init_repository(project, repository)
-    archive = create_archive(project)
     snapshot_time = datetime.now(UTC) - timedelta(hours=27)
+    archive = create_archive(project, source_time=snapshot_time)
+    staging = project["backup_dir"] / ".offsite-staging"
+    staging.mkdir()
+    staged = staging / archive.name
+    os.link(archive, staged)
     old_time = snapshot_time.strftime("%Y-%m-%d %H:%M:%S")
-    old_mtime = snapshot_time.timestamp() - 1
+    old_mtime = snapshot_time.timestamp() + 1
     os.utime(archive, (old_mtime, old_mtime))
     subprocess.run(
         [
@@ -467,9 +607,9 @@ def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
             "--time",
             old_time,
             "--tag",
-            "topsbottg-postgres",
+            READY,
             "--",
-            str(archive),
+            str(staged),
         ],
         env=restic_env(project, repository),
         check=True,
@@ -479,7 +619,7 @@ def test_remote_freshness_check_rejects_snapshot_older_than_26_hours(project):
 
     result = run_offsite(project, "--check")
     assert result.returncode != 0
-    assert "stale or future snapshot" in result.stderr
+    assert "stale snapshot" in result.stderr
     assert archive.exists()
 
 
@@ -509,40 +649,112 @@ sleep 5
     assert not list(staging_dir.glob("topsbottg-*.dump"))
 
 
-def test_sftp_command_enforces_private_identity_and_host_verification(project):
-    archive = create_archive(project)
-    config_dir = project["config_dir"]
-    write_config(project, "sftp://backup-user@backup.example.invalid//srv/restic/topsbottg")
-    identity = config_dir / "id_ed25519"
-    identity.write_text("synthetic-private-key\n", encoding="utf-8")
-    identity.chmod(0o600)
-    known_hosts = config_dir / "known_hosts"
-    known_hosts.write_text("backup.example.invalid ssh-ed25519 AAAATESTKEY\n", encoding="utf-8")
-    known_hosts.chmod(0o600)
+def test_sftp_nondefault_port_pinned_host_key_and_network_failure(project):
+    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    if REAL_RESTIC is None or not Path(sshd).is_file() or not shutil.which("ssh-keygen"):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("The runner must provide restic and OpenSSH client/server")
+        pytest.skip("restic and OpenSSH client/server are required")
 
-    calls = project["root"] / "sftp-restic-calls"
-    wrapper = project["bin_dir"] / "restic"
-    wrapper.write_text(
-        """#!/usr/bin/env bash
-set -eu
-printf '%s\n' "$*" >> "$RESTIC_CALLS"
-exit 1
-""",
+    config_dir = project["config_dir"]
+    server_dir = project["root"] / "sshd"
+    server_dir.mkdir(mode=0o700)
+    host_key = server_dir / "host_key"
+    identity = config_dir / "id_ed25519"
+    for key in (host_key, identity):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+
+    authorized = server_dir / "authorized_keys"
+    shutil.copyfile(identity.with_suffix(".pub"), authorized)
+    authorized.chmod(0o600)
+    user = subprocess.check_output(["id", "-un"], text=True).strip()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    assert port != 22
+    server_config = server_dir / "sshd_config"
+    server_config.write_text(
+        f'''ListenAddress 127.0.0.1
+Port {port}
+HostKey "{host_key}"
+AuthorizedKeysFile "{authorized}"
+PidFile "{server_dir / "sshd.pid"}"
+AllowUsers {user}
+# This disposable daemon reads authorized_keys from a private test directory under /tmp.
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+Subsystem sftp internal-sftp
+''',
         encoding="utf-8",
     )
-    wrapper.chmod(0o755)
+    client_config = config_dir / "ssh_config"
+    known_hosts = config_dir / "known_hosts"
+    host_public_key = " ".join(host_key.with_suffix(".pub").read_text().split()[:2])
+    wrong_public_key = " ".join(identity.with_suffix(".pub").read_text().split()[:2])
+    client_config.write_text(
+        f'''Host topsbottg-offsite
+    HostName 127.0.0.1
+    Port {port}
+    User {user}
+    IdentityFile "{identity}"
+    UserKnownHostsFile "{known_hosts}"
+    GlobalKnownHostsFile /dev/null
+    BatchMode yes
+    StrictHostKeyChecking yes
+    IdentitiesOnly yes
+''',
+        encoding="utf-8",
+    )
+    pinned_key = f"[127.0.0.1]:{port} {host_public_key}\n"
+    known_hosts.write_text(pinned_key, encoding="utf-8")
+    client_config.chmod(0o600)
+    known_hosts.chmod(0o600)
 
-    result = run_offsite(project, RESTIC_CALLS=str(calls))
-    assert result.returncode != 0
-    command = calls.read_text(encoding="utf-8")
-    assert "sftp.command=ssh" in command
-    assert "-i" in command and "id_ed25519" in command
-    assert "UserKnownHostsFile=" in command and "known_hosts" in command
-    assert "BatchMode=yes" in command
-    assert "StrictHostKeyChecking=yes" in command
-    assert "GlobalKnownHostsFile=/dev/null" in command
-    assert "ServerAliveInterval=60" in command
-    assert "ServerAliveCountMax=5" in command
-    assert "backup-user@backup.example.invalid" in command
-    assert "-s sftp" in command
+    uri = f"sftp:topsbottg-offsite:{project['root'] / 'remote repository'}"
+    write_config(project, uri)
+    restic = [REAL_RESTIC, "-o", f'"sftp.args=-F ""{client_config}"""']
+    server_log = server_dir / "sshd.log"
+    with server_log.open("wb") as log, subprocess.Popen(
+        [sshd, "-D", "-e", "-f", server_config], stderr=log,
+    ) as server:
+        try:
+            deadline = time.monotonic() + 5
+            while server.poll() is None and time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                pytest.fail(server_log.read_text())
+
+            initialized = subprocess.run(
+                [*restic, "init"], env=restic_env(project, uri),
+                capture_output=True, timeout=30, text=True,
+            )
+            assert initialized.returncode == 0, initialized.stderr + server_log.read_text()
+            archive = create_archive(project)
+            result = run_offsite(project, TOPSBOT_OFFSITE_TESTING="0")
+            assert result.returncode == 0, result.stderr + server_log.read_text()
+            assert run_offsite(project, "--check", TOPSBOT_OFFSITE_TESTING="0").returncode == 0
+
+            known_hosts.write_text(f"[127.0.0.1]:{port} {wrong_public_key}\n", encoding="utf-8")
+            mismatch = subprocess.run(
+                ["ssh", "-F", client_config, "-s", "topsbottg-offsite", "sftp"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            )
+            assert mismatch.returncode != 0
+            assert "REMOTE HOST IDENTIFICATION HAS CHANGED" in mismatch.stderr
+            rejected = run_offsite(project, "--check", TOPSBOT_OFFSITE_TESTING="0")
+            assert rejected.returncode != 0
+            assert "unavailable" in rejected.stderr
+            known_hosts.write_text(pinned_key, encoding="utf-8")
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
+    disconnected = run_offsite(project, TOPSBOT_OFFSITE_TESTING="0")
+    assert disconnected.returncode != 0
+    assert "Unable to access the offsite repository" in disconnected.stderr
     assert archive.exists()

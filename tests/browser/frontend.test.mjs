@@ -769,7 +769,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page.locator('[data-mobile-view="users"]').click();
     assert.equal(
       await page.locator("input[data-user-id]").first().isEnabled(),
-      false,
+      true,
     );
     assert.equal(
       await page.locator("#selected-count").innerText(),
@@ -1497,6 +1497,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       ).length,
       detailRequestsBeforeFailure + 1,
     );
+    await waitForPayoutContext(40);
     assert.equal((await readPayoutState()).selectedPayoutId, 40);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
     assert.deepEqual((await readPayoutState()).selectedUsers, [2, 3]);

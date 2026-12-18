@@ -10,9 +10,10 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from string import Formatter
 
-from sqlalchemy import event, exists, func, or_, select, text, update
+from sqlalchemy import delete, event, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -258,6 +259,14 @@ class PayoutClosedConflict(ValueError):
     """Payment may not be recorded for a closed or cancelled payout."""
 
 
+class AdditionalPayoutConflict(ValueError):
+    """The payout status prevents an additional delivery."""
+
+
+class InvalidAdditionalRecipients(ValueError):
+    """Some new recipients do not satisfy the registration requirements."""
+
+
 def payment_profile_snapshot(profile: PaymentProfile) -> dict[str, str | None]:
     return {
         "raw_payment_details": profile.raw_payment_details,
@@ -441,7 +450,7 @@ async def log_audit(
                 action=action,
                 entity_type=entity_type,
                 entity_id=entity_id,
-                metadata=metadata,
+                meta=metadata,
             )
         )
     except Exception as exc:
@@ -623,6 +632,13 @@ async def soft_delete_payment_profile(session: AsyncSession, user: User) -> None
         )
 
 
+_REGISTERED_USER_CONDITIONS = (
+    User.registration_completed_at.is_not(None),
+    func.length(func.trim(User.full_name)) > 0,
+    func.trim(User.full_name) != "Без ФИО",
+)
+
+
 async def list_users(
     session: AsyncSession,
     *,
@@ -645,11 +661,7 @@ async def list_users(
     )
     stmt = select(User.id).order_by(func.lower(User.full_name), User.id)
     if registered_only:
-        stmt = stmt.where(
-            User.registration_completed_at.is_not(None),
-            func.length(func.trim(User.full_name)) > 0,
-            func.trim(User.full_name) != "Без ФИО",
-        )
+        stmt = stmt.where(*_REGISTERED_USER_CONDITIONS)
     if study_group_id is not None:
         stmt = stmt.where(User.study_group_id == study_group_id)
     if search:
@@ -823,7 +835,7 @@ async def update_payout(session: AsyncSession, payout: Payout, *, actor_telegram
             action="update_payout",
             entity_type="payout",
             entity_id=str(payout.id),
-            metadata=payload,
+            metadata={"changed_fields": sorted(payload)},
         )
     except Exception as exc:
         _log_payout_action(
@@ -1014,6 +1026,81 @@ async def send_selected_payout(
     return payout, recipients
 
 
+async def send_additional_payout(
+    session: AsyncSession,
+    payout_id: int,
+    *,
+    actor_telegram_id: int,
+    user_ids: Sequence[int],
+) -> tuple[Payout, list[int], list[int]]:
+    if not 1 <= payout_id <= 2**31 - 1:
+        raise LookupError("payout not found")
+    unique_ids = list(dict.fromkeys(user_ids))
+    async with payout_send_lock(payout_id, session):
+        payout = await session.scalar(
+            select(Payout).where(Payout.id == payout_id).with_for_update().execution_options(populate_existing=True)
+        )
+        if payout is None or payout.deleted_at is not None:
+            raise LookupError("payout not found")
+        conflict = {
+            PayoutStatus.draft.value: "payout_not_sent",
+            PayoutStatus.completed.value: "payout_closed",
+            PayoutStatus.cancelled.value: "payout_cancelled",
+        }.get(payout.status)
+        if conflict:
+            raise AdditionalPayoutConflict(conflict)
+
+        existing_ids = set(await session.scalars(
+            select(PayoutRecipient.user_id).where(PayoutRecipient.payout_id == payout_id)
+        ))
+        already_present = [user_id for user_id in unique_ids if user_id in existing_ids]
+        added = [user_id for user_id in unique_ids if user_id not in existing_ids]
+        if not added:
+            return payout, added, already_present
+        if payout.status == PayoutStatus.sending.value:
+            raise AdditionalPayoutConflict("payout_sending")
+
+        # Payment operations lock User before Payout. Check registration without locking User rows.
+        for batch in batched(added, 500):
+            registered_ids = set(await session.scalars(
+                select(User.id).where(User.id.in_(batch), *_REGISTERED_USER_CONDITIONS)
+            ))
+            if len(registered_ids) != len(batch):
+                raise InvalidAdditionalRecipients("Users must exist and be registered")
+        session.add_all(
+            PayoutRecipient(payout_id=payout_id, user_id=user_id, status=RecipientStatus.pending.value)
+            for user_id in added
+        )
+        payout.status = PayoutStatus.sending.value
+        await session.execute(
+            delete(PayoutReadyNotification).where(
+                PayoutReadyNotification.payout_id == payout_id,
+                PayoutReadyNotification.delivered_at.is_(None),
+            )
+        )
+        action = "send_additional_payout"
+        await log_audit(
+            session,
+            actor_telegram_id=actor_telegram_id,
+            action=action,
+            entity_type="payout",
+            entity_id=str(payout_id),
+            metadata={"added_count": len(added)},
+        )
+        queue_admin_events(
+            session,
+            [
+                (event_type, {"payout_id": payout_id, "reason": action})
+                for event_type in (
+                    ADMIN_EVENT_PAYOUT_CHANGED,
+                    ADMIN_EVENT_PAYOUTS_CHANGED,
+                    ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
+                )
+            ],
+        )
+    return payout, added, already_present
+
+
 async def cancel_payout(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
     _log_payout_action(
         "payout_action_requested",
@@ -1072,6 +1159,7 @@ async def cancel_payout(session: AsyncSession, payout: Payout, *, actor_telegram
 
 
 async def add_recipients(session: AsyncSession, payout: Payout, user_ids: Sequence[int]) -> list[PayoutRecipient]:
+    user_ids = list(dict.fromkeys(user_ids))
     _log_payout_action(
         "payout_action_requested",
         "Запрошено добавление получателей",
@@ -1682,6 +1770,22 @@ async def claim_pending_recipients(session: AsyncSession, *, limit: int) -> list
     return list(rows)
 
 
+async def finalize_settled_payouts(session: AsyncSession) -> None:
+    active_delivery = exists(
+        select(1).where(
+            PayoutRecipient.payout_id == Payout.id,
+            PayoutRecipient.status.in_([RecipientStatus.pending.value, RecipientStatus.sending.value]),
+        )
+    )
+    payouts = list(await session.scalars(
+        select(Payout)
+        .where(Payout.status == PayoutStatus.sending.value, Payout.deleted_at.is_(None), ~active_delivery)
+        .order_by(Payout.id)
+    ))
+    for payout in payouts:
+        await finalize_payout_after_worker(session, payout)
+
+
 async def finalize_payout_after_worker(session: AsyncSession, payout: Payout) -> Payout | None:
     locked_payout = await session.scalar(
         select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
@@ -1689,11 +1793,7 @@ async def finalize_payout_after_worker(session: AsyncSession, payout: Payout) ->
     if (
         locked_payout is None
         or locked_payout.deleted_at is not None
-        or locked_payout.status
-        in {
-            PayoutStatus.cancelled.value,
-            PayoutStatus.completed.value,
-        }
+        or locked_payout.status != PayoutStatus.sending.value
     ):
         return None
     payout = locked_payout
@@ -1844,13 +1944,14 @@ async def settle_ready_notification(
 async def get_latest_replies_for_recipients(
     session: AsyncSession, recipient_ids: Sequence[int]
 ) -> dict[int, PaymentReply]:
-    if not recipient_ids:
-        return {}
-    latest = (
-        select(func.max(PaymentReply.id).label("reply_id"))
-        .where(PaymentReply.payout_recipient_id.in_(recipient_ids))
-        .group_by(PaymentReply.payout_recipient_id)
-        .subquery()
-    )
-    rows = await session.scalars(select(PaymentReply).join(latest, PaymentReply.id == latest.c.reply_id))
-    return {reply.payout_recipient_id: reply for reply in rows}
+    replies: dict[int, PaymentReply] = {}
+    for batch in batched(recipient_ids, 500):
+        latest = (
+            select(func.max(PaymentReply.id).label("reply_id"))
+            .where(PaymentReply.payout_recipient_id.in_(batch))
+            .group_by(PaymentReply.payout_recipient_id)
+            .subquery()
+        )
+        rows = await session.scalars(select(PaymentReply).join(latest, PaymentReply.id == latest.c.reply_id))
+        replies.update((reply.payout_recipient_id, reply) for reply in rows)
+    return replies

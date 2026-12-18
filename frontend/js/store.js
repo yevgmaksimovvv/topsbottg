@@ -1,6 +1,6 @@
 import { AUTO_HIDE_TOAST_MS, COMPOSER_IDS, USERS_LIMIT } from "./constants.js";
 import { composerPeriodLabel } from "./message-limit.js";
-import { formatPayoutPeriodLabel } from "./utils.js";
+import { formatPayoutPeriodLabel, plural } from "./utils.js";
 
 export { formatPayoutPeriodLabel } from "./utils.js";
 
@@ -23,6 +23,7 @@ export const state = {
   selectedUsers: new Set(),
   selectedUsersByPayout: new Map(),
   selectionGenerationByPayout: new Map(),
+  payoutSelectionRevision: 0,
   selectedPayoutId: null,
   selectedPayoutDetail: null,
   composer: {
@@ -96,6 +97,29 @@ export function refreshTelegramAuthState() {
 }
 
 export const canUseApi = () => Boolean(state.initData);
+export function payoutSendMode() {
+  const payout = state.selectedPayoutDetail?.payout;
+  if (!canUseApi() || !payout || Number(payout.id) !== Number(state.selectedPayoutId) ||
+      state.loading.recipients || state.recipientsLoadError) return null;
+  if (payout.status === "draft") return "initial";
+  if (["sent", "partially_failed"].includes(payout.status)) return "additional";
+  return null;
+}
+
+export const canSendPayout = () =>
+  Boolean(payoutSendMode() && state.selectedUsers.size && !state.loading.sendPayout);
+
+export const payoutMemberIds = (recipients = state.recipients) =>
+  new Set(recipients.map((recipient) => Number(recipient.user_id)));
+
+export const additionalSendLabel = (count) =>
+  `Дорассылать ${count} получател${plural(count, "ю", "ям", "ям")}`;
+
+export function savePayoutSelection() {
+  ++state.payoutSelectionRevision;
+  state.selectedUsersByPayout.set(Number(state.selectedPayoutId), new Set(state.selectedUsers));
+}
+
 export function setLoading(key, value) {
   state.loading[key] = value;
 }
