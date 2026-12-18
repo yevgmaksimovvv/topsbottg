@@ -106,6 +106,7 @@ const cases = [
   { files: ["scripts/ci/check-results.mjs"], expected: suites, deployment: false },
   { files: ["scripts/ci/nginx_test_upstream.py"], expected: suites, deployment: false },
   ...hostScriptsAndUnits.map((file) => ({ files: [file], expected: ["lint", "python"], deployment: true })),
+  { files: ["scripts/backup-archive.sh"], expected: ["lint", "python", "postgres"], deployment: true },
   { files: ["scripts/backup.sh"], expected: ["lint", "python", "postgres"], deployment: true },
   { files: ["scripts/check_nginx_mime.py"], expected: ["lint", "python", "package"], deployment: true },
   { files: ["uv.lock"], expected: suites, deployment: true },

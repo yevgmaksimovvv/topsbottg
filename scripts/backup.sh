@@ -18,19 +18,7 @@ fi
 BACKUP_DIR="${BACKUP_DIR:-$PROJECT_ROOT/backups}"
 [[ "$BACKUP_DIR" = /* ]] || BACKUP_DIR="$PROJECT_ROOT/$BACKUP_DIR"
 
-# Only final, regular archives in our exact naming format participate in retention.
-archive_list() {
-  LC_ALL=C find "$BACKUP_DIR" -maxdepth 1 -regextype posix-extended -type f \
-    -regex '.*/topsbottg-[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{10}\.dump' \
-    -printf '%T@ %f\n' | LC_ALL=C sort -k1,1nr -k2,2r
-}
-
-archive_valid() {
-  [[ -f "$1" && ! -L "$1" && -s "$1" ]] || return 1
-  [[ "$(stat -c '%a' -- "$1")" == 600 ]] || return 1
-  timeout --kill-after=2s 15s docker compose exec -T postgres \
-    timeout -k 2 10 pg_restore --list < "$1" >/dev/null 2>&1
-}
+source "$SCRIPT_DIR/backup-archive.sh"
 
 check_freshness() {
   local listing newest modified age
@@ -40,8 +28,8 @@ check_freshness() {
   newest="${listing%%$'\n'*}"
   newest="$BACKUP_DIR/${newest#* }"
   modified="$(stat -c '%Y' -- "$newest" 2>/dev/null)" || { echo 'Backup status: unavailable'; return 1; }
-  age=$(( $(date +%s) - modified ))
-  if (( age < 0 || age > 26 * 3600 )); then
+  age="$(archive_age "$modified")" || { echo 'Backup status: unavailable'; return 1; }
+  if ! archive_is_fresh "$age"; then
     printf 'Backup status: stale or invalid timestamp; age=%ss\n' "$age"
     return 1
   fi

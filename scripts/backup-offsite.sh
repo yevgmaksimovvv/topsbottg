@@ -66,76 +66,47 @@ RESTIC_PASSWORD_FILE="$PASSWORD_FILE"
 export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
 unset RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND RESTIC_DEBUG_LOG
 
-SFTP_COMMAND=""
-if [[ "$RESTIC_REPOSITORY" == sftp://* ]]; then
-  SSH_IDENTITY_FILE="$OFFSITE_CONFIG_DIR/id_ed25519"
-  SSH_KNOWN_HOSTS_FILE="$OFFSITE_CONFIG_DIR/known_hosts"
-  private_file "$SSH_IDENTITY_FILE" || fail "Missing or insecure SSH identity (expected owner-only mode 0600)."
-  private_file "$SSH_KNOWN_HOSTS_FILE" || fail "Missing or insecure known_hosts file (expected owner-only mode 0600)."
-  command -v ssh >/dev/null 2>&1 || fail "OpenSSH client is not installed."
-
-  connection="$(
-    python3 - "$RESTIC_REPOSITORY" <<'PY'
-import re
-import sys
-from urllib.parse import urlsplit
-
-try:
-    parsed = urlsplit(sys.argv[1])
-    username = parsed.username or ""
-    host = parsed.hostname or ""
-    port = parsed.port
-    if (
-        parsed.scheme != "sftp"
-        or not re.fullmatch(r"[A-Za-z0-9._-]+", username)
-        or not re.fullmatch(r"[A-Za-z0-9.:-]+", host)
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or not parsed.path.startswith("//")
-        or len(parsed.path) <= 2
-    ):
-        raise ValueError
-    print(f"{username}\t{host}\t{port or ''}")
-except (ValueError, TypeError):
-    sys.exit(1)
-PY
-  )" || fail "RESTIC_REPOSITORY must be an absolute sftp://user@host//path URL without embedded credentials."
-  IFS=$'\t' read -r SSH_USER SSH_HOST SSH_PORT <<< "$connection"
-  if [[ "$SSH_HOST" == *:* ]]; then
-    SSH_HOST="[$SSH_HOST]"
-  fi
-  SSH_TARGET="$SSH_USER@$SSH_HOST"
-  ssh_args=(
-    ssh
-    -i "$SSH_IDENTITY_FILE"
-    -o BatchMode=yes
-    -o StrictHostKeyChecking=yes
-    -o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_FILE"
-    -o GlobalKnownHostsFile=/dev/null
-    -o IdentitiesOnly=yes
-    -o PasswordAuthentication=no
-    -o KbdInteractiveAuthentication=no
-    -o ConnectTimeout=15
-    -o ServerAliveInterval=60
-    -o ServerAliveCountMax=5
-  )
-  if [[ -n "$SSH_PORT" ]]; then
-    ssh_args+=(-p "$SSH_PORT")
-  fi
-  ssh_args+=("$SSH_TARGET" -s sftp)
-  printf -v SFTP_COMMAND '%q ' "${ssh_args[@]}"
-elif [[ "${TOPSBOT_OFFSITE_TESTING:-0}" != "1" ]]; then
-  fail "Production RESTIC_REPOSITORY must use the SFTP backend."
-fi
+restic_options=()
+ssh_alias=topsbottg-offsite
+case "$RESTIC_REPOSITORY" in
+  "sftp:$ssh_alias:/"?*)
+    ssh_config="$OFFSITE_CONFIG_DIR/ssh_config"
+    ssh_identity="$OFFSITE_CONFIG_DIR/id_ed25519"
+    ssh_known_hosts="$OFFSITE_CONFIG_DIR/known_hosts"
+    private_file "$ssh_config" || fail "Missing or insecure offsite ssh_config (expected mode 0600)."
+    private_file "$ssh_identity" || fail "Missing or insecure SSH identity (expected mode 0600)."
+    private_file "$ssh_known_hosts" || fail "Missing or insecure known_hosts file (expected mode 0600)."
+    [[ "$ssh_config" != *'"'* && "$ssh_config" != *$'\n'* && "$ssh_config" != *$'\r'* ]] \
+      || fail "Invalid SSH config path."
+    ssh_settings="$(ssh -G -F "$ssh_config" "$ssh_alias" 2>/dev/null)" \
+      || fail "Unable to load the private OpenSSH configuration."
+    for required in 'batchmode yes' 'stricthostkeychecking true' 'identitiesonly yes' \
+      'globalknownhostsfile /dev/null' "userknownhostsfile $ssh_known_hosts" \
+      "identityfile $ssh_identity"; do
+      grep -Fxq -- "$required" <<<"$ssh_settings" || fail "Unsafe offsite OpenSSH configuration."
+    done
+    # Restic parses option values as CSV, then splits the SSH argument string.
+    restic_options+=(-o "$(printf '"sftp.args=-F ""%s"""' "$ssh_config")")
+    ;;
+  /*)
+    [[ "${TOPSBOT_OFFSITE_TESTING:-0}" == "1" ]] \
+      || fail "Production RESTIC_REPOSITORY must use the offsite SFTP alias."
+    ;;
+  *)
+    fail "Use sftp:topsbottg-offsite:/absolute/path in the private offsite config."
+    ;;
+esac
 
 restic_run() {
-  if [[ -n "$SFTP_COMMAND" ]]; then
-    command restic -o "sftp.command=$SFTP_COMMAND" "$@"
-  else
-    command restic "$@"
-  fi
+  TZ=UTC command restic "${restic_options[@]}" "$@"
 }
+
+ready_tags=topsbottg-postgres,topsbottg-postgres-verified
+pending_tag=topsbottg-postgres-pending
+snapshot_metadata() {
+  python3 "$SCRIPT_DIR/backup-offsite-snapshots.py" "$@"
+}
+source "$SCRIPT_DIR/backup-archive.sh"
 
 offsite_lock="$OFFSITE_CONFIG_DIR/.backup-offsite.lock"
 [[ ! -L "$offsite_lock" ]] || fail "Invalid offsite lock file."
@@ -159,42 +130,21 @@ snapshots_file="$(mktemp "$OFFSITE_CONFIG_DIR/.snapshots.XXXXXXXX")" \
   || fail "Unable to create a private temporary file."
 
 fetch_snapshots() {
-  restic_run snapshots --json --tag topsbottg-postgres >"$snapshots_file" 2>/dev/null
+  restic_run snapshots --json "$@" >"$snapshots_file" 2>/dev/null
 }
 
 check_remote_freshness() {
   local age
-  if ! fetch_snapshots; then
+  if ! fetch_snapshots --tag "$ready_tags"; then
     printf 'Offsite backup status: unavailable\n' >&2
     return 1
   fi
-  if ! age="$(
-    python3 - "$snapshots_file" <<'PY'
-import json
-import sys
-from datetime import datetime, timezone
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as source:
-        snapshots = json.load(source)
-    timestamps = [
-        datetime.fromisoformat(item["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
-        for item in snapshots
-        if isinstance(item, dict) and isinstance(item.get("time"), str)
-    ]
-    if not timestamps:
-        raise ValueError
-    latest = max(timestamps)
-    print(int((datetime.now(timezone.utc) - latest).total_seconds()))
-except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
-    sys.exit(1)
-PY
-  )"; then
-    printf 'Offsite backup status: missing or invalid snapshot\n' >&2
+  if ! age="$(snapshot_metadata age <"$snapshots_file")"; then
+    printf 'Offsite backup status: missing or invalid verified snapshot\n' >&2
     return 1
   fi
-  if (( age < 0 || age > 26 * 3600 )); then
-    printf 'Offsite backup status: stale or future snapshot; age=%ss\n' "$age" >&2
+  if ! archive_is_fresh "$age"; then
+    printf 'Offsite backup status: stale snapshot; age=%ss\n' "$age" >&2
     return 1
   fi
   printf 'Offsite backup status: ok; age=%ss\n' "$age"
@@ -224,29 +174,23 @@ exec 9>>"$backup_lock" || fail "Unable to open shared backup lock."
 chmod 600 -- "$backup_lock" || fail "Unable to secure shared backup lock."
 flock -w "$OFFSITE_TIMEOUT_SECONDS" 9 || fail "A local backup is active or its lock is unavailable."
 
-archive_listing="$(
-  LC_ALL=C find "$BACKUP_DIR" -maxdepth 1 -regextype posix-extended -type f \
-    -regex '.*/topsbottg-[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{10}\.dump' \
-    -printf '%T@ %p\n' | LC_ALL=C sort -k1,1nr -k2,2r
-)" || fail "Unable to list completed local archives."
+archive_listing="$(archive_list)" || fail "Unable to list completed local archives."
 [[ -n "$archive_listing" ]] || fail "No completed topsbottg PostgreSQL archive was found."
 newest_entry="${archive_listing%%$'\n'*}"
-archive="${newest_entry#* }"
+archive="$BACKUP_DIR/${newest_entry#* }"
 
-[[ -f "$archive" && ! -L "$archive" && -s "$archive" && -r "$archive" ]] \
-  || fail "The newest local archive is missing, empty or unreadable."
-[[ "$(stat -c '%a' -- "$archive" 2>/dev/null)" == "600" ]] \
-  || fail "The newest local archive does not have mode 0600."
+source_epoch="$(snapshot_metadata source-time "${archive##*/}")" \
+  || fail "The newest local archive has an invalid timestamp in its name."
 archive_mtime="$(stat -c '%Y' -- "$archive" 2>/dev/null)" \
   || fail "Unable to read local archive timestamp."
-archive_age=$(( $(date +%s) - archive_mtime ))
-(( archive_age >= 0 && archive_age <= 26 * 3600 )) \
+age="$(archive_age "$source_epoch")" || fail "Unable to read current time."
+archive_is_fresh "$age" \
   || fail "The newest local archive is older than 26 hours or has a future timestamp."
-
-if ! timeout --kill-after=2s 15s docker compose exec -T postgres \
-  timeout -k 2 10 pg_restore --list <"$archive" >/dev/null 2>&1; then
-  fail "The newest local archive failed the PostgreSQL 16 archive check."
-fi
+# backup.sh timestamps the name before pg_dump, and mtime marks its last write.
+(( archive_mtime >= source_epoch && archive_mtime - source_epoch <= 120 \
+    && archive_mtime - source_epoch <= age )) \
+  || fail "The archive mtime does not agree with the UTC timestamp in its name."
+archive_valid "$archive" || fail "The newest local archive failed the permissions or PostgreSQL archive check."
 
 archive_identity="$(stat -c '%s:%Y:%i' -- "$archive")" \
   || fail "Unable to read local archive metadata."
@@ -282,77 +226,38 @@ spool_sha="$(sha256sum -- "$spool_archive" | awk '{print $1}')" \
 flock -u 9 || fail "Unable to release shared backup lock."
 exec 9>&-
 
-snapshot_ids_for_path() {
-  python3 - "$snapshots_file" "$spool_archive" <<'PY'
-import json
-import sys
-from datetime import datetime
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as source:
-        snapshots = json.load(source)
-    matches = [
-        item for item in snapshots
-        if isinstance(item, dict)
-        and sys.argv[2] in item.get("paths", [])
-        and isinstance(item.get("id"), str)
-    ]
-    def snapshot_time(item):
-        try:
-            return datetime.fromisoformat(item["time"].replace("Z", "+00:00")).timestamp()
-        except (KeyError, TypeError, ValueError):
-            return 0
-    matches.sort(key=snapshot_time, reverse=True)
-    for item in matches:
-        print(item["id"])
-except (OSError, ValueError, TypeError, json.JSONDecodeError):
-    sys.exit(1)
-PY
-}
-
 verify_snapshot() {
-  local id="$1" path="$2" expected_sha="$3" restored_sha
-  if ! restored_sha="$(
-    restic_run dump "$id" "$path" 2>/dev/null | sha256sum | awk '{print $1}'
-  )"; then
-    return 1
-  fi
-  [[ "$restored_sha" == "$expected_sha" ]]
+  local restored_sha
+  restored_sha="$(restic_run dump "$1" "$spool_archive" 2>/dev/null | sha256sum | awk '{print $1}')" \
+    || return 1
+  [[ "$restored_sha" == "$spool_sha" ]]
 }
 
-if ! fetch_snapshots; then
+sha_tag="topsbottg-sha256-$spool_sha"
+find_snapshot() {
+  snapshot_metadata match "$spool_archive" "$sha_tag" "${1:-}" <"$snapshots_file"
+}
+
+if ! fetch_snapshots --tag "$pending_tag" --tag "$ready_tags"; then
   fail "Unable to access the offsite repository (network, credentials or repository password)."
 fi
-snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect offsite snapshot metadata."
-snapshot_id=""
-while IFS= read -r candidate; do
-  [[ -n "$candidate" ]] || continue
-  if verify_snapshot "$candidate" "$spool_archive" "$spool_sha"; then
-    snapshot_id="$candidate"
-    break
+matching="$(find_snapshot)" || fail "Unable to inspect offsite snapshot metadata."
+backup_state="already verified"
+if [[ -z "$matching" ]]; then
+  source_time="$(date -u -d "@$source_epoch" '+%F %T')" || fail "Unable to format archive timestamp."
+  if ! uploaded_id="$(
+    restic_run backup --json --time "$source_time" --tag "$pending_tag,$sha_tag" \
+      --force -- "$spool_archive" 2>/dev/null | snapshot_metadata backup-id
+  )"; then
+    fail "restic backup failed or did not return a snapshot ID."
   fi
-done <<< "$snapshot_candidates"
-backup_state="created"
-
-if [[ -n "$snapshot_id" ]]; then
-  backup_state="already verified"
-else
-  if ! restic_run backup --group-by host,tags --tag topsbottg-postgres --force -- "$spool_archive" >/dev/null 2>&1; then
-    fail "restic backup failed (network, repository or credentials error)."
-  fi
-  if ! fetch_snapshots; then
-    fail "Upload returned success but the resulting snapshot could not be confirmed."
-  fi
-  snapshot_candidates="$(snapshot_ids_for_path)" || fail "Unable to inspect the uploaded snapshot metadata."
-  while IFS= read -r candidate; do
-    [[ -n "$candidate" ]] || continue
-    if verify_snapshot "$candidate" "$spool_archive" "$spool_sha"; then
-      snapshot_id="$candidate"
-      break
-    fi
-  done <<< "$snapshot_candidates"
-  [[ -n "$snapshot_id" ]] || fail "Uploaded snapshot does not restore to the source archive SHA-256."
+  fetch_snapshots "$uploaded_id" || fail "Unable to inspect the uploaded snapshot."
+  matching="$(find_snapshot "$uploaded_id")" || fail "Unable to inspect the uploaded snapshot metadata."
+  [[ "$matching" == "pending $uploaded_id" ]] || fail "Unable to confirm the uploaded pending snapshot."
+  backup_state="created"
 fi
+read -r snapshot_state snapshot_id <<<"$matching"
+verify_snapshot "$snapshot_id" || fail "Snapshot could not be read back and matched to the source SHA-256."
 
 [[ "$(stat -c '%s:%Y:%i' -- "$spool_archive" 2>/dev/null)" == "$spool_identity" ]] \
   || fail "The staged archive changed while it was being copied."
@@ -361,7 +266,21 @@ spool_sha_after="$(sha256sum -- "$spool_archive" | awk '{print $1}')" \
 [[ "$spool_sha_after" == "$spool_sha" ]] \
   || fail "The staged archive content changed while it was being copied."
 
-if ! restic_run forget --tag topsbottg-postgres --group-by host,tags \
+if [[ "$snapshot_state" == "pending" ]]; then
+  if ! verified_id="$(
+    restic_run tag --json --set "$ready_tags,$sha_tag" "$snapshot_id" 2>/dev/null \
+      | snapshot_metadata tag-id "$snapshot_id"
+  )"; then
+    fail "Unable to promote the verified snapshot."
+  fi
+  fetch_snapshots "$verified_id" || fail "Unable to inspect the promoted snapshot."
+  matching="$(find_snapshot "$verified_id")" || fail "Unable to inspect the promoted snapshot metadata."
+  [[ "$matching" == "ready $verified_id" ]] || fail "Unable to confirm the promoted snapshot."
+  snapshot_id="$verified_id"
+  [[ "$backup_state" == "created" ]] || backup_state="verified pending"
+fi
+
+if ! restic_run forget --tag "$ready_tags" --group-by host \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 >/dev/null 2>&1; then
   fail "The archive is verified, but offsite retention forget failed."
 fi

@@ -19,6 +19,7 @@ def project(tmp_path: Path):
     root = tmp_path / "project"
     (root / "scripts").mkdir(parents=True)
     shutil.copy2(SCRIPT, root / "scripts" / "backup.sh")
+    shutil.copy2(SCRIPT.with_name("backup-archive.sh"), root / "scripts" / "backup-archive.sh")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"

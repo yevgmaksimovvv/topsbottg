@@ -70,41 +70,66 @@ docker exec topsbottg-restore-test psql -X -v ON_ERROR_STOP=1 -U restore_test -d
 Дамп не включает volume chat_staging. При восстановлении после аварии отдельно сохраните/восстановите согласованный набор staged-файлов; до ручной сверки очереди держите отправку остановленной (не запускайте app/worker с production-токеном). Сопоставьте ожидающие отправки с доступными файлами и фактическими результатами Telegram, отсутствующие вложения и неопределённые отправки передайте оператору. Не помечайте их доставленными автоматически и не повторяйте отправку вслепую. Разрешение на запуск worker и перенос данных в production — отдельная операция.
 ## Зашифрованная внешняя копия
 
-Внешняя копия создаётся `./scripts/backup-offsite.sh`. Скрипт не запускает `pg_dump`: он выбирает самый свежий завершённый `topsbottg-*.dump` и под общим `.backup.lock` создаёт временную hard link в `BACKUP_DIR/.offsite-staging/`. После сверки inode и SHA-256 общий lock освобождается до сетевой передачи: локальный retention может удалить исходное имя, не прерывая копирование. Restic читает закреплённый inode, а hard link очищается при завершении; остатки после аварийного kill удаляются при следующем запуске. Отдельная блокировка внешней операции сериализует загрузку и retention. Проверяются формат имени, размер, права 0600, возраст не более 26 часов и `pg_restore --list` через PostgreSQL 16. Сам внешний скрипт локальные архивы не удаляет.
+Внешняя копия создаётся `./scripts/backup-offsite.sh`. Скрипт выбирает последний завершённый `topsbottg-*.dump` по mtime и проверяет формат имени, режим 0600 и `pg_restore --list` через PostgreSQL 16. Возраст 26 часов отсчитывается от UTC в имени архива. Имя фиксирует начало `pg_dump`, поэтому mtime должна отставать от UTC в имени максимум на 120 секунд и не может быть в будущем.
 
-Для production используется отдельный SFTP-репозиторий restic. Скрипт не выполняет `restic init`: репозиторий должен быть создан вручную после согласования endpoint. Установите `restic`, `openssh-client`, `openssl`, `python3` и стандартные Linux-утилиты (`flock`, `timeout`, `sha256sum`). Конфигурация хранится у пользователя службы в закрытом каталоге:
+Под общим `.backup.lock` скрипт закрепляет inode временной жёсткой ссылкой в `BACKUP_DIR/.offsite-staging/` и сверяет SHA-256. После этого локальный retention может удалить исходное имя, пока restic читает закреплённый inode. Ссылка удаляется при завершении, остатки после принудительной остановки очищаются при следующем запуске. Сам внешний скрипт локальные архивы не удаляет. Отдельная блокировка сериализует внешние операции, включая проверку и retention.
+
+Используйте [restic 0.20.0](https://github.com/restic/restic/releases/tag/v0.20.0), OpenSSH, Python 3 и стандартные Linux-утилиты. Для нового согласованного SFTP endpoint подготовьте каталог от имени пользователя службы:
 
 ```bash
 config_dir="$HOME/.config/topsbottg/offsite"
-# Используйте порт согласованного SFTP endpoint (22 или, например, 2222).
-PORT=22
+sftp_host=backup.example.net
+sftp_user=backup-user
+sftp_port=2222
 install -d -m 0700 "$config_dir"
 umask 077
-printf "RESTIC_REPOSITORY='sftp://backup-user@backup.example.net:%s//srv/restic/topsbottg'\n" "$PORT" > "$config_dir/config"
+cat > "$config_dir/config" <<'EOF'
+RESTIC_REPOSITORY='sftp:topsbottg-offsite:/srv/restic/topsbottg'
+EOF
+cat > "$config_dir/ssh_config" <<EOF
+Host topsbottg-offsite
+    HostName $sftp_host
+    User $sftp_user
+    Port $sftp_port
+    IdentityFile "$config_dir/id_ed25519"
+    UserKnownHostsFile "$config_dir/known_hosts"
+    GlobalKnownHostsFile /dev/null
+    BatchMode yes
+    StrictHostKeyChecking yes
+    IdentitiesOnly yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    ConnectTimeout 15
+    ServerAliveInterval 60
+    ServerAliveCountMax 5
+EOF
 openssl rand -base64 48 > "$config_dir/restic-password"
 ssh-keygen -t ed25519 -N '' -f "$config_dir/id_ed25519"
-ssh-keyscan -p "$PORT" -H backup.example.net > "$config_dir/known_hosts"
-chmod 0600 "$config_dir/config" "$config_dir/restic-password" \
-  "$config_dir/id_ed25519" "$config_dir/known_hosts"
+ssh-keyscan -p "$sftp_port" -H "$sftp_host" > "$config_dir/known_hosts"
+chmod 0600 "$config_dir"/{config,ssh_config,restic-password,id_ed25519,known_hosts}
 ```
 
-Замените только пример endpoint после согласования отдельного хранилища. `ssh-keyscan` сам по себе не подтверждает подлинность сервера: до использования сравните fingerprint ключа для того же hostname и порта с независимым доверенным источником. Служба использует `BatchMode=yes` и `StrictHostKeyChecking=yes`, отдельный identity и только указанный `known_hosts`; пароль SSH-интерактивно не запрашивается. Владелец конфигурационного каталога должен совпадать с пользователем systemd-службы (`User=`). Скрипт определяет каталог через `$HOME` этого пользователя; системный unit не переопределяет его.
+До подключения сравните отпечаток ключа в `known_hosts` с доверенным источником для согласованных hostname и порта. Установите открытый ключ на стороне SFTP. Владельцем каталога и закрытых файлов должен быть пользователь `User=` службы. Параметр SSH `-F` изолирует конфигурацию подключения от обычных пользовательских и системных настроек.
 
-Однократная инициализация — только вручную после согласования endpoint. Во всех ручных командах `PORT` должен совпадать с портом в `RESTIC_REPOSITORY` и использованным при формировании `known_hosts`:
+Для ранее настроенного репозитория оператор один раз переносит hostname, порт и пользователя из прежнего URL в `ssh_config`, затем заменяет URL в `config` на `sftp:topsbottg-offsite:/абсолютный/путь`. Сохраните тот же путь, пароль restic, ключ SSH и проверенный `known_hosts`. Для уже инициализированного репозитория пропустите генерацию ключей и пароля и команду `init`. Скрипт не мигрирует конфигурацию и снимки автоматически.
+
+В отдельном сеансе оператора определите команду для ручных операций. Инициализируйте только новый репозиторий после согласования endpoint:
 
 ```bash
-set -a
+config_dir="$HOME/.config/topsbottg/offsite"
 . "$config_dir/config"
-set +a
-export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" init
+export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE="$config_dir/restic-password"
+offsite_restic() { restic -o "$(printf '"sftp.args=-F ""%s/ssh_config"""' "$config_dir")" "$@"; }
+offsite_restic init
 ```
 
-Храните копию содержимого `restic-password` отдельно от VPS и отдельно от SFTP-доступа. Потеря пароля шифрования делает данные невосстановимыми. Не помещайте конфигурацию, пароль или SSH-ключ в Git, `.env`, unit-файлы или логи.
+Храните пароль restic отдельно от VPS и SFTP-доступа. Потеря пароля делает данные невосстановимыми. Не помещайте конфигурацию, пароль или SSH-ключ в Git, `.env`, unit-файлы или логи.
 
-Каждый snapshot помечается `topsbottg-postgres`. Перед повторной загрузкой скрипт ищет snapshot с тем же путём исходного архива и сравнивает SHA-256 через `restic dump`; изменившийся файл загружается повторно, даже если его размер и mtime не изменились. После подтверждённой загрузки или проверки уже существующего snapshot выполняются отдельные `restic forget` и `restic prune`. Политика — 14 ежедневных, 8 еженедельных и 12 ежемесячных snapshot; backup и forget используют одну группировку по hostname и тегам: retention не зависит от уникального пути локального архива, а фильтр по тегу изолирует snapshot TOPSBOT. Ошибка загрузки или проверки не запускает retention.
+Restic записывает UTC из имени источника в `--time` и создаёт snapshot с тегом `topsbottg-postgres-pending`. После чтения через `restic dump` и сверки SHA-256 скрипт заменяет pending на теги `topsbottg-postgres` и `topsbottg-postgres-verified` и проверяет итоговую запись. Метка SHA-256 связывает повтор с точным путём и содержимым. Повтор дочитывает pending без новой копии, а после изменения байтов загружает новый snapshot даже при прежних размере и mtime.
 
-Проверка удалённой свежести без загрузки: `./scripts/backup-offsite.sh --check`. Она проверяет самый новый snapshot с тегом `topsbottg-postgres`, требует возраст не более 26 часов и возвращает ненулевой код при отсутствии, устаревании или недоступности репозитория. Systemd-служба выполняет эту проверку после резервирования.
+`./scripts/backup-offsite.sh --check` отсчитывает 26 часов от UTC в каноническом имени пути и сверяет его с временем самого snapshot. Systemd выполняет эту проверку после резервирования. Pending и старые снимки с одним тегом `topsbottg-postgres` не участвуют в проверке. Старые снимки оставляются в репозитории до отдельной инвентаризации и проверки SHA-256 оператором.
+
+После подтверждения выполняются `restic forget` и `restic prune`. Политика хранения по hostname для проверенных снимков — 14 ежедневных, 8 еженедельных и 12 ежемесячных. Pending и legacy остаются при retention. Периодичность `prune` сохранена. Синтетический прогон проверяет работоспособность, а решение о частоте `prune` требует замеров времени операции и объёма освобождаемого места на согласованном репозитории.
 
 ### Ручная установка systemd timer
 
@@ -130,18 +155,15 @@ sudo -H -u deploy /home/deploy/apps/topsbottg/scripts/backup-offsite.sh --check
 
 ### Восстановление внешнего snapshot
 
-Сначала задайте `config_dir` и `PORT` как при инициализации, выберите snapshot с нужной датой, затем восстановите его только в отдельный закрытый каталог:
+В отдельном сеансе оператора определите `offsite_restic`, как при инициализации. Выберите проверенный snapshot и восстановите его в закрытый каталог:
 
 ```bash
-set -a
-. "$config_dir/config"
-set +a
-export RESTIC_PASSWORD_FILE="$config_dir/restic-password"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" snapshots --tag topsbottg-postgres
-restore_dir=/var/tmp/topsbottg-offsite-restore
-install -d -m 0700 "$restore_dir"
-restic -o "sftp.command=ssh -i '$config_dir/id_ed25519' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$config_dir/known_hosts' -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p $PORT backup-user@backup.example.net -s sftp" restore SNAPSHOT_ID --target "$restore_dir"
-find "$restore_dir" -type f -name 'topsbottg-*.dump' -print
+offsite_restic snapshots --tag topsbottg-postgres,topsbottg-postgres-verified
+restore_dir="$(mktemp -d)"
+offsite_restic restore SNAPSHOT_ID --target "$restore_dir"
+find "$restore_dir" -type f -name 'topsbottg-*.dump' -exec sha256sum -- {} +
 ```
+
+Сверьте полученную SHA-256 со значением в теге `topsbottg-sha256-…` выбранного snapshot.
 
 Выберите восстановленный `.dump` и выполните описанную выше процедуру пробного восстановления #54 в пустую изолированную PostgreSQL 16. Не восстанавливайте поверх production. Дамп не включает `chat_staging`; до ручной сверки очереди отправка должна оставаться остановленной. Перенос данных и запуск worker в production — отдельная операция.

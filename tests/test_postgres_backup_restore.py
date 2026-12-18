@@ -19,6 +19,7 @@ def test_backup_restore_postgres16(tmp_path: Path):
     # A disposable Compose project, no ports, no production configuration or credentials.
     (tmp_path / "scripts").mkdir()
     shutil.copy2(SCRIPT, tmp_path / "scripts" / "backup.sh")
+    shutil.copy2(SCRIPT.with_name("backup-archive.sh"), tmp_path / "scripts" / "backup-archive.sh")
     (tmp_path / "docker-compose.yml").write_text(
         """services:
   postgres:
