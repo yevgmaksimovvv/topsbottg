@@ -409,6 +409,11 @@ export function clearPayoutSelection() {
   renderApp();
 }
 
+export function isSelectedPayoutRefreshing() {
+  const entry = selectedRefreshPromises.get(Number(state.selectedPayoutId));
+  return entry?.requestId === state.selectedPayoutRequestId;
+}
+
 export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
   if (!state.initData || !state.selectedPayoutId) return Promise.resolve();
   const payoutId = Number(state.selectedPayoutId);

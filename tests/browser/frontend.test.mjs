@@ -21,6 +21,7 @@ test("responsive Mini App and payout workflows", async (t) => {
   let recipients = [];
   let sentRecipients = [];
   let renamedUserId = null;
+  const originalDetails = `Сбербанк · + 7 (911) 00-7-38 93\nПолучатель: ${"Очень длинные данные ".repeat(5)}`;
   let historicalRecipients = [
     {
       id: 501,
@@ -29,7 +30,7 @@ test("responsive Mini App and payout workflows", async (t) => {
         "Александр Фамилия с очень длинным именем для проверки переноса строк",
       status: "payment_received",
       payment_profile_snapshot: {
-        raw_payment_details: `Сбербанк · +7 (999) 123-45-67\nПолучатель: ${"Очень длинные данные ".repeat(5)}`,
+        raw_payment_details: originalDetails,
       },
     },
     {
@@ -840,19 +841,103 @@ test("responsive Mini App and payout workflows", async (t) => {
       return true;
     });
     assert.equal(retainedNodes, true);
-    await page.locator('[data-copy-recipient="501"]').focus();
-    assert.match(
-      await page.locator("[data-recipient-details='501'] pre").innerText(),
-      /^Сбербанк/,
+    const copyPhone = page.locator('[data-copy-recipient="501"]');
+    const cardDetails = page.locator("[data-recipient-details='501'] pre");
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const waitForToast = (message) => page.locator("#toast").getByText(message, { exact: true }).waitFor();
+    assert.equal(await copyPhone.innerText(), "Копировать телефон");
+    assert.equal(await cardDetails.textContent(), originalDetails);
+    await copyPhone.click();
+    await waitForToast("Номер телефона скопирован");
+    assert.equal(await clipboard(), "+79110073893");
+    assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
+
+    const notifySnapshotChange = () => page.evaluate(() =>
+      window.__adminEvents.dispatchEvent(new MessageEvent("payout_recipients_changed", {
+        data: JSON.stringify({ payout_id: 38 }),
+      })),
     );
-    await page.locator("[data-copy-recipient='501']").click();
-    await page.waitForFunction(async () =>
-      (await navigator.clipboard.readText()).startsWith("Сбербанк"),
+    const replaceSnapshot = (text) => {
+      historicalRecipients = historicalRecipients.map((recipient) =>
+        recipient.id === 501
+          ? { ...recipient, payment_profile_snapshot: { raw_payment_details: text } }
+          : recipient,
+      );
+    };
+    const newDetails = "Тестовый банк · + 7 (911) 00-0-00 01";
+    replaceSnapshot(newDetails);
+    const pendingSnapshot = delayNextRequest("/api/admin/payouts/38/recipients");
+    const refreshStarted = page.waitForRequest(
+      (request) => new URL(request.url()).pathname === "/api/admin/payouts/38/recipients",
     );
-    assert.match(
-      await page.evaluate(() => navigator.clipboard.readText()),
-      /^Сбербанк/,
-    );
+    await notifySnapshotChange();
+    await refreshStarted;
+    try {
+      await copyPhone.click();
+      await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
+      assert.equal(await clipboard(), "+79110073893");
+      assert.equal(await cardDetails.textContent(), originalDetails);
+    } finally {
+      pendingSnapshot.release();
+    }
+    await cardDetails.getByText(newDetails, { exact: true }).waitFor();
+    await copyPhone.click();
+    await waitForToast("Номер телефона скопирован");
+    assert.equal(await clipboard(), "+79110000001");
+
+    for (const [text, message] of [
+      ["Карта: 0000 0000 0000 0000", "Телефон не найден"],
+      ["9110073893\n+7 (911) 000-00-01", "Найдено несколько номеров. Выберите нужный вручную"],
+    ]) {
+      replaceSnapshot(text);
+      await notifySnapshotChange();
+      await cardDetails.getByText(text, { exact: true }).waitFor();
+      await copyPhone.click();
+      await waitForToast(message);
+      assert.equal(await clipboard(), "+79110000001");
+      assert.equal(await cardDetails.textContent(), text);
+    }
+
+    replaceSnapshot(originalDetails);
+    await notifySnapshotChange();
+    await cardDetails.getByText(originalDetails, { exact: true }).waitFor();
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        configurable: true,
+        value: async (value) => {
+          window.__rejectedClipboardValue = value;
+          throw new DOMException("Test clipboard denial", "NotAllowedError");
+        },
+      });
+    });
+    try {
+      await copyPhone.click();
+      await waitForToast("Не удалось скопировать. Выделите данные вручную.");
+      assert.equal(await page.locator("#toast").getAttribute("class"), "toast toast-warning");
+      assert.equal(await page.evaluate(() => window.__rejectedClipboardValue), "+79110073893");
+      assert.equal(await clipboard(), "+79110000001");
+    } finally {
+      await page.evaluate(() => delete navigator.clipboard.writeText);
+    }
+
+    const setRecipientTheme = (scheme) => page.evaluate((colorScheme) => {
+      const webApp = window.Telegram.WebApp;
+      webApp.colorScheme = colorScheme;
+      for (const callback of webApp.__callbacks.themeChanged || []) callback();
+    }, scheme);
+    await page.setViewportSize({ width: 320, height: 740 });
+    for (const theme of ["light", "dark"]) {
+      await setRecipientTheme(theme);
+      await copyPhone.click();
+      await waitForToast("Номер телефона скопирован");
+      assert.equal(await clipboard(), "+79110073893");
+      assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.screenshot({ path: resolve(evidence, `copy-phone-${theme}-320.png`) });
+    }
+    await setRecipientTheme("light");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await copyPhone.focus();
     await page.evaluate(() => window.scrollTo(0, 80));
     historicalRecipients = historicalRecipients
       .filter((recipient) => recipient.id !== 729)
@@ -1012,6 +1097,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(38);
     const newPayoutLoading = delayNextRequest("/api/admin/payouts/40");
     await selectPayout(40);
+    assert.equal(await page.locator("[data-copy-recipient]").count(), 0);
     const oldLoadingResponse = page.waitForResponse(
       (response) => new URL(response.url()).pathname === "/api/admin/payouts/38",
     );
@@ -1045,7 +1131,13 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(40);
     await waitForPayoutContext(40);
     recipients = [
-      { id: 940, user_id: 9, full_name: "SSE актуальный получатель", status: "pending" },
+      {
+        id: 940,
+        user_id: 9,
+        full_name: "SSE актуальный получатель",
+        status: "pending",
+        payment_profile_snapshot: { phone: "9110000002", reply: "9110073893" },
+      },
     ];
     await page.evaluate(() =>
       window.__adminEvents.dispatchEvent(
@@ -1068,6 +1160,12 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
     assert.equal(await page.locator("#recipients-state").innerText(), "");
+    await page.locator('[data-mobile-view="recipients"]').click();
+    assert.equal(await copyPhone.count(), 0);
+    await page.locator('[data-expand-recipient="940"]').click();
+    await page.locator('[data-copy-recipient="940"]').click();
+    await waitForToast("Номер телефона скопирован");
+    assert.equal(await clipboard(), "+79110000002");
 
     // Failed send for #39 reports its own payout and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
@@ -1520,6 +1618,10 @@ test("responsive Mini App and payout workflows", async (t) => {
     await failedRefreshResponse;
     await page.waitForFunction(() => document.querySelector('[data-recipient-row="501"] .field-error') !== null);
     assert.equal(await page.locator('[data-recipient-row="501"] [data-action="mark-paid"]').count(), 0);
+    const beforeStaleCopy = await clipboard();
+    await copyPhone.click();
+    await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
+    assert.equal(await clipboard(), beforeStaleCopy);
     assert.equal(markPaidCalls, 6);
     await selectPayout(37);
     await selectPayout(38);
