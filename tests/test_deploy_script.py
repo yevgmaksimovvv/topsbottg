@@ -47,14 +47,25 @@ if not state_file.exists():
     }
     state_file.write_text(json.dumps(containers))
 if args[0] == "ps":
-    if os.getenv("FAIL_CLEANUP") == "1" and (Path(os.environ["PROJECT_DIR"]) / ".deployed-sha").exists() and not (
-        Path(os.environ["PROJECT_DIR"]) / ".deploy-in-progress"
-    ).exists():
+    project_path = Path(os.environ["PROJECT_DIR"])
+    marker = project_path / ".deployed-sha"
+    if (
+        os.getenv("FAIL_CLEANUP_SHA")
+        and marker.is_file()
+        and marker.read_text().strip() == os.environ["FAIL_CLEANUP_SHA"]
+        and not (project_path / ".deploy-in-progress").exists()
+    ):
         sys.exit(1)
     print("\n".join(c["Id"] for c in containers.values()))
 elif args[0] == "inspect":
     print(json.dumps([containers[id_] for id_ in args[3:]]))
 elif "config" in args:
+    if (
+        "--hash" in args and os.getenv("NEXT_MAIN_DURING_POSTGRES")
+        and " build app" in (directory / "docker.log").read_text()
+    ):
+        subprocess.run(["git", "-C", os.environ["PROJECT_DIR"], "update-ref",
+                        "refs/remotes/origin/main", os.environ["NEXT_MAIN_DURING_POSTGRES"]], check=True)
     result = subprocess.run([real, *args], capture_output=True)
     if "--format" in args and "--project-name" in args and result.returncode == 0:
         (directory / "compose-resolved.json").write_bytes(result.stdout)
@@ -177,9 +188,7 @@ volumes:
     real_git = subprocess.check_output(["which", "git"], text=True).strip()
     (bin_dir / "git").write_text(
         "#!/usr/bin/env bash\n"
-        "if [[ $1 == fetch ]]; then "
-        "if [[ -f $DOCKER_CALL_LOG && -n ${NEXT_MAIN_ON_REFETCH:-} ]]; then "
-        f"{real_git} update-ref refs/remotes/origin/main \"$NEXT_MAIN_ON_REFETCH\"; fi; exit 0; fi\n"
+        "if [[ $1 == fetch ]]; then exit 0; fi\n"
         f"if [[ $1 == worktree && $2 == add ]]; then {real_git} \"$@\" || exit $?; "
         "find \"$4/frontend\" -printf '%m %y\\n' | sort > \"$WORKTREE_MODE_LOG\"; exit $?; fi\n"
         f"exec {real_git} \"$@\"\n",
@@ -499,11 +508,11 @@ def test_frontend_created_under_restrictive_umask_is_readable_by_nginx(tmp_path:
     )
 
 
-def test_sha_changes_between_backup_and_container_replacement(tmp_path: Path) -> None:
+def test_sha_changes_during_second_postgres_check(tmp_path: Path) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     next_sha = _next_release(project, sha)
     _git(project, "update-ref", "refs/remotes/origin/main", sha)
-    result = _run_deploy(tmp_path, project, sha, bin_dir, NEXT_MAIN_ON_REFETCH=next_sha)
+    result = _run_deploy(tmp_path, project, sha, bin_dir, NEXT_MAIN_DURING_POSTGRES=next_sha)
     assert result.returncode != 0
     assert "phase=sha-revalidation Refusing stale deploy" in result.stderr
     assert (project / "backups/backup.sql").is_file()
@@ -591,7 +600,7 @@ def test_cleanup_error_preserves_success_and_unused_worktree(tmp_path: Path) -> 
     root = _release_root(project)
     _git(project, "worktree", "add", "--detach", str(root / old_sha), old_sha)
     next_sha = _next_release(project, sha)
-    result = _run_deploy(tmp_path, project, next_sha, bin_dir, FAIL_CLEANUP="1")
+    result = _run_deploy(tmp_path, project, next_sha, bin_dir, FAIL_CLEANUP_SHA=next_sha)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "cleanup skipped or stopped" in result.stderr
     assert root.joinpath(old_sha).is_dir()
@@ -620,6 +629,17 @@ def test_failure_journal_is_private_bounded_and_replaces_raw_legacy_log(tmp_path
     assert _run_deploy(tmp_path, project, "0" * 40, bin_dir).returncode != 0
     assert "phase=sha-validation exit=1" in journal.read_text()
     assert 8192 <= journal.stat().st_size < 8704
+    assert journal.stat().st_mode & 0o777 == 0o600
+
+
+def test_successful_deploy_replaces_raw_legacy_log(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    journal = project / ".deploy-failures.log"
+    journal.write_text("SECRET_LEGACY_LOG\n" * 1000)
+    journal.chmod(0o644)
+    result = _run_deploy(tmp_path, project, sha, bin_dir)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert journal.read_text() == "deploy failure journal v1\n"
     assert journal.stat().st_mode & 0o777 == 0o600
 
 

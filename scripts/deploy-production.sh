@@ -20,38 +20,34 @@ fail() {
   log "ERROR: phase=$DEPLOY_PHASE $*" >&2
   exit 1
 }
+rewrite_failure_journal() (
+  local entry="${1:-}" journal_header="deploy failure journal v1" log_tmp
+  [[ ! -L "$FAILURE_LOG" && ( ! -e "$FAILURE_LOG" || -f "$FAILURE_LOG" ) ]] || exit 1
+  log_tmp="$(mktemp "$PROJECT_DIR/.deploy-failures.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$log_tmp"' EXIT
+  {
+    printf '%s\n' "$journal_header" || exit 1
+    # The old deploy script wrote raw logs. Preserve only the structured journal.
+    if [[ -f "$FAILURE_LOG" ]] && [[ "$(head -c "$((${#journal_header} + 1))" "$FAILURE_LOG")" == "$journal_header" ]]; then
+      tail -c 8192 "$FAILURE_LOG" | sed '/^deploy failure journal v1$/d' || exit 1
+    fi
+    if [[ -n "$entry" ]]; then
+      printf '%s\n' "$entry" || exit 1
+    fi
+  } >"$log_tmp" || exit 1
+  mv -fT -- "$log_tmp" "$FAILURE_LOG"
+)
 on_exit() {
-  local status=$? report="runtime unavailable" log_sha="invalid"
-  local journal_header="deploy failure journal v1"
+  local status=$? report="runtime unavailable" entry
   if (( status != 0 && DEPLOY_LOCKED == 1 )); then
-    [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || log_sha="$DEPLOY_SHA"
     if [[ -n "$PROJECT_NAME" && -f "$STATE_DIR/deploy-state.py" ]]; then
       report="$(python3 "$STATE_DIR/deploy-state.py" report "$PROJECT_NAME" "$DEPLOYED_SHA" "$CURRENT_SHA" \
         | sed -n '/^\[deploy\] runtime /p')" || report="runtime unavailable"
     fi
     log "FAILED phase=$DEPLOY_PHASE exit=$status" >&2
     printf '%s\n' "$report" >&2
-    # Replace atomically to retain bounded, private diagnostics, including when a legacy log was large.
-    if [[ ! -L "$FAILURE_LOG" && ( ! -e "$FAILURE_LOG" || -f "$FAILURE_LOG" ) ]]; then
-      (
-        local log_tmp
-        log_tmp="$(mktemp "$PROJECT_DIR/.deploy-failures.XXXXXXXX")" || exit 1
-        if {
-          # The old deploy script wrote raw logs. Start a fresh journal even if it is small.
-          if [[ -f "$FAILURE_LOG" ]] && [[ "$(head -c "$((${#journal_header} + 1))" "$FAILURE_LOG")" == "$journal_header" ]]; then
-            printf '%s\n' "$journal_header"
-            tail -c 8192 "$FAILURE_LOG" | sed '/^deploy failure journal v1$/d'
-          else
-            printf '%s\n' "$journal_header"
-          fi
-          printf '%s sha=%s phase=%s exit=%s\n%s\n' "$(date -u +%FT%TZ)" \
-            "$log_sha" "$DEPLOY_PHASE" "$status" "$report"
-        } >"$log_tmp"; then
-          mv -fT -- "$log_tmp" "$FAILURE_LOG" || true
-        fi
-        rm -f -- "$log_tmp"
-      ) 2>/dev/null || true
-    fi
+    printf -v entry '%s sha=%s phase=%s exit=%s\n%s' "$(date -u +%FT%TZ)" "$DEPLOY_SHA" "$DEPLOY_PHASE" "$status" "$report"
+    rewrite_failure_journal "$entry" 2>/dev/null || true
   fi
   [[ -z "$STATE_DIR" ]] || rm -rf -- "$STATE_DIR"
 }
@@ -69,6 +65,9 @@ DEPLOY_PHASE="lock"
 exec 9>"$PROJECT_DIR/.deploy.lock"
 flock -n 9 || fail "Another production deployment is active; this attempt made no changes."
 DEPLOY_LOCKED=1
+if [[ -e "$FAILURE_LOG" || -L "$FAILURE_LOG" ]]; then
+  rewrite_failure_journal 2>/dev/null || fail "Could not safely limit the existing failure journal."
+fi
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
   fail "Tracked production files have local modifications. Resolve them before deploying."
 fi
@@ -190,11 +189,6 @@ log "Building app image from the isolated release."
 timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
   || fail "App build failed."
 
-DEPLOY_PHASE="sha-revalidation"
-check_latest_main
-DEPLOY_PHASE="postgres-configuration"
-check_postgres_config
-
 write_marker() {
   local target="$1" value="$2" tmp
   tmp="$(mktemp "$PROJECT_DIR/.deploy-marker.XXXXXXXX")"
@@ -204,6 +198,10 @@ write_marker() {
   fi
 }
 
+DEPLOY_PHASE="postgres-configuration"
+check_postgres_config
+DEPLOY_PHASE="sha-revalidation"
+check_latest_main
 DEPLOY_PHASE="app-replacement-and-health"
 write_marker .deploy-in-progress "$DEPLOY_SHA"
 log "Replacing the app container and waiting for health; this Compose project runs one app/polling instance."

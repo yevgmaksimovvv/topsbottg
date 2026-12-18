@@ -108,36 +108,127 @@ def verify(containers, model_path, release, revision, services):
 
 
 def postgres_resources(model, service):
-    resources = {
+    names = {
         "volumes": [volume.get("source") for volume in service.get("volumes", []) if volume["type"] == "volume"],
         "networks": service.get("networks") or [],
         "configs": [config["source"] for config in service.get("configs", [])],
         "secrets": [secret["source"] for secret in service.get("secrets", [])],
     }
     return {
-        "resources": {
-            kind: {name: model[kind][name] for name in names if name is not None}
-            for kind, names in resources.items()
-        },
-        # Compose's service hash intentionally omits these fields.
-        "service": {name: service.get(name) for name in ("build", "pull_policy", "scale", "depends_on", "profiles")},
+        kind: {name: model[kind][name] for name in resources if name is not None}
+        for kind, resources in names.items()
+    }
+
+
+def postgres_unhashed_options(service):
+    # Compose's service hash intentionally omits these fields.
+    return {
+        **{name: service.get(name) for name in ("build", "pull_policy", "scale", "depends_on", "profiles")},
         "replicas": (service.get("deploy") or {}).get("replicas"),
     }
 
 
-def postgres(containers, current_path, candidate_path, hash_path):
+def verify_resource_metadata(kind, key, declared, actual, project):
+    if actual["Name"] != declared["name"]:
+        raise ValueError
+    if declared.get("external", False):
+        # For external resources, the Compose contract only specifies the resource's identity.
+        if set(declared) - {"name", "external"}:
+            raise ValueError
+        return
+    labels = actual.get("Labels") or {}
+    if (
+        labels.get(PROJECT_LABEL) != project
+        or labels.get(f"com.docker.compose.{kind}") != key
+        or {k: v for k, v in labels.items() if not k.startswith("com.docker.compose.")}
+        != (declared.get("labels") or {})
+        or (actual.get("Options") or {}) != (declared.get("driver_opts") or {})
+    ):
+        raise ValueError
+
+
+def verify_postgres_volumes(container, service, volumes, project):
+    expected_mounts = {
+        v["target"]: (volumes[v["source"]]["name"], not v.get("read_only", False))
+        for v in service.get("volumes", []) if v["type"] == "volume" and v.get("source")
+    }
+    actual_mounts = {
+        m["Destination"]: (m["Name"], m["RW"]) for m in container["Mounts"] if m["Type"] == "volume"
+    }
+    if expected_mounts != actual_mounts:
+        raise ValueError
+    for key, declared in volumes.items():
+        (actual,) = json.loads(run("docker", "volume", "inspect", "--", declared["name"]))
+        verify_resource_metadata("volume", key, declared, actual, project)
+        if not declared.get("external", False) and (
+            set(declared) - {"name", "external", "driver", "driver_opts", "labels"}
+            or actual["Driver"] != (declared.get("driver") or "local")
+        ):
+            raise ValueError
+
+
+def verify_network_ipam(declared, actual):
+    if (
+        set(declared) - {"driver", "options", "config"}
+        or actual["Driver"] != (declared.get("driver") or "default")
+        or (actual.get("Options") or {}) != (declared.get("options") or {})
+    ):
+        raise ValueError
+    if declared.get("config"):
+        keys = {"subnet": "Subnet", "ip_range": "IPRange", "gateway": "Gateway", "aux_addresses": "AuxiliaryAddresses"}
+        for pool, live_pool in zip(declared["config"], actual["Config"], strict=True):
+            if any(live_pool.get(keys[key]) != value for key, value in pool.items()):
+                raise ValueError
+
+
+def verify_postgres_networks(container, networks, project):
+    connected = container["NetworkSettings"]["Networks"]
+    if {n["name"] for n in networks.values()} != set(connected):
+        raise ValueError
+    for key, declared in networks.items():
+        network_id = connected[declared["name"]]["NetworkID"]
+        (actual,) = json.loads(run("docker", "network", "inspect", "--", network_id))
+        if actual["Id"] != network_id:
+            raise ValueError
+        verify_resource_metadata("network", key, declared, actual, project)
+        if declared.get("external", False):
+            continue
+        if (
+            set(declared) - {"name", "external", "driver", "driver_opts", "labels",
+                             "internal", "attachable", "enable_ipv4", "enable_ipv6", "ipam"}
+            or actual["Driver"] != (declared.get("driver") or "bridge")
+            or actual["Internal"] != declared.get("internal", False)
+            or actual["Attachable"] != declared.get("attachable", False)
+            or actual["EnableIPv6"] != declared.get("enable_ipv6", False)
+            or ("enable_ipv4" in declared and actual["EnableIPv4"] != declared["enable_ipv4"])
+        ):
+            raise ValueError
+        verify_network_ipam(declared.get("ipam") or {}, actual["IPAM"])
+
+
+def postgres(containers, project, current_path, candidate_path, hash_path):
     current = json.loads(Path(current_path).read_text())
     candidate = json.loads(Path(candidate_path).read_text())
+    previous_service = current["services"]["postgres"]
+    target_service = candidate["services"]["postgres"]
+    previous = postgres_resources(current, previous_service)
+    target = postgres_resources(candidate, target_service)
     (container,) = service_containers(containers, "postgres")
     name, expected = Path(hash_path).read_text().split()
     if (
         name != "postgres"
         or not re.fullmatch(r"[a-f0-9]{64}", expected)
         or container["Config"]["Labels"][CONFIG_HASH_LABEL] != expected
-        or postgres_resources(current, current["services"]["postgres"])
-        != postgres_resources(candidate, candidate["services"]["postgres"])
+        or postgres_unhashed_options(previous_service) != postgres_unhashed_options(target_service)
+        or previous["configs"] != target["configs"]
+        or previous["secrets"] != target["secrets"]
     ):
         raise ValueError
+    # Match changed resources to what is attached to PostgreSQL, even if the checkout still records the old release.
+    if previous["volumes"] != target["volumes"]:
+        verify_postgres_volumes(container, target_service, target["volumes"], project)
+    if previous["networks"] != target["networks"]:
+        verify_postgres_networks(container, target["networks"], project)
 
 
 def worktrees():
@@ -214,7 +305,7 @@ def main():
             elif mode == "report":
                 report(containers, *args)
             elif mode == "postgres":
-                postgres(containers, *args)
+                postgres(containers, project, *args)
             else:
                 raise ValueError
 

@@ -62,8 +62,12 @@ def test_real_compose_deploy_recovery_and_postgres_guard(tmp_path):
     frontend = project / "frontend"
     (frontend / "index.html").write_text('<script type="module" src="/miniapp/app.js"></script>\n')
     (frontend / "styles.css").write_text("body {}\n")
-    shutil.copyfile(ROOT / "scripts" / "backup.sh", project / "scripts" / "backup.sh")
-    _git(project, "add", "Dockerfile", "docker-compose.yml", "nginx.conf", "frontend", "scripts/backup.sh")
+    backup_scripts = []
+    for script in sorted((ROOT / "scripts").glob("backup*.sh")):
+        target = project / "scripts" / script.name
+        shutil.copy2(script, target)
+        backup_scripts.append(str(target.relative_to(project)))
+    _git(project, "add", "Dockerfile", "docker-compose.yml", "nginx.conf", "frontend", *backup_scripts)
     _git(project, "commit", "-m", "Legacy synthetic Compose checkout")
     old_sha = _git(project, "rev-parse", "HEAD")
     (project / ".deployed-sha").write_text(old_sha + "\n")
@@ -120,6 +124,14 @@ def test_real_compose_deploy_recovery_and_postgres_guard(tmp_path):
             COMPOSE.replace("POSTGRES_PASSWORD: synthetic", "POSTGRES_PASSWORD: changed")
         )
         postgres_sha = commit("docker-compose.yml")
+        _git(project, "checkout", "--detach", recovered_sha)
+        postgres_resource_config = COMPOSE.replace(
+            "  postgres_data:\n",
+            f"  postgres_data:\n    name: {name}_migrated_data\n    labels: {{deployment-test: migrated}}\n"
+            f"networks:\n  default:\n    name: {name}_migrated_network\n    attachable: true\n",
+        )
+        (project / "docker-compose.yml").write_text(postgres_resource_config)
+        resources_sha = commit("docker-compose.yml")
         _git(project, "checkout", "--detach", old_sha)
 
         failed = deploy(broken_sha)
@@ -155,5 +167,34 @@ def test_real_compose_deploy_recovery_and_postgres_guard(tmp_path):
         assert compose("ps", "-q", "postgres") == postgres_id
         assert (project / ".deployed-sha").read_text().strip() == recovered_sha
         assert sorted((project / "backups").glob("*.dump")) == backups
+
+        refused = deploy(resources_sha)
+        assert refused.returncode != 0
+        assert "Manual PostgreSQL operation required" in refused.stderr
+        assert (project / ".deployed-sha").read_text().strip() == recovered_sha
+        assert sorted((project / "backups").glob("*.dump")) == backups
+
+        # Simulate the separately authorized resource change on a new named volume in this test project.
+        operator_config = tmp_path / "postgres-maintenance.yml"
+        operator_config.write_text(postgres_resource_config)
+        compose(
+            "--file", str(operator_config), "--project-directory", str(project), "up", "-d",
+            "--no-deps", "--force-recreate", "--wait", "--wait-timeout", "45", "postgres",
+        )
+        migrated_postgres_id = compose("ps", "-q", "postgres")
+        assert migrated_postgres_id != postgres_id
+        compose(
+            "exec", "-T", "postgres", "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+            "-U", "deploy_test", "-d", "deploy_test", input=backups[-1].read_bytes(),
+        )
+        assert psql("SELECT id FROM fixture;") == b"74\n"
+        assert _git(project, "rev-parse", "HEAD") == recovered_sha
+        assert (project / ".deployed-sha").read_text().strip() == recovered_sha
+
+        applied = deploy(resources_sha)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert (project / ".deployed-sha").read_text().strip() == resources_sha
+        assert compose("ps", "-q", "postgres") == migrated_postgres_id
+        assert psql("SELECT id FROM fixture;") == b"74\n"
     finally:
         compose("down", "--timeout", "5")
