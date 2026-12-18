@@ -895,6 +895,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       ["ИНН (10 цифр): 9110073893", "Телефон не найден"],
       ["Сумма, руб.: 9110073893", "Телефон не найден"],
       ["9110073893 (ИНН организации)", "Телефон не найден"],
+      ["ФИО: Тест Тестов\n+79110073893\n+79110000001", "Найдено несколько номеров. Выберите нужный вручную"],
       ["Моб. +79110073893, карта 0000 0000 0000 0000, +79110000001", "Найдено несколько номеров. Выберите нужный вручную"],
     ]) {
       replaceSnapshot(text);
@@ -905,6 +906,21 @@ test("responsive Mini App and payout workflows", async (t) => {
       assert.equal(await clipboard(), "+79110000001");
       assert.equal(await cardDetails.textContent(), text);
     }
+
+    for (const text of [
+      "ФИО: Тест Тестов\n+79110073893",
+      "ФИО Тест Тестов\n+79110073893",
+      "Тестовый банк · ФИО: Тест Тестов\n+79110073893",
+    ]) {
+      replaceSnapshot(text);
+      notifySnapshotChange();
+      await cardDetails.getByText(text, { exact: true }).waitFor();
+      await page.evaluate(() => navigator.clipboard.writeText("test clipboard sentinel"));
+      await copyPhone.click();
+      await waitForToast("Номер телефона скопирован");
+      assert.equal(await clipboard(), "+79110073893");
+    }
+    await page.evaluate(() => navigator.clipboard.writeText("+79110000001"));
 
     replaceSnapshot(originalDetails);
     notifySnapshotChange();

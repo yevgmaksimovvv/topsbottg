@@ -79,6 +79,28 @@ test("two distinct phones are ambiguous", () => {
   }
 });
 
+test("filled fields never carry their label over to a following phone", () => {
+  for (const prefix of [
+    "ФИО: Тест Тестов",
+    "ФИО Тест Тестов",
+    "Тестовый банк · ФИО: Тест Тестов",
+    "Тестовый банк; ФИО: Тест Тестов",
+    "ИНН: не указан",
+    "ИНН организации: формируется",
+    "bank_name: Тестовый банк",
+  ]) {
+    assert.deepEqual(extractPaymentPhone(`${prefix}\n+79110073893`), {
+      status: "unique",
+      phone: "+79110073893",
+    }, prefix);
+    assert.deepEqual(
+      extractPaymentPhone(`${prefix}\n+79110073893\n+79110000001`),
+      { status: "ambiguous" },
+      prefix,
+    );
+  }
+});
+
 test("payment field labels apply to the neighboring fragment only", () => {
   for (const text of [
     "9110073893 — ИНН, +79110000001",
@@ -132,6 +154,10 @@ test("non-phone, partial and unsupported fragments do not yield a number", () =>
     "ИНН\n9110073893",
     "ИНН получателя:\n9110073893",
     "ИНН получателя\n9110073893",
+    "ИНН организации\n9110073893",
+    "ИНН (10 цифр):\n9110073893",
+    "Сумма, руб.:\n9110073893",
+    "ФИО:\n9110073893",
     "ИНН (10 цифр): 9110073893",
     "Данные (ИНН организации): 9110073893",
     "Сумма, руб.: 9110073893",

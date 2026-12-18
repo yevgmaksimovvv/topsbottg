@@ -27,6 +27,16 @@ const fieldLabel = new RegExp(
   "giu",
 );
 const fieldDelimiter = /[;|]|,(?![\p{Zs}\t]*(?:₽|руб(?:л\p{L}*)?\.?|RUB)[\p{Zs}\t]*:)/iu;
+const headingQualifier = String.raw`получателя|отправителя|организации|компании|банка|плательщика|перевода`;
+const standaloneHeading = new RegExp(
+  [
+    String.raw`^(?:(?:номер|№)\s*)?(${phoneLabels}|${otherLabels}|${extensionLabel})\.?`,
+    String.raw`(?:\s+(?:${headingQualifier}))?`,
+    String.raw`(?:,\s*(?:₽|руб(?:л\p{L}*)?\.?|RUB)|\s*\(\s*(?:\d+\s+цифр\p{L}*|${headingQualifier})\s*\))?`,
+    String.raw`\s*:?$`,
+  ].join(""),
+  "iu",
+);
 const labelAnnotation = /\([^()]*\p{L}[^()]*\)(?=[\p{Zs}\t]*:)/gu;
 const amountUnit = /^[\p{Zs}\t]*(?:₽|руб\p{L}*(?!\p{L})|RUB\b)/iu;
 const suffixNonPhoneLabel = new RegExp(
@@ -48,12 +58,8 @@ export function extractPaymentPhone(text) {
     const line = source.replace(labelAnnotation, (annotation) => annotation.replace(/\d/g, " "));
     const fragments = [...line.matchAll(numericFragment)];
     if (!fragments.length) {
-      const field = line.split(fieldDelimiter).at(-1).trim();
-      const label = [...field.matchAll(fieldLabel)].at(-1);
-      heading = label && (
-        label.index === 0 || field.endsWith(":") ||
-        /^\s*\.?$/.test(field.slice(label.index + label[0].length))
-      ) ? label[0] : undefined;
+      const field = source.split(fieldDelimiter).at(-1).trim();
+      heading = field.match(standaloneHeading)?.[1];
       continue;
     }
 
