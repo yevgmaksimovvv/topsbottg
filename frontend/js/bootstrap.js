@@ -1,3 +1,4 @@
+import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
@@ -34,7 +35,6 @@ import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { parsePeriodInput, plural } from "./utils.js";
 
 let lastFocusedElement = null;
