@@ -6,23 +6,27 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 
 | Изменения | Проверки |
 | --- | --- |
-| `README.md`, `docs/**`, прочий Markdown вне специальных каталогов | Только `changes` и `checks` |
+| `AGENTS.md`, `.agents/**`, `docs/**`, Markdown вне правил полного CI | Только `changes` и `checks` |
 | `frontend/**` | `lint`, `browser`, `package` |
 | `src/**` | `lint`, `python`, `postgres`, `package` |
 | `src/topsbottg/models.py` | Как `src/**`, плюс `migrations` |
 | `migrations/**` | `lint`, `python`, `postgres`, `migrations`, `package` |
-| `tests/browser/**` | `lint`, `browser` |
+| `tests/browser/**` | `lint`, `browser` (для `nginx-csp.mjs` также `package`) |
 | `tests/js/**` | `lint` (внутри него запускаются JS-тесты) |
 | Обычные Python-тесты | `lint`, `python` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
-| `nginx/**`, `Dockerfile`, `docker-compose.yml` | `package` |
-| `.github/**`, `AGENTS.md`, зависимости, `scripts/ci/**`, не-Markdown-файлы `.agents/**`, неизвестный не-Markdown путь вне известных групп | Все проверки |
+| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` также `postgres`, для `scripts/ci/**` все проверки) |
+| `scripts/check_nginx_mime.py` | `lint`, `python`, `package` |
+| `nginx/**`, `docker-compose.yml` | `python`, `package` |
+| `.env.example` | `python` |
+| `Dockerfile`, `.dockerignore` | `package` |
+| `.github/**`, файлы зависимостей Python и npm, `scripts/ci/**`, пути вне известных групп | Все проверки |
 
 При изменении нескольких частей наборы объединяются. Например, изменение Python-сервиса запускает PostgreSQL-тесты даже без изменения схемы: поведение транзакций от схемы не зависит.
 
 Сами задачи:
 
-- `lint` — Ruff, `node --check` для frontend и тесты `tests/js/*.test.mjs`;
+- `lint` — Ruff, `bash -n` для всех отслеживаемых `.sh`, `node --check` для frontend и тесты `tests/js/*.test.mjs`;
 - `python` — pytest без тестов с меткой `postgres`, с отчётом покрытия ветвлений;
 - `postgres` — pytest с меткой `postgres` на PostgreSQL 16;
 - `browser` — Playwright/Chromium и скриншоты Mini App;
@@ -39,7 +43,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 
 При push в `main` автоматический deploy разрешён, если хотя бы один изменённый путь попал в группу `deployment` в [`.github/ci-paths.yml`](../.github/ci-paths.yml). Она использует `some-with-excludes`: каждый файл проверяется отдельно, поэтому для смешанного diff достаточно одного пути вне исключений. Неизвестные пути вне исключений также считаются потенциально влияющими на приложение и приводят к полному CI и deploy.
 
-Группа `deployment` исключает `.agents/**`, `AGENTS.md`, `docs/**`, все `**/*.md`, `tests/**`, `.github/**` и `scripts/ci/**`. Поэтому изменения инструкций, навыков, документации, тестов, workflow и CI-скриптов сами по себе не запускают автоматический CD. Если вместе с ними меняется хотя бы один runtime-файл или другой не исключённый путь, deploy запускается после успешного `checks`.
+Группа `deployment` исключает `.agents/**`, `AGENTS.md`, `docs/**`, все `**/*.md`, `tests/**`, `.github/**`, `scripts/ci/**`, `.env.example`, `.gitignore`, `LICENSE`, `package.json` и `package-lock.json`. Изменения npm-зависимостей проходят полный CI. Изменения shell-скриптов хоста вне `scripts/ci/**` и файлов systemd включают автоматический CD после успешного `checks`.
 
 PR никогда не деплоится. Ручной `workflow_dispatch` на `main` всегда запускает полный CI и разрешает релиз независимо от path filter; запуск на другой ветке не деплоит.
 

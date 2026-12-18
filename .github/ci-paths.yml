@@ -2,7 +2,6 @@
 # With some-with-excludes, negative patterns exclude a file from a matched group.
 full:
   - '.github/**'
-  - 'AGENTS.md'
   - 'pyproject.toml'
   - 'uv.lock'
   - 'package.json'
@@ -19,6 +18,12 @@ python:
   - 'src/**'
   - 'tests/**/*.py'
   - 'scripts/**/*.py'
+  - 'scripts/**/*.sh'
+  - 'scripts/**/*.service.in'
+  - 'scripts/**/*.timer'
+  - 'docker-compose.yml'
+  - 'nginx/**'
+  - '.env.example'
   - 'migrations/**'
   - '!**/*.md'
 postgres:
@@ -26,6 +31,7 @@ postgres:
   - 'migrations/**'
   - 'tests/conftest.py'
   - 'tests/test_postgres*.py'
+  - 'scripts/backup.sh'
   - 'alembic.ini'
   - '!**/*.md'
 browser:
@@ -42,7 +48,8 @@ package:
   - 'src/**'
   - 'frontend/**'
   - 'migrations/**'
-  - 'scripts/**'
+  - 'scripts/check_nginx_mime.py'
+  - 'tests/browser/nginx-csp.mjs'
   - 'nginx/**'
   - 'Dockerfile'
   - '.dockerignore'
@@ -50,11 +57,12 @@ package:
   - 'alembic.ini'
   - '!**/*.md'
 # Files outside known categories trigger full CI.
-# Most Markdown is documentation-only; AGENTS.md and .github/** are exceptions.
+# Agent instructions, skills and most Markdown only need changes and checks.
 unclassified:
   - '**'
   - '!**/*.md'
   - '!docs/**'
+  - '!.agents/**'
   - '!.github/**'
   - '!src/**'
   - '!frontend/**'
@@ -65,6 +73,7 @@ unclassified:
   - '!Dockerfile'
   - '!.dockerignore'
   - '!docker-compose.yml'
+  - '!.env.example'
   - '!alembic.ini'
   - '!pyproject.toml'
   - '!uv.lock'
@@ -80,3 +89,8 @@ deployment:
   - '!tests/**'
   - '!.github/**'
   - '!scripts/ci/**'
+  - '!.env.example'
+  - '!.gitignore'
+  - '!LICENSE'
+  - '!package.json'
+  - '!package-lock.json'
