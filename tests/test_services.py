@@ -1021,6 +1021,7 @@ async def test_payout_terminal_state_after_worker(session_factory):
             payload=_payout_payload(start_day=1, start_month=2, end_day=28, end_month=2),
         )
         [recipient] = await add_recipients(session, payout, [user.id])
+        payout.status = PayoutStatus.sending.value
         recipient.status = RecipientStatus.failed.value
         await session.commit()
     async with session_factory() as session:

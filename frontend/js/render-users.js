@@ -1,5 +1,6 @@
-﻿import { state, canUseApi, $ } from "./store.js";
+﻿import { state, canUseApi, $, payoutSendMode, payoutMemberIds } from "./store.js";
 import { escapeHtml, plural } from "./utils.js";
+import { renderActionState } from "./render-common.js";
 function userGroupLabel(user) {
   return user.study_group?.code ? `Группа: ${user.study_group.code}` : "Группа не указана";
 }
@@ -7,7 +8,7 @@ function userGroupLabel(user) {
 function userMarkup(user, locked) {
   const id = Number(user.id),
     selected = state.selectedUsers.has(id);
-  return `<label class="user-row${selected ? " selected" : ""}${locked ? " is-locked" : ""}" data-user-row="${id}"><span class="user-identity"><span class="user-name">${escapeHtml(user.full_name || "")}</span><span class="user-group">${escapeHtml(userGroupLabel(user))}</span></span><input type="checkbox" data-user-id="${id}" aria-label="Выбрать ${escapeHtml(user.full_name || "")}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}></label>`;
+  return `<label class="user-row${selected ? " selected" : ""}${locked ? " is-locked" : ""}" data-user-row="${id}"><span class="user-identity"><span class="user-name">${escapeHtml(user.full_name || "")}</span><span class="user-group">${escapeHtml(userGroupLabel(user))}</span><span class="user-membership hidden">Уже в выплате</span></span><input type="checkbox" data-user-id="${id}" aria-label="Выбрать ${escapeHtml(user.full_name || "")}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}></label>`;
 }
 
 function renderStudyGroupFilter() {
@@ -36,18 +37,17 @@ function renderStudyGroupFilter() {
 export function renderUsersInto() {
   const root = $("users-list");
   if (!root) return;
-  const locked =
-      !canUseApi() ||
-      !state.selectedPayoutDetail ||
-      state.selectedPayoutDetail.payout?.status !== "draft",
-    note = $("users-lock-note");
+  const payout = state.selectedPayoutDetail?.payout;
+  const mode = payoutSendMode();
+  const locked = !mode || state.loading.sendPayout;
+  const members = payout && payout.status !== "draft" ? payoutMemberIds() : new Set();
+  const note = $("users-lock-note");
   if (note) {
-    note.textContent = locked
-      ? state.selectedPayoutDetail
-        ? "Список можно менять только у выплаты в статусе «Черновик»."
-        : "Сначала выберите черновик выплаты в истории."
-      : "";
-    note.classList.toggle("hidden", !locked);
+    note.textContent = state.loading.recipients ? "Загрузка состава выплаты…"
+      : state.recipientsLoadError ? "Состав выплаты недоступен. Выберите выплату заново в истории."
+        : !payout ? "Сначала выберите выплату в истории."
+          : !mode ? "Состав выплаты сейчас недоступен для изменения." : "";
+    note.classList.toggle("hidden", !note.textContent);
   }
   const list = state.users,
     ids = list.map((u) => String(Number(u.id))),
@@ -75,7 +75,10 @@ export function renderUsersInto() {
     const id = Number(user.id);
     const row = root.querySelector(`[data-user-row="${id}"]`);
     const checkbox = row?.querySelector("input[data-user-id]");
+    const member = members.has(id);
     const selected = state.selectedUsers.has(id);
+    row?.querySelector(".user-membership")?.classList.toggle("hidden", !member);
+    row?.classList.toggle("is-locked", locked || member);
     if (checkbox) checkbox.checked = selected;
     row?.classList.toggle("selected", selected);
     const name = row?.querySelector(".user-name");
@@ -85,7 +88,7 @@ export function renderUsersInto() {
     if (group && group.textContent !== userGroupLabel(user))
       group.textContent = userGroupLabel(user);
     if (checkbox) {
-      checkbox.disabled = locked;
+      checkbox.disabled = locked || member;
       checkbox.setAttribute(
         "aria-label",
         `Выбрать ${user.full_name || ""}`,
@@ -99,18 +102,7 @@ export function renderUsersInto() {
   const count = $("selected-count");
   if (count)
     count.textContent = `${state.selectedUsers.size} ${plural(state.selectedUsers.size, "получатель", "получателя", "получателей")}`;
-  const send = document.querySelector('[data-action="send-payout"]');
-  if (send)
-    send.disabled =
-      locked ||
-      state.selectedUsers.size === 0 ||
-      state.loading.sendPayout;
-  $("selection-bar")?.classList.toggle(
-    "hidden",
-    state.activeMobileView !== "users" ||
-      locked ||
-      state.selectedUsers.size === 0,
-  );
+  renderActionState();
   document
     .querySelector('[data-action="load-more-users"]')
     ?.classList.toggle("hidden", !state.usersHasMore);

@@ -49,6 +49,7 @@ from topsbottg.schemas import (
     PayoutUpdate,
     RecipientOut,
     ReplyOut,
+    SendAdditionalPayoutIn,
     StudyGroupOut,
     UserOut,
     UserPageOut,
@@ -58,6 +59,8 @@ from topsbottg.services import (
     ADMIN_EVENT_PING,
     ADMIN_EVENTS_KEEPALIVE_SECONDS,
     ADMIN_EVENTS_TOKEN_TTL_SECONDS,
+    AdditionalPayoutConflict,
+    InvalidAdditionalRecipients,
     PayoutClosedConflict,
     SnapshotVersionConflict,
     add_recipients,
@@ -84,6 +87,7 @@ from topsbottg.services import (
     payout_send_lock,
     payout_workflow_state,
     retry_failed_recipient,
+    send_additional_payout,
     send_selected_payout,
     set_payout_sending,
     update_payout,
@@ -1178,6 +1182,34 @@ def create_app(settings: Settings, session_factory) -> FastAPI:
         )
         replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
         return serialize_payout_snapshot(payout, recipients, replies)
+
+    @app.post("/api/admin/payouts/{payout_id}/send-additional")
+    async def admin_send_additional_payout(
+        payout_id: int,
+        payload: SendAdditionalPayoutIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> dict[str, object]:
+        telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        try:
+            payout, added, already_present = await send_additional_payout(
+                session, payout_id, actor_telegram_id=telegram_id, user_ids=payload.user_ids
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except AdditionalPayoutConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except InvalidAdditionalRecipients as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await session.refresh(payout)
+        recipients = await get_payout_recipients(session, payout_id)
+        replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
+        return {
+            **serialize_payout_snapshot(payout, recipients, replies),
+            "added_count": len(added),
+            "added_user_ids": added,
+            "already_present_user_ids": already_present,
+        }
 
     @app.post("/api/admin/payouts/{payout_id}/close")
     async def admin_close_payout(

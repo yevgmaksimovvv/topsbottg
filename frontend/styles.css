@@ -484,7 +484,8 @@ textarea::placeholder {
   gap: 3px;
   min-width: 0;
 }
-.user-group {
+.user-group,
+.user-membership {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;

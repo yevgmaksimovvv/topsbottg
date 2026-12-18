@@ -81,6 +81,17 @@ class AddRecipientsIn(BaseModel):
     user_ids: list[int]
 
 
+class SendAdditionalPayoutIn(BaseModel):
+    user_ids: list[int] = Field(min_length=1)
+
+    @field_validator("user_ids", mode="before")
+    @classmethod
+    def _ids_must_be_positive(cls, values: object) -> object:
+        if not isinstance(values, list) or any(type(item) is not int or not 1 <= item <= 2**31 - 1 for item in values):
+            raise ValueError("IDs must be positive internal user IDs")
+        return values
+
+
 class AdminEventsTokenOut(BaseModel):
     expires_in: int
 
