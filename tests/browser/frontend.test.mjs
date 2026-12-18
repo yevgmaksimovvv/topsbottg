@@ -118,11 +118,21 @@ test("responsive Mini App and payout workflows", async (t) => {
   const failedPayoutDetails = new Set();
   let server;
   let browser;
+  let eventStream;
 
   server = createServer(async (request, response) => {
     const pathname = decodeURIComponent(
       new URL(request.url, "http://localhost").pathname,
     );
+    if (request.method === "GET" && pathname === "/api/admin/events") {
+      eventStream = response;
+      response.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+      });
+      response.write(": connected\n\n");
+      return;
+    }
     const relative = pathname.replace(/^\/miniapp\/?/, "") || "index.html";
     const file = resolve(frontend, relative);
     if (
@@ -183,9 +193,9 @@ test("responsive Mini App and payout workflows", async (t) => {
       const url = new URL(req.url());
       const path = url.pathname;
       const method = req.method();
+      if (method === "GET" && path === "/api/admin/events") return route.continue();
       const supported =
         (method === "POST" && path === "/api/admin/events-token") ||
-        (method === "GET" && path === "/api/admin/events") ||
         (method === "GET" && path === "/api/admin/users") ||
         (method === "GET" && path === "/api/admin/study-groups") ||
         (method === "GET" && path === "/api/admin/me") ||
@@ -247,12 +257,6 @@ test("responsive Mini App and payout workflows", async (t) => {
       else if (path.endsWith("/conversations/summary")) data = { unread_count: 0 };
       else if (path.endsWith("/admin/me"))
         data = { telegram_user_id: 123, is_admin: true, role: "owner" };
-      else if (path.endsWith("/events"))
-        return route.fulfill({
-          status: 200,
-          contentType: "text/event-stream",
-          body: ": connected\n\n",
-        });
       else if (path.endsWith("/admin/study-groups"))
         data = [
           { id: 1, code: "М3О-207СВ-25" },
@@ -852,11 +856,10 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await clipboard(), "+79110073893");
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
 
-    const notifySnapshotChange = () => page.evaluate(() =>
-      window.__adminEvents.dispatchEvent(new MessageEvent("payout_recipients_changed", {
-        data: JSON.stringify({ payout_id: 38 }),
-      })),
-    );
+    const notifySnapshotChange = () => {
+      assert.ok(eventStream && !eventStream.destroyed, "SSE fixture is connected");
+      eventStream.write('event: payout_recipients_changed\ndata: {"payout_id":38}\n\n');
+    };
     const replaceSnapshot = (text) => {
       historicalRecipients = historicalRecipients.map((recipient) =>
         recipient.id === 501
@@ -870,7 +873,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     const refreshStarted = page.waitForRequest(
       (request) => new URL(request.url()).pathname === "/api/admin/payouts/38/recipients",
     );
-    await notifySnapshotChange();
+    notifySnapshotChange();
     await refreshStarted;
     try {
       await copyPhone.click();
@@ -890,7 +893,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       ["9110073893\n+7 (911) 000-00-01", "Найдено несколько номеров. Выберите нужный вручную"],
     ]) {
       replaceSnapshot(text);
-      await notifySnapshotChange();
+      notifySnapshotChange();
       await cardDetails.getByText(text, { exact: true }).waitFor();
       await copyPhone.click();
       await waitForToast(message);
@@ -899,7 +902,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     }
 
     replaceSnapshot(originalDetails);
-    await notifySnapshotChange();
+    notifySnapshotChange();
     await cardDetails.getByText(originalDetails, { exact: true }).waitFor();
     await page.evaluate(() => {
       Object.defineProperty(navigator.clipboard, "writeText", {
