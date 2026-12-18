@@ -1375,6 +1375,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       ).length,
       detailRequestsBeforeFailure + 1,
     );
+    await waitForPayoutContext(40);
     assert.equal((await readPayoutState()).selectedPayoutId, 40);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
     assert.deepEqual((await readPayoutState()).selectedUsers, [2, 3]);

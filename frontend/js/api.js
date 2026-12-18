@@ -684,20 +684,7 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
   const previous = requireSuccessfulLoad
     ? {
         payoutId: state.selectedPayoutId,
-        selectedUsers: new Set(state.selectedUsers),
-        selectedPayoutDetail: state.selectedPayoutDetail,
-        recipients: state.recipients,
-        recipientsLoadError: state.recipientsLoadError,
         expandedRecipients: new Set(state.expandedRecipients),
-        previousPayoutSelection: state.selectedPayoutId
-          ? new Set(
-              state.selectedUsersByPayout.get(Number(state.selectedPayoutId)) ||
-                state.selectedUsers,
-            )
-          : null,
-        nextPayoutSelection: new Set(
-          state.selectedUsersByPayout.get(nextId) || [],
-        ),
       }
     : null;
   const changed = Number(state.selectedPayoutId) !== nextId;
@@ -732,20 +719,17 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     ++state.payoutSelectionRevision;
     state.selectedPayoutId = previous.payoutId;
     state.selectedUsers.clear();
-    previous.selectedUsers.forEach((userId) => state.selectedUsers.add(userId));
-    state.selectedPayoutDetail = previous.selectedPayoutDetail;
-    state.recipients = previous.recipients;
-    state.recipientsLoadError = previous.recipientsLoadError;
+    state.selectedUsersByPayout.get(Number(previous.payoutId))
+      ?.forEach((userId) => state.selectedUsers.add(userId));
+    state.selectedPayoutDetail = null;
+    state.recipients = [];
+    state.recipientsLoadError = null;
     state.expandedRecipients.clear();
     previous.expandedRecipients.forEach((recipientId) =>
       state.expandedRecipients.add(recipientId),
     );
-    if (previous.payoutId)
-      state.selectedUsersByPayout.set(
-        Number(previous.payoutId),
-        previous.previousPayoutSelection,
-      );
-    state.selectedUsersByPayout.set(nextId, previous.nextPayoutSelection);
+    // A background event can change membership while the other payout is loading.
+    if (previous.payoutId) void refreshSelectedPayout({ silent: true });
     renderApp();
     return false;
   }

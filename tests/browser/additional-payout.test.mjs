@@ -92,7 +92,14 @@ async function withApp(theme, scenario) {
         ) : offset ? [user(3), user(4), user(5), user(6)] : [user(1), user(2)];
         return json({ items, offset, has_more: !search && !offset });
       }
-      if (pathname === "/api/admin/payouts") return json([...fixtures.values()].map((item) => item.payout));
+      if (pathname === "/api/admin/payouts") {
+        if (method === "POST") {
+          const created = payout(73, "draft");
+          fixtures.set(created.id, { payout: created, recipients: [] });
+          return json(created, 201);
+        }
+        return json([...fixtures.values()].map((item) => item.payout));
+      }
       const match = pathname.match(/^\/api\/admin\/payouts\/(\d+)(.*)$/);
       const id = Number(match?.[1]);
       const fixture = fixtures.get(id);
@@ -177,6 +184,25 @@ for (const theme of ["light", "dark"]) {
       await checkbox(page, 2).check();
       await checkbox(page, 5).check();
       assert.equal(await sendButton(page).innerText(), "Дорассылать 2 получателям");
+      const geometry = await page.locator("#selection-bar").evaluate((bar) => {
+        const send = bar.querySelector('[data-action="send-payout"]').getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(bar.querySelector("#selected-count"));
+        const lines = [...text.getClientRects()];
+        return {
+          lines: lines.length,
+          overlaps: lines.filter((line) => line.right > send.left && line.left < send.right &&
+            line.bottom > send.top && line.top < send.bottom).map((line) => line.toJSON()),
+          send: send.toJSON(),
+        };
+      });
+      assert.ok(geometry.lines > 0);
+      assert.deepEqual(geometry.overlaps, [], `Selection count must not overlap the send button: ${JSON.stringify(geometry)}`);
+      if (process.env.BROWSER_EVIDENCE_DIR) {
+        const dir = process.env.BROWSER_EVIDENCE_DIR;
+        await mkdir(dir, { recursive: true });
+        await page.screenshot({ path: resolve(dir, `additional-payout-bar-320-${theme}.png`) });
+      }
       await sendButton(page).click();
       await page.getByText("Подтвердить дорассылку", { exact: true }).waitFor();
       assert.match(await page.locator("dialog[open]").innerText(), /#71[\s\S]*01.03–14.03[\s\S]*Новых получателей: 2/);
@@ -283,6 +309,71 @@ test("additional payout rechecks changed confirmations and reconciles ambiguous 
     await emit(72);
     await page.getByText(/Состав выплаты недоступен/).waitFor();
     assert.equal(await sendButton(page).isHidden(), true);
+  });
+});
+
+test("failed draft selection restores the latest saved selection and waits for membership", async () => {
+  await withApp("light", async ({ page, tab, choose, emit, fixtures, sent, detailOverride }) => {
+    await page.locator("#period-start").fill("01.03");
+    await page.locator("#period-end").fill("14.03");
+    await page.locator('[data-action="create-payout"]').click();
+    const goSelection = page.getByRole("button", { name: "Перейти к выбору пользователей" });
+    await goSelection.waitFor();
+    await choose(71);
+    await page.locator('[data-action="load-more-users"]').click();
+    await checkbox(page, 5).check();
+    await checkbox(page, 2).check();
+    await tab("composer");
+
+    const draftRequest = barrier();
+    detailOverride(async (route) => {
+      assert.equal(new URL(route.request().url()).pathname, "/api/admin/payouts/73");
+      await draftRequest.hold();
+      return route.fulfill({ json: {}, status: 503 });
+    });
+    await goSelection.click();
+    await draftRequest.entered;
+    const current = fixtures.get(71);
+    current.recipients.push(recipient(2, "payment_required"));
+    await emit(71);
+    await page.waitForFunction(async () => {
+      const { state } = await import("/miniapp/js/store.js");
+      const saved = state.selectedUsersByPayout.get(71);
+      return state.selectedPayoutId === 73 && saved?.size === 1 && saved.has(5);
+    });
+
+    const restoredRequest = barrier();
+    detailOverride(async (route) => {
+      assert.equal(new URL(route.request().url()).pathname, "/api/admin/payouts/71");
+      await restoredRequest.hold();
+      return route.fulfill({ json: current });
+    });
+    const restoreStarted = page.waitForRequest((request) =>
+      request.method() === "GET" && new URL(request.url()).pathname === "/api/admin/payouts/71",
+    );
+    draftRequest.release();
+    await restoreStarted;
+    await restoredRequest.entered;
+    try {
+      await page.getByText(/Не удалось загрузить выплату #73/).waitFor();
+      await tab("users");
+      await page.getByText("Загрузка состава выплаты…").waitFor();
+      assert.equal(await checkbox(page, 2).isChecked(), false);
+      assert.equal(await checkbox(page, 2).isDisabled(), true);
+      assert.equal(await checkbox(page, 5).isChecked(), true);
+      assert.equal(await checkbox(page, 5).isDisabled(), true);
+      assert.equal(await sendButton(page).isDisabled(), true);
+      assert.equal(await sendButton(page).isHidden(), true);
+    } finally {
+      restoredRequest.release();
+    }
+    await page.locator('[data-user-row="2"] .user-membership').waitFor();
+    assert.equal(await checkbox(page, 2).isChecked(), false);
+    assert.equal(await checkbox(page, 2).isDisabled(), true);
+    assert.equal(await checkbox(page, 5).isChecked(), true);
+    assert.equal(await checkbox(page, 5).isEnabled(), true);
+    assert.equal(await sendButton(page).innerText(), "Дорассылать 1 получателю");
+    assert.deepEqual(sent, []);
   });
 });
 
