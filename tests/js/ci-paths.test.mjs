@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { posix as path } from "node:path";
 import { test } from "node:test";
+import { suites, verifyResults } from "../../scripts/ci/check-results.mjs";
 
 const source = await readFile(new URL("../../.github/ci-paths.yml", import.meta.url), "utf8");
 const workflow = await readFile(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
@@ -27,7 +28,6 @@ function readFilters(content) {
 }
 
 const filters = readFilters(source);
-const suites = ["lint", "python", "postgres", "browser", "migrations", "package"];
 assert.deepEqual(Object.keys(filters), ["full", ...suites, "unclassified", "deployment"]);
 assert.match(workflow, /predicate-quantifier:\s*some-with-excludes/u);
 
@@ -64,35 +64,84 @@ function deploymentFor(files) {
   return changed(filters, files).deployment;
 }
 
+const hostScriptsAndUnits = [
+  "scripts/backup-offsite.sh",
+  "scripts/ci-deploy.sh",
+  "scripts/deploy-production.sh",
+  "scripts/generate-local-certs.sh",
+  "scripts/issue-letsencrypt-cert.sh",
+  "scripts/prod-bootstrap.sh",
+  "scripts/renew-letsencrypt-cert.sh",
+  "scripts/topsbottg-backup.service.in",
+  "scripts/topsbottg-backup.timer",
+  "scripts/topsbottg-backup-check.service.in",
+  "scripts/topsbottg-backup-check.timer",
+  "scripts/topsbottg-backup-offsite.service.in",
+  "scripts/topsbottg-backup-offsite.timer",
+];
+
+const skillFiles = [
+  ".agents/skills/topsbot-ci/SKILL.md",
+  ".agents/skills/topsbot-ci/LICENSE.txt",
+  ".agents/skills/topsbot-ci/NOTICE.txt",
+];
+
 const cases = [
   { files: ["README.md", "docs/ci.md"], expected: [], deployment: false },
   { files: ["frontend/README.md"], expected: [], deployment: false },
+  { files: ["AGENTS.md"], expected: [], deployment: false },
+  { files: skillFiles, expected: [], deployment: false },
+  { files: ["AGENTS.md", "docs/ci.md", ...skillFiles], expected: [], deployment: false },
   { files: ["frontend/styles.css"], expected: ["lint", "browser", "package"], deployment: true },
   { files: ["src/topsbottg/services.py"], expected: ["lint", "python", "postgres", "package"], deployment: true },
   { files: ["src/topsbottg/models.py"], expected: ["lint", "python", "postgres", "migrations", "package"], deployment: true },
   { files: ["migrations/versions/0011_new_table.py"], expected: ["lint", "python", "postgres", "migrations", "package"], deployment: true },
   { files: ["tests/browser/frontend.test.mjs"], expected: ["lint", "browser"], deployment: false },
+  { files: ["tests/browser/nginx-csp.mjs"], expected: ["lint", "browser", "package"], deployment: false },
   { files: ["tests/js/message-limit.test.mjs"], expected: ["lint"], deployment: false },
-  { files: ["nginx/templates/default.conf.template"], expected: ["package"], deployment: true },
+  { files: ["nginx/templates/default.conf.template"], expected: ["python", "package"], deployment: true },
   { files: ["README.md", "frontend/styles.css"], expected: ["lint", "browser", "package"], deployment: true },
   { files: [".github/workflows/ci.yml"], expected: suites, deployment: false },
   { files: [".github/ci-paths.yml"], expected: suites, deployment: false },
   { files: ["scripts/ci/check-results.mjs"], expected: suites, deployment: false },
-  { files: ["scripts/ci-deploy.sh"], expected: ["lint", "package"], deployment: true },
-  { files: ["scripts/deploy-production.sh"], expected: ["lint", "package"], deployment: true },
+  { files: ["scripts/ci/nginx_test_upstream.py"], expected: suites, deployment: false },
+  ...hostScriptsAndUnits.map((file) => ({ files: [file], expected: ["lint", "python"], deployment: true })),
+  { files: ["scripts/backup.sh"], expected: ["lint", "python", "postgres"], deployment: true },
+  { files: ["scripts/check_nginx_mime.py"], expected: ["lint", "python", "package"], deployment: true },
   { files: ["uv.lock"], expected: suites, deployment: true },
-  { files: ["package.json"], expected: suites, deployment: true },
+  { files: ["package.json"], expected: suites, deployment: false },
+  { files: ["package-lock.json"], expected: suites, deployment: false },
+  { files: [".gitignore"], expected: suites, deployment: false },
+  { files: ["LICENSE"], expected: suites, deployment: false },
   { files: ["pyproject.toml"], expected: suites, deployment: true },
   { files: ["Dockerfile"], expected: ["package"], deployment: true },
-  { files: ["docker-compose.yml"], expected: ["package"], deployment: true },
+  { files: ["docker-compose.yml"], expected: ["python", "package"], deployment: true },
   { files: ["new-component/handler.ts"], expected: suites, deployment: true },
-  { files: [".env.example"], expected: suites, deployment: true },
+  { files: [".env.example"], expected: ["python"], deployment: false },
+  { files: [".env.example", "tests/browser/nginx-csp.mjs"], expected: ["lint", "python", "browser", "package"], deployment: false },
+  { files: ["AGENTS.md", ...skillFiles, "scripts/backup.sh"], expected: ["lint", "python", "postgres"], deployment: true },
+  { files: ["package-lock.json", "docker-compose.yml"], expected: suites, deployment: true },
+  { files: ["docs/ci.md", "scripts/deploy-production.sh", "tests/browser/nginx-csp.mjs"], expected: ["lint", "python", "browser", "package"], deployment: true },
+  { files: ["AGENTS.md", "new-component/handler.ts"], expected: suites, deployment: true },
 ];
 
 for (const { files, expected, deployment } of cases) {
   test(`selective CI and deployment paths: ${files.join(", ")}`, () => {
-    assert.deepEqual(jobsFor(files), expected);
-    assert.equal(deploymentFor(files), deployment);
+    const jobs = jobsFor(files);
+    const deploy = deploymentFor(files);
+    assert.deepEqual(jobs, expected);
+    assert.equal(deploy, deployment);
+
+    const required = Object.fromEntries(suites.map((suite) => [suite, String(jobs.includes(suite))]));
+    const results = Object.fromEntries(suites.map((suite) => [suite, jobs.includes(suite) ? "success" : "skipped"]));
+    const deploymentResult = { eventName: "pull_request", filterResult: String(deploy), output: String(deploy) };
+    assert.deepEqual(verifyResults("success", required, results, deploymentResult), []);
+    for (const suite of jobs) {
+      assert.deepEqual(
+        verifyResults("success", required, { ...results, [suite]: "skipped" }, deploymentResult),
+        [`${suite}: selected=true, expected=success, actual=skipped`],
+      );
+    }
   });
 }
 
@@ -106,18 +155,12 @@ test("deployment group matches the declared independent policy", () => {
     "!tests/**",
     "!.github/**",
     "!scripts/ci/**",
+    "!.env.example",
+    "!.gitignore",
+    "!LICENSE",
+    "!package.json",
+    "!package-lock.json",
   ]);
-});
-
-test("agent instructions and skill license files retain full CI without deployment", () => {
-  const files = [
-    "AGENTS.md",
-    ".agents/skills/topsbot-ci/SKILL.md",
-    ".agents/skills/topsbot-ci/LICENSE.txt",
-    ".agents/skills/topsbot-ci/NOTICE.txt",
-  ];
-  assert.deepEqual(jobsFor(files), suites);
-  assert.equal(deploymentFor(files), false);
 });
 
 test("one eligible path triggers deployment in a mixed change", () => {
