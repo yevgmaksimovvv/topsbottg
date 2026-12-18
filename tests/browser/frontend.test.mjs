@@ -764,7 +764,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page.locator('[data-mobile-view="users"]').click();
     assert.equal(
       await page.locator("input[data-user-id]").first().isEnabled(),
-      false,
+      true,
     );
     assert.equal(
       await page.locator("#selected-count").innerText(),

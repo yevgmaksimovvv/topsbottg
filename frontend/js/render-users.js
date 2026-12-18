@@ -54,7 +54,6 @@ export function renderUsersInto() {
     old = (root.dataset.userIds || "").split(",").filter(Boolean),
     append =
       old.length > 0 &&
-      root.dataset.locked === String(locked) &&
       ids.length > old.length &&
       old.every((id, i) => ids[i] === id);
   if (append)
@@ -65,10 +64,7 @@ export function renderUsersInto() {
         .map((u) => userMarkup(u, locked))
         .join(""),
     );
-  else if (
-    ids.join(",") !== old.join(",") ||
-    root.dataset.locked !== String(locked)
-  ) {
+  else if (ids.join(",") !== old.join(",")) {
     root.innerHTML = list.map((u) => userMarkup(u, locked)).join("");
   }
   for (const user of list) {
@@ -96,7 +92,6 @@ export function renderUsersInto() {
     }
   }
   root.dataset.userIds = ids.join(",");
-  root.dataset.locked = String(locked);
   root.dataset.payoutId = String(state.selectedPayoutId ?? "");
   root.dataset.selectedUsers = [...state.selectedUsers].sort((a, b) => a - b).join(",");
   const count = $("selected-count");

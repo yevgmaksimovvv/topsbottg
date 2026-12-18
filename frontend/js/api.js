@@ -323,8 +323,9 @@ export function upsertPayoutInList(payout) {
   }
 }
 
-async function readPayoutSnapshot(id) {
+async function readPayoutSnapshot(id, isCurrent = () => true) {
   const detail = await api(`/admin/payouts/${id}`);
+  if (!isCurrent()) return null;
   const recipients = Array.isArray(detail?.recipients)
     ? detail.recipients
     : await api(`/admin/payouts/${id}/recipients`);
@@ -379,9 +380,9 @@ async function refreshSelectedPayout({ silent = false } = {}) {
     state.initData === initData;
   setLoadingAndRender("recipients", true);
   try {
-    const { detail, recipients } = await readPayoutSnapshot(payoutId);
-    if (!isCurrentRequest()) return false;
-    applySelectedPayoutSnapshot(detail, recipients);
+    const snapshot = await readPayoutSnapshot(payoutId, isCurrentRequest);
+    if (!snapshot || !isCurrentRequest()) return false;
+    applySelectedPayoutSnapshot(snapshot.detail, snapshot.recipients);
     return true;
   } catch (error) {
     if (!isCurrentRequest()) return false;

@@ -139,7 +139,9 @@ async def test_additional_api_preserves_payment_history_and_only_queues_new_peop
         )
         repeat = await client.post(path, json={"user_ids": [users[4].id]}, headers=headers)
         assert [events.get_nowait()["event"] for _ in range(3)] == [
-            "payout_changed", "payouts_changed", "payout_recipients_changed"
+            "payout_changed",
+            "payouts_changed",
+            "payout_recipients_changed",
         ]
         assert events.empty()
     finally:
@@ -218,8 +220,11 @@ async def test_update_audit_keeps_names_of_changed_fields_only(session_factory):
     payout, _, _ = await make_payout(session_factory, "draft", ())
     async with session_factory() as session:
         await update_payout(
-            session, payout, actor_telegram_id=123, payload={"message_before_period": "Синтетический текст"}
+            session,
+            payout,
+            actor_telegram_id=123,
+            payload={"message_before_period": "Синтетический текст", "message_after_period": "."},
         )
         await session.commit()
         audit = await session.scalar(select(AuditLog).where(AuditLog.action == "update_payout"))
-        assert audit.meta == {"changed_fields": ["message_before_period"]}
+        assert audit.meta == {"changed_fields": ["message_after_period", "message_before_period"]}
