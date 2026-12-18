@@ -46,6 +46,9 @@ if not state_file.exists():
         }},
     }
     state_file.write_text(json.dumps(containers))
+network = json.loads(os.getenv("POSTGRES_NETWORK_INSPECT", "null"))
+if network:
+    containers["postgres"]["NetworkSettings"] = {"Networks": {network["Name"]: {"NetworkID": network["Id"]}}}
 if args[0] == "ps":
     project_path = Path(os.environ["PROJECT_DIR"])
     marker = project_path / ".deployed-sha"
@@ -59,6 +62,9 @@ if args[0] == "ps":
     print("\n".join(c["Id"] for c in containers.values()))
 elif args[0] == "inspect":
     print(json.dumps([containers[id_] for id_ in args[3:]]))
+elif args[:2] == ["network", "inspect"]:
+    assert args[-1] == network["Id"]
+    print(json.dumps([network]))
 elif "config" in args:
     if (
         "--hash" in args and os.getenv("NEXT_MAIN_DURING_POSTGRES")
@@ -616,6 +622,55 @@ def test_postgres_configuration_drift_blocks_deploy_without_leaking_values(tmp_p
     journal = (project / ".deploy-failures.log").read_text()
     assert "SYNTHETIC_SECRET_MUST_NOT_LEAK" not in (result.stdout + result.stderr + journal)
     assert "up -d" not in (tmp_path / "docker.log").read_text()
+    assert not (project / "backups").exists()
+
+
+@pytest.mark.parametrize("removed_option", ["enable_ipv4", "ip_range"])
+@pytest.mark.parametrize("rename_network", [False, True])
+def test_postgres_rejects_live_network_with_removed_option(tmp_path: Path, removed_option: str, rename_network: bool):
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    _git(project, "checkout", "--detach", sha)
+    compose_file = project / "docker-compose.yml"
+    previous_name = "custom-topsbottg_default"
+    model = compose_file.read_text() + f"networks:\n  default:\n    name: {previous_name}\n"
+    if removed_option == "enable_ipv4":
+        model += "    enable_ipv6: true\n"
+        removed = "    enable_ipv4: false\n"
+        live_pools = [{"Subnet": "fd42:60::/64", "Gateway": "fd42:60::1"}]
+    else:
+        model += "    ipam:\n      config:\n        - subnet: 172.30.0.0/16\n          gateway: 172.30.0.1\n"
+        removed = "          ip_range: 172.30.4.0/24\n"
+        live_pools = [{"Subnet": "172.30.0.0/16", "Gateway": "172.30.0.1", "IPRange": "172.30.4.0/24"}]
+    compose_file.write_text(model + removed)
+    _git(project, "add", "docker-compose.yml")
+    _git(project, "commit", "-m", "Active network configuration")
+    deployed_sha = _git(project, "rev-parse", "HEAD")
+
+    target_name = f"{previous_name}_new" if rename_network else previous_name
+    compose_file.write_text(model.replace(previous_name, target_name))
+    _git(project, "add", "docker-compose.yml")
+    _git(project, "commit", "-m", "Remove a network option")
+    target_sha = _git(project, "rev-parse", "HEAD")
+    _git(project, "update-ref", "refs/remotes/origin/main", target_sha)
+    _git(project, "checkout", "--detach", deployed_sha)
+    marker = project / ".deployed-sha"
+    marker.write_text(deployed_sha + "\n")
+
+    live_network = {
+        "Name": target_name, "Id": "network-id", "Driver": "bridge", "Options": {},
+        "Internal": False, "Attachable": False, "EnableIPv4": removed_option != "enable_ipv4",
+        "EnableIPv6": removed_option == "enable_ipv4",
+        "Labels": {"com.docker.compose.project": "custom-topsbottg", "com.docker.compose.network": "default"},
+        "IPAM": {"Driver": "default", "Options": {}, "Config": live_pools},
+    }
+    result = _run_deploy(tmp_path, project, target_sha, bin_dir, POSTGRES_NETWORK_INSPECT=json.dumps(live_network))
+    assert result.returncode != 0
+    assert "Manual PostgreSQL operation required" in result.stderr
+    calls = (tmp_path / "docker.log").read_text()
+    assert "up -d" not in calls
+    assert ("network inspect -- network-id" in calls) is rename_network
+    assert marker.read_text().strip() == deployed_sha
+    assert _git(project, "rev-parse", "HEAD") == deployed_sha
     assert not (project / "backups").exists()
 
 

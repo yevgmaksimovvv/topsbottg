@@ -174,18 +174,33 @@ def verify_network_ipam(declared, actual):
         or (actual.get("Options") or {}) != (declared.get("options") or {})
     ):
         raise ValueError
-    if declared.get("config"):
-        keys = {"subnet": "Subnet", "ip_range": "IPRange", "gateway": "Gateway", "aux_addresses": "AuxiliaryAddresses"}
-        for pool, live_pool in zip(declared["config"], actual["Config"], strict=True):
-            if any(live_pool.get(keys[key]) != value for key, value in pool.items()):
-                raise ValueError
+    live_pools = actual["Config"] or []
+    if not declared.get("config"):
+        # An automatic pool may have an Engine-assigned subnet and gateway, without custom reservations.
+        if any(pool.get("IPRange") or pool.get("AuxiliaryAddresses") for pool in live_pools):
+            raise ValueError
+        return
+    for pool, live_pool in zip(declared["config"], live_pools, strict=True):
+        if (
+            set(pool) - {"subnet", "gateway", "ip_range", "aux_addresses"}
+            or pool["subnet"] != live_pool["Subnet"]
+            or pool["gateway"] != live_pool["Gateway"]
+            or (pool.get("ip_range") or "") != (live_pool.get("IPRange") or "")
+            or (pool.get("aux_addresses") or {}) != (live_pool.get("AuxiliaryAddresses") or {})
+        ):
+            raise ValueError
 
 
-def verify_postgres_networks(container, networks, project):
+def verify_postgres_networks(container, previous, networks, project):
+    previous_by_name = {declared["name"]: (key, declared) for key, declared in previous.items()}
+    target_names = {declared["name"] for declared in networks.values()}
     connected = container["NetworkSettings"]["Networks"]
-    if {n["name"] for n in networks.values()} != set(connected):
+    if len(previous_by_name) != len(previous) or len(target_names) != len(networks) or target_names != set(connected):
         raise ValueError
     for key, declared in networks.items():
+        if declared["name"] in previous_by_name and previous_by_name[declared["name"]] != (key, declared):
+            # Compose can keep or reconcile a network by name, which obscures settings removed from its old definition.
+            raise ValueError
         network_id = connected[declared["name"]]["NetworkID"]
         (actual,) = json.loads(run("docker", "network", "inspect", "--", network_id))
         if actual["Id"] != network_id:
@@ -200,7 +215,7 @@ def verify_postgres_networks(container, networks, project):
             or actual["Internal"] != declared.get("internal", False)
             or actual["Attachable"] != declared.get("attachable", False)
             or actual["EnableIPv6"] != declared.get("enable_ipv6", False)
-            or ("enable_ipv4" in declared and actual["EnableIPv4"] != declared["enable_ipv4"])
+            or actual["EnableIPv4"] != declared.get("enable_ipv4", True)
         ):
             raise ValueError
         verify_network_ipam(declared.get("ipam") or {}, actual["IPAM"])
@@ -228,7 +243,7 @@ def postgres(containers, project, current_path, candidate_path, hash_path):
     if previous["volumes"] != target["volumes"]:
         verify_postgres_volumes(container, target_service, target["volumes"], project)
     if previous["networks"] != target["networks"]:
-        verify_postgres_networks(container, target["networks"], project)
+        verify_postgres_networks(container, previous["networks"], target["networks"], project)
 
 
 def worktrees():
