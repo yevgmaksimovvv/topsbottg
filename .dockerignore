@@ -13,3 +13,7 @@ tests
 *.zip
 
 backups/
+.deploy/
+.deploy-*
+.deployed-sha*
+.previous-deployed-sha
