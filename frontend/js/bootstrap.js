@@ -1,3 +1,4 @@
+import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
@@ -29,6 +30,7 @@ import {
   clearPayoutSelection,
   deleteSelectedPayout,
   selectPayout,
+  isSelectedPayoutRefreshing,
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
@@ -77,26 +79,34 @@ function bindPeriodInput(id, stateKey) {
   });
 }
 
-async function copyRecipientPaymentDetails(recipientId) {
-  const recipient = state.recipients.find(
-    (item) => Number(item.id) === Number(recipientId),
-  );
-  const snapshot = recipient?.payment_profile_snapshot;
-  const text =
-    typeof snapshot === "string"
-      ? snapshot
-      : (snapshot?.raw_payment_details ??
-        (snapshot
-          ? Object.entries(snapshot)
-              .filter(([, value]) => value != null && value !== "")
-              .map(([key, value]) => `${key}: ${value}`)
-              .join("\n")
-          : ""));
-  try {
-    await navigator.clipboard.writeText(text);
-    setToast("Платёжные данные скопированы.", "success");
-  } catch {
-    setToast("Не удалось скопировать. Выделите данные вручную.", "warning");
+async function copyRecipientPhone(recipientId, payoutId) {
+  const id = Number(recipientId);
+  if (!canUseApi() || !payoutId || Number(payoutId) !== state.selectedPayoutId)
+    return;
+
+  const recipient = state.recipients.find((item) => Number(item.id) === id);
+  if (
+    !recipient ||
+    state.loading.recipients ||
+    state.recipientsLoadError ||
+    state.recipientRefreshRequired[id] ||
+    isSelectedPayoutRefreshing()
+  ) {
+    setToast("Актуальные реквизиты недоступны. Обновите выплату.", "warning");
+  } else {
+    const result = extractPaymentSnapshotPhone(recipient.payment_profile_snapshot);
+    if (result.status === "missing") {
+      setToast("Телефон не найден", "warning");
+    } else if (result.status === "ambiguous") {
+      setToast("Найдено несколько номеров. Выберите нужный вручную", "warning");
+    } else {
+      try {
+        await navigator.clipboard.writeText(result.phone);
+        setToast("Номер телефона скопирован", "success");
+      } catch {
+        setToast("Не удалось скопировать. Выделите данные вручную.", "warning");
+      }
+    }
   }
   renderApp();
 }
@@ -164,7 +174,10 @@ function bindEvents() {
     const copyButton = event.target.closest?.("[data-copy-recipient]");
     if (copyButton) {
       event.stopPropagation();
-      void copyRecipientPaymentDetails(copyButton.dataset.copyRecipient);
+      void copyRecipientPhone(
+        copyButton.dataset.copyRecipient,
+        event.currentTarget.dataset.renderPayoutId,
+      );
       return;
     }
     const expander = event.target.closest?.("[data-expand-recipient]");

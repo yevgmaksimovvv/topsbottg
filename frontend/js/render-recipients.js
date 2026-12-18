@@ -1,5 +1,6 @@
 import { $, canUseApi, state } from "./store.js";
 import { RECIPIENT_STATUS_LABELS } from "./constants.js";
+import { paymentSnapshotText } from "./payment-details.js";
 import { escapeHtml, formatTime } from "./utils.js";
 
 const isProblem = (recipient) =>
@@ -12,18 +13,6 @@ function statusClass(status) {
     return "badge-warning";
   if (status === "failed" || status === "cancelled") return "badge-danger";
   return "";
-}
-
-function paymentDetails(recipient) {
-  const snapshot = recipient.payment_profile_snapshot;
-  if (!snapshot) return "";
-  if (typeof snapshot === "string") return snapshot;
-  if (typeof snapshot.raw_payment_details === "string")
-    return snapshot.raw_payment_details;
-  return Object.entries(snapshot)
-    .filter(([, value]) => value != null && value !== "")
-    .map(([key, value]) => `${key}: ${value}`)
-    .join("\n");
 }
 
 function visibleRecipients() {
@@ -53,7 +42,7 @@ function visibleRecipients() {
 function renderRow(recipient, payoutStatus) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
-  const details = paymentDetails(recipient);
+  const details = paymentSnapshotText(recipient.payment_profile_snapshot);
   const canMarkPaid =
     recipient.status === "payment_received" &&
     !["draft", "completed", "cancelled"].includes(payoutStatus) &&
@@ -81,7 +70,7 @@ function renderRow(recipient, payoutStatus) {
     <div class="recipient-details${expanded ? "" : " hidden"}" data-recipient-details="${id}">
       ${Number(recipient.payment_snapshot_version || 0) > 1 ? `<p class="snapshot-updated">\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u044b${recipient.payment_snapshot_updated_at ? ` \u00b7 ${escapeHtml(formatTime(recipient.payment_snapshot_updated_at))}` : ""}</p>` : ""}
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(payoutIsFinal ? operationError : `Не удалось отметить выплату: ${operationError}. Попробуйте ещё раз.`)}</p>` : ""}
-      ${details ? `<pre>${escapeHtml(details)}</pre><button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать</button>` : ""}
+      ${details ? `<pre>${escapeHtml(details)}</pre><button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать телефон</button>` : ""}
       ${failure}${paidNote}${noSnapshot}
       ${canMarkPaid ? `<button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button>` : ""}
     </div>
