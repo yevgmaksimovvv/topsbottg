@@ -190,6 +190,10 @@ function showConfirmation({
   dialog.addEventListener(
     "close",
     () => {
+      if (dialog.open || confirmButton.onclick !== handleConfirm) return;
+      const active = document.activeElement;
+      // The browser restores focus before dispatching close. A later Tab takes precedence.
+      if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
       if (
         focusOrigin?.isConnected &&
         !focusOrigin.closest(".hidden, [hidden]")

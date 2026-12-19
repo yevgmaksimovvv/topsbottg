@@ -333,3 +333,50 @@ test("Tab focus on a neighboring payout survives background renders and a late 4
     assert.deepEqual(deletes, ["sent"]);
   });
 });
+
+for (const moveToEditor of [false, true]) {
+  const target = moveToEditor ? "the editor" : "the next payout";
+  test(`a queued dialog close leaves keyboard focus on ${target}`, async () => {
+    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails }) => {
+      await dialog.evaluate((node) => {
+        // Hold delivery of the native close event while the keyboard moves focus.
+        node.addEventListener("close", (event) => {
+          event.stopImmediatePropagation();
+          node.dataset.closeHeld = "";
+        }, { capture: true, once: true });
+      });
+      await open();
+      const started = delayDelete();
+      await confirm.click();
+      const releaseDelete = await started;
+      const releaseDetails = holdPayoutDetails();
+      const neighbor = page.locator('button[data-payout-id="73"]');
+      const editor = page.locator("#message-before");
+      try {
+        markHidden();
+        await releaseDelete();
+        await dialog.waitFor({ state: "hidden" });
+        await page.locator("#confirm-dialog[data-close-held]").waitFor({ state: "attached" });
+        await row.waitFor({ state: "detached" });
+        await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Tab");
+        assert.equal(await neighbor.evaluate((node) => node === document.activeElement), true);
+        if (moveToEditor) {
+          await page.locator('[data-mobile-view="composer"]').click();
+          await editor.focus();
+        }
+        await dialog.evaluate((node) => node.dispatchEvent(new Event("close")));
+        const focused = moveToEditor ? editor : neighbor;
+        assert.equal(await focused.evaluate((node) => node === document.activeElement), true);
+      } finally {
+        releaseDetails();
+      }
+      await more.waitFor({ state: "detached" });
+      const focused = moveToEditor ? editor : neighbor;
+      assert.equal(await focused.evaluate((node) => node === document.activeElement), true);
+      assert.deepEqual(deletes, ["sent"]);
+    });
+  });
+}
