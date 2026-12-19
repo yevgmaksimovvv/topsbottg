@@ -1736,7 +1736,11 @@ test("Telegram opens documents with an authenticated ticket and retries after a 
 
     await page.locator("#inbox-back").click();
     await enter();
-    await page.evaluate(() => { window.activeGesture = false; });
+    await page.evaluate(() => {
+      const now = performance.now.bind(performance);
+      window.documentClockOffset = 0;
+      performance.now = () => now() + window.documentClockOffset;
+    });
     let releaseInitialTicket;
     waitForTicket = new Promise((resolve) => { releaseInitialTicket = resolve; });
     try {
@@ -1746,6 +1750,7 @@ test("Telegram opens documents with an authenticated ticket and retries after a 
       await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
       await page.locator("#inbox-history").getByText("Изменение из SSE").waitFor();
       assert.equal(await doc.evaluate((el) => el === document.activeElement), true);
+      await page.evaluate(() => { window.documentClockOffset += 1100; });
     } finally {
       releaseInitialTicket();
       waitForTicket = null;
@@ -1753,6 +1758,7 @@ test("Telegram opens documents with an authenticated ticket and retries after a 
     const open = page.getByRole("button", { name: /Открыть в браузере · План.pdf/ });
     await open.waitFor();
     assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+    assert.equal(await page.evaluate(() => navigator.userActivation.isActive), true);
     assert.equal(await page.evaluate(() => window.openedDocuments.length), 1);
     assert.ok(!(await page.content()).includes(ticket));
     await open.press("Enter");
@@ -1762,6 +1768,7 @@ test("Telegram opens documents with an authenticated ticket and retries after a 
 
     await page.locator("#inbox-back").click();
     await enter();
+    await page.evaluate(() => { window.activeGesture = false; });
     await doc.click();
     await open.waitFor();
     await page.evaluate(() => {
@@ -1799,6 +1806,61 @@ test("Telegram opens documents with an authenticated ticket and retries after a 
     await page.locator("#inbox-open").waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => window.openedDocuments.length), 2);
     assert.deepEqual(errors, []);
+  });
+});
+
+test("Overlapping document requests reserve automatic handoff for the newest click", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push(...[204, 205].map((id) => ({
+      ...incoming(id), kind: "document", text: null,
+      attachment: { kind: "document", filename: id + ".pdf", size: 12, available: true },
+    })));
+    const { page } = await createPage();
+    const firstTicket = "A".repeat(43);
+    const secondTicket = "B".repeat(43);
+    let releaseFirst;
+    const firstResponse = new Promise((resolve) => { releaseFirst = resolve; });
+    const firstPath = "**/api/admin/chat-messages/204/download-ticket";
+    const secondPath = "**/api/admin/chat-messages/205/download-ticket";
+    const fulfill = (route, ticket) => route.fulfill({ json: { ticket, expires_in: 60 } });
+    await page.route(firstPath, async (route) => {
+      await firstResponse;
+      await fulfill(route, firstTicket);
+    });
+    let secondRequests = 0;
+    await page.route(secondPath, (route) => {
+      secondRequests++;
+      return fulfill(route, secondTicket);
+    });
+    await page.evaluate(() => {
+      window.openedDocuments = [];
+      performance.now = () => 5000;
+      Object.defineProperty(navigator, "userActivation", { value: { isActive: true } });
+      Telegram.WebApp.openLink = (url) => window.openedDocuments.push(new URL(url).hash.slice(1));
+    });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    try {
+      const firstRequested = page.waitForRequest(firstPath);
+      await page.getByRole("button", { name: /204\.pdf/ }).click();
+      await firstRequested;
+      await page.getByRole("button", { name: /205\.pdf/ }).click();
+      await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    } finally {
+      releaseFirst();
+    }
+    const firstOpen = page.getByRole("button", { name: /Открыть в браузере · 204\.pdf/ });
+    await firstOpen.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.openedDocuments), [secondTicket]);
+    const documentRequests = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith("/download-ticket")) documentRequests.push(request.url());
+    });
+    await firstOpen.press("Enter");
+    await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.openedDocuments), [secondTicket, firstTicket]);
+    assert.deepEqual(documentRequests, []);
+    assert.equal(secondRequests, 1);
   });
 });
 

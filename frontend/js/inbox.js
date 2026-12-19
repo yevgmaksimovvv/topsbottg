@@ -555,6 +555,7 @@ async function downloadDocument(message, focusFrom) {
     return;
   }
 
+  const clickedAt = performance.now();
   const controller = new AbortController();
   const expiresAt = Date.now() + 60_000;
   const download = { controller, ticket: null, expiresAt, timer: null };
@@ -572,8 +573,13 @@ async function downloadDocument(message, focusFrom) {
     download.controller = null;
     download.ticket = ticket;
     download.timer = window.setTimeout(() => expireDocumentDownload(id, download, update), expiresAt - Date.now());
-    if (navigator.userActivation?.isActive) openDocumentInBrowser(id, download, webApp, update);
-    else update();
+    // Telegram accepts one handoff per gesture and ignores gestures older than one second.
+    if (inbox.lastDocumentDownloadId === id && navigator.userActivation?.isActive &&
+        performance.now() - clickedAt < 900) {
+      openDocumentInBrowser(id, download, webApp, update);
+    } else {
+      update();
+    }
   } catch (error) {
     if (!isCurrent() || isAbort(error) || handleRequestError(error)) return;
     inbox.documentDownloads.delete(id);
