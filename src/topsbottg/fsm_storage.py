@@ -91,9 +91,11 @@ class DatabaseFSMStorage(BaseStorage):
             return False
         if row.last_payment_update_id is None or update_id > row.last_payment_update_id:
             return True
-        # Telegram may restart update numbering after a week without updates.
+        # The week of Telegram inactivity starts at generation. Our timestamp records
+        # processing, which may be up to 24 hours later because Telegram queues updates.
         previous_at = row.last_payment_update_at
-        return previous_at is not None and datetime.now(UTC) - previous_at.replace(tzinfo=UTC) >= timedelta(days=7)
+        reset_gap = timedelta(days=7) - timedelta(hours=24)
+        return previous_at is not None and datetime.now(UTC) - previous_at.replace(tzinfo=UTC) >= reset_gap
 
     @staticmethod
     def record_transition(row: BotFSMState, update_id: int, message_id: int | None) -> None:

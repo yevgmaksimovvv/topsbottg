@@ -859,6 +859,49 @@ async def test_pg_stale_message_action_cannot_replace_payment_step(chat_stack, o
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize(
+    "local_gap, accepted",
+    [
+        (timedelta(days=6, microseconds=-1), False),
+        (timedelta(days=6), True),
+        (timedelta(days=6, hours=4), True),
+    ],
+)
+async def test_pg_fresh_start_at_update_counter_reset_boundary(chat_stack, monkeypatch, local_gap, accepted):
+    from topsbottg import fsm_storage
+
+    frozen_now = datetime(2026, 12, 19, 12, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen_now if tz is not None else frozen_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(fsm_storage, "datetime", FrozenDateTime)
+    stack = chat_stack
+    telegram_id = 71012
+    await register(stack, telegram_id)
+    dispatcher = stack.dispatcher()
+    old_start = update(stack.bot, telegram_id, "/start", 3600)
+    await dispatcher.feed_update(stack.bot, old_start)
+    await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3601)
+    async with stack.factory() as session:
+        row = await session.scalar(select(BotFSMState))
+        row.last_payment_update_at = frozen_now - local_gap
+        await session.commit()
+
+    restarted = stack.dispatcher()
+    await restarted.feed_update(stack.bot, old_start)
+    new_start = update(stack.bot, telegram_id, "/start", 3602).model_copy(update={"update_id": 5})
+    await restarted.feed_update(stack.bot, new_start)
+    async with stack.factory() as session:
+        row = await session.scalar(select(BotFSMState))
+        assert row.state == (None if accepted else "RegistrationFSM:payment_details")
+        assert row.payment_message_floor == (3602 if accepted else 3601)
+        assert row.last_payment_update_id == (5 if accepted else 3601)
+
+
+@pytest.mark.postgres
 async def test_pg_callback_replay_cannot_confirm_payment_from_profile_form(chat_stack):
     stack = chat_stack
     telegram_id = 71011
@@ -899,7 +942,7 @@ async def test_pg_callback_replay_cannot_confirm_payment_from_profile_form(chat_
         assert recipient.status == RecipientStatus.sent.value
         assert recipient.payment_profile_snapshot is None
         row = await session.scalar(select(BotFSMState))
-        row.last_payment_update_at -= timedelta(days=8)
+        row.last_payment_update_at -= timedelta(days=6)
         await session.commit()
 
     # Telegram may restart update numbering after a week without updates.
