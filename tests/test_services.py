@@ -15,6 +15,7 @@ from sqlalchemy import select
 from topsbottg.models import AuditLog, Payout, PayoutRecipient, PayoutStatus, RecipientStatus
 from topsbottg.services import (
     PayoutClosedConflict,
+    ProfileConfirmationStatus,
     SnapshotVersionConflict,
     add_recipients,
     cancel_recipient,
@@ -28,11 +29,12 @@ from topsbottg.services import (
     list_users,
     mark_paid,
     payout_workflow_state,
+    profile_confirmation_token,
     recover_stale_sending,
     retry_failed_recipient,
     save_payment_reply,
     save_profile_and_snapshot,
-    set_payout_sending,
+    send_selected_payout,
     soft_delete_payment_profile,
     start_user,
     update_payout,
@@ -745,20 +747,21 @@ async def test_confirm_saved_profile_sets_payment_received(session_factory, monk
     events = _capture_admin_events(monkeypatch)
     async with session_factory() as session:
         user = await get_or_create_user(session, 111, "Иван Иванов")
-        await upsert_payment_profile(session, user, "Иван Иванов\n+79990000000\nT-Bank\ncomment")
+        profile = await upsert_payment_profile(session, user, "Иван Иванов\n+79990000000\nT-Bank\ncomment")
         payout = await create_payout(
             session,
             actor_telegram_id=123,
             payload=_payout_payload(start_day=1, start_month=4, end_day=30, end_month=4),
         )
         [recipient] = await add_recipients(session, payout, [user.id])
+        token = profile_confirmation_token(recipient.id, profile)
         recipient.status = RecipientStatus.sent.value
         await session.commit()
     events.clear()
     async with session_factory() as session:
-        saved = await confirm_saved_profile(session, recipient_id=recipient.id, user_id=user.id)
+        saved = await confirm_saved_profile(session, recipient_id=recipient.id, user_id=user.id, token=token)
         await session.commit()
-        assert saved is not None
+        assert saved.status == ProfileConfirmationStatus.confirmed
     async with session_factory() as session:
         refreshed = await session.get(PayoutRecipient, recipient.id)
         assert refreshed.status == RecipientStatus.payment_received.value
@@ -771,19 +774,20 @@ async def test_confirm_saved_profile_idor_rejected(session_factory):
     async with session_factory() as session:
         owner = await get_or_create_user(session, 111, "Иван Иванов")
         attacker = await get_or_create_user(session, 222, "Петр Петров")
-        await upsert_payment_profile(session, owner, "Иван Иванов\n+79990000000\nT-Bank")
+        profile = await upsert_payment_profile(session, owner, "Иван Иванов\n+79990000000\nT-Bank")
         payout = await create_payout(
             session,
             actor_telegram_id=123,
             payload=_payout_payload(start_day=1, start_month=4, end_day=30, end_month=4),
         )
         [recipient] = await add_recipients(session, payout, [owner.id])
+        token = profile_confirmation_token(recipient.id, profile)
         recipient.status = RecipientStatus.sent.value
         await session.commit()
     async with session_factory() as session:
-        result = await confirm_saved_profile(session, recipient_id=recipient.id, user_id=attacker.id)
+        result = await confirm_saved_profile(session, recipient_id=recipient.id, user_id=attacker.id, token=token)
         await session.commit()
-        assert result is None
+        assert result.status == ProfileConfirmationStatus.invalid
     async with session_factory() as session:
         refreshed = await session.get(PayoutRecipient, recipient.id)
         assert refreshed.status == RecipientStatus.sent.value
@@ -1078,7 +1082,7 @@ async def test_audit_log_does_not_store_payment_details(session_factory):
 
 
 @pytest.mark.asyncio
-async def test_set_payout_sending_requires_draft_status(session_factory):
+async def test_send_selected_requires_draft_status(session_factory):
     async with session_factory() as session:
         payout = await create_payout(
             session,
@@ -1088,7 +1092,9 @@ async def test_set_payout_sending_requires_draft_status(session_factory):
         payout.status = PayoutStatus.sent.value
         await session.commit()
         with pytest.raises(ValueError, match="payout can only be sent from draft"):
-            await set_payout_sending(session, payout, actor_telegram_id=123)
+            await send_selected_payout(
+                session, payout.id, actor_telegram_id=123, user_ids=[], confirmed_user_ids=[]
+            )
 
 
 def test_services_source_has_no_legacy_payment_helper():

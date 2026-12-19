@@ -18,7 +18,7 @@ const mime = {
 
 test("responsive Mini App and payout workflows", async (t) => {
   let users = [];
-  let recipients = [];
+  let payout40Recipients = [];
   let sentRecipients = [];
   let renamedUserId = null;
   const originalDetails = `Сбербанк · + 7 (911) 00-7-38 93\nПолучатель: ${"Очень длинные данные ".repeat(5)}`;
@@ -194,6 +194,16 @@ test("responsive Mini App and payout workflows", async (t) => {
       const path = url.pathname;
       const method = req.method();
       if (method === "GET" && path === "/api/admin/events") return route.continue();
+      if (method === "POST" && path.endsWith("/send-preview")) {
+        const ids = req.postDataJSON().user_ids;
+        return route.fulfill({ json: {
+          recipient_count: ids.length,
+          recipients: ids.map((id) => ({
+            user_id: id, full_name: users.find((user) => user.id === id)?.full_name,
+            registered: true, saved: false,
+          })),
+        } });
+      }
       const supported =
         (method === "POST" && path === "/api/admin/events-token") ||
         (method === "GET" && path === "/api/admin/users") ||
@@ -338,7 +348,7 @@ test("responsive Mini App and payout workflows", async (t) => {
           conflictRefreshShouldFail = false;
           return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ detail: "Recipient refresh unavailable" }) });
         }
-        data = payoutId === 38 ? historicalRecipients : payoutId === 39 ? sentRecipients : recipients;
+        data = { 38: historicalRecipients, 39: sentRecipients, 40: payout40Recipients }[payoutId] ?? [];
       } else if (path.endsWith("/send-selected")) {
         await new Promise((done) => setTimeout(done, 100));
         const payout = payouts.find(
@@ -789,7 +799,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await sendButton.getAttribute("aria-describedby"), "selected-count");
     await sendButton.click();
     const sendDialog = page.locator("#confirm-dialog");
-    assert.equal(await sendDialog.isVisible(), true);
+    await sendDialog.waitFor({ state: "visible" });
     assert.equal(await page.locator("#dialog-title").innerText(), "\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c \u0440\u0430\u0441\u0441\u044b\u043b\u043a\u0443");
     assert.equal(await page.locator("#dialog-content").innerText(), "\u0412\u044b\u043f\u043b\u0430\u0442\u0430: #39\n\u041f\u0435\u0440\u0438\u043e\u0434: 01.11 \u2013 07.11\n\u041f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439: 2");
     assert.equal(await page.locator("#dialog-warning").isVisible(), false);
@@ -1157,7 +1167,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(38);
     await selectPayout(40);
     await waitForPayoutContext(40);
-    recipients = [
+    payout40Recipients = [
       {
         id: 940,
         user_id: 9,
@@ -1196,6 +1206,7 @@ test("responsive Mini App and payout workflows", async (t) => {
 
     // Failed send for #39 reports its own payout and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
+    sentRecipients = [];
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await page.locator('input[data-user-id="1"]').check();
@@ -1213,7 +1224,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(40);
     await waitForPayoutContext(40);
     await page.locator('[data-mobile-view="users"]').click();
-    await assertVisibleSelection([2, 3]);
+    await assertVisibleSelection([2, 3, 9]);
     const failedSendResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
@@ -1227,6 +1238,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.match(await page.locator("#toast").innerText(), /#39/);
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
+    assert.equal(await page.locator('input[data-user-id="9"]').isDisabled(), true);
     assert.deepEqual((await readPayoutState()).selectedUsers, [2, 3]);
     assert.equal((await readPayoutState()).selectedPayoutId, 40);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
@@ -1250,7 +1262,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(40);
     await waitForPayoutContext(40);
     await page.locator('[data-mobile-view="users"]').click();
-    await assertVisibleSelection([2, 3]);
+    await assertVisibleSelection([2, 3, 9]);
     const successfulSendResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&

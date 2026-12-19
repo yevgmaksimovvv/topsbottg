@@ -600,6 +600,9 @@ textarea::placeholder {
   padding-inline: 0;
   border-radius: 10px;
 }
+.selection-bar .text-button:disabled {
+  color: var(--muted);
+}
 .selection-bar .button {
   flex: 1 0 9em;
   min-width: max-content;
@@ -1049,6 +1052,17 @@ textarea::placeholder {
 .dialog-content {
   font-size: 14px;
   white-space: pre-line;
+}
+.dialog-recipients {
+  max-block-size: min(28dvh, 220px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin: 10px 0 0;
+  padding-inline-start: 22px;
+  font-size: 13px;
+}
+.dialog-recipients li + li {
+  margin-block-start: 4px;
 }
 .dialog-warning {
   padding: 10px;

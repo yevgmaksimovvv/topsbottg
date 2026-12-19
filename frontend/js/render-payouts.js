@@ -106,7 +106,7 @@ export async function createPayout() {
     renderApp();
   }
 }
-export async function sendPayout(selectedIds) {
+export async function sendPayout(selectedIds, confirmedIds) {
   if (sendInFlight || !canSendPayout()) return;
   const additional = payoutSendMode() === "additional";
   const id = Number(state.selectedPayoutId);
@@ -118,14 +118,17 @@ export async function sendPayout(selectedIds) {
   const isSameSession = () => state.initData === initData;
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
   const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
-  if (!ids.length || ids.some((userId) => !state.selectedUsers.has(userId))) return;
+  if ((additional ? !ids.length : !confirmedIds?.length) ||
+      ids.some((userId) => !state.selectedUsers.has(userId))) return;
   sendInFlight = true;
   setLoading("sendPayout", true);
   renderApp();
   try {
     const snapshot = await api(`/admin/payouts/${id}/${additional ? "send-additional" : "send-selected"}`, {
       method: "POST",
-      body: JSON.stringify({ user_ids: ids }),
+      body: JSON.stringify(additional
+        ? { user_ids: ids }
+        : { user_ids: ids, confirmed_user_ids: confirmedIds }),
     });
     if (!isSameSession()) return;
     const payout = snapshot?.detail?.payout || snapshot?.payout;
@@ -152,6 +155,12 @@ export async function sendPayout(selectedIds) {
     void loadPayouts({ silent: true });
   } catch (error) {
     if (!isSameSession()) return;
+    if (!additional && error.conflictPreview && [
+      "payout_recipient_set_changed", "payout_recipients_unregistered",
+    ].includes(error.conflictType)) {
+      if (isSelected()) return error.conflictPreview;
+      return;
+    }
     if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
       let members = null;
       try {

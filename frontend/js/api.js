@@ -86,6 +86,8 @@ async function readErrorMessage(response) {
         if (detail === "payout_cancelled") return "Выплата отменена. Отметка оплаты недоступна.";
         if (detail === "payout_sending") return "Дождитесь завершения рассылки, чтобы скрыть выплату.";
         if (detail === "payout_status_changed") return "Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.";
+        if (detail?.code === "payout_recipient_set_changed") return "Состав получателей изменился.";
+        if (detail?.code === "payout_recipients_unregistered") return "Проверьте регистрацию получателей.";
         if (detail && detail !== "payment_details_changed")
           return safeDetailMessage(detail);
       } catch {
@@ -149,7 +151,8 @@ async function api(path, options = {}) {
         : null;
       const error = new Error(await readErrorMessage(response));
       error.status = response.status;
-      error.conflictType = typeof detail === "string" ? detail : null;
+      error.conflictType = typeof detail === "string" ? detail : detail?.code ?? null;
+      error.conflictPreview = detail?.preview;
       if (path.startsWith("/admin/payouts") && [401, 403].includes(error.status) && state.initData === initData) {
         clearPayoutAccess(error.message);
       }
@@ -167,6 +170,7 @@ async function api(path, options = {}) {
     const wrapped = new Error(error?.message || "Request failed.");
     wrapped.status = error?.status;
     wrapped.conflictType = error?.conflictType;
+    wrapped.conflictPreview = error?.conflictPreview;
     throw wrapped;
   } finally {
     clearTimeout(timeoutId);
@@ -362,17 +366,10 @@ export function prunePayoutSelection(id, memberIds) {
 export function applySelectedPayoutSnapshot(detail, recipients) {
   const payout = detail.payout;
   const id = Number(payout.id);
-  const oldMemberIds = payoutMemberIds();
-  const memberIds = payoutMemberIds(recipients);
-  if (payout.status !== state.selectedPayoutDetail?.payout?.status ||
-      oldMemberIds.size !== memberIds.size ||
-      [...memberIds].some((userId) => !oldMemberIds.has(userId))) {
-    ++state.payoutSelectionRevision;
-  }
   state.selectedPayoutDetail = detail;
   state.recipientsLoadError = null;
   state.recipients = recipients;
-  if (payout.status !== "draft") prunePayoutSelection(id, memberIds);
+  if (payout.status !== "draft") prunePayoutSelection(id, payoutMemberIds(recipients));
   for (const recipient of recipients) {
     delete state.recipientRefreshRequired[Number(recipient.id)];
   }
@@ -403,7 +400,6 @@ async function refreshSelectedPayout({ silent = false, clearMissing = true } = {
     }
     logLoadError("refreshSelectedPayout", error);
     state.recipientsLoadError = error?.message || "Ошибка загрузки";
-    ++state.payoutSelectionRevision;
     if (!silent)
       setErrorAndRender(error.message || "Не удалось обновить выплату");
     return false;

@@ -17,6 +17,7 @@ REVISION = "org.opencontainers.image.revision"
 SLOTS = ("web-blue", "web-green")
 BACKGROUND = ("polling", "worker")
 MOUNT = "/srv/top"
+EVENTS_PATH = "/api/admin/events"
 WORKER_SHUTDOWN = 125
 DRAIN_LIMIT = WORKER_SHUTDOWN + 5
 
@@ -111,22 +112,30 @@ def request(port, path, status, mime):
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        data = response.read()
-        require(response.status == status and data, "Endpoint check failed.")
+        require(response.status == status, "Endpoint check failed.")
         require(mime in response.getheader("Content-Type", ""), "MIME mismatch.")
         if path.startswith(("/miniapp/", "/api/")):
             require(response.getheader("X-Content-Type-Options") == "nosniff", "Missing nosniff.")
             require("default-src 'self'" in response.getheader("Content-Security-Policy", ""), "Missing CSP.")
             require(response.getheader("Referrer-Policy") == "no-referrer", "Missing Referrer-Policy.")
-            require("no-store" in response.getheader("Cache-Control", ""), "Missing no-store.")
+            cache = "no-cache" if path == EVENTS_PATH else "no-store"
+            directives = response.getheader("Cache-Control", "").lower().split(",")
+            require(cache in {item.strip() for item in directives}, f"Missing {cache}.")
+            # A TLS proxy may consume this upstream control header.
+            if path == EVENTS_PATH and isinstance(port, int):
+                require(response.getheader("X-Accel-Buffering") == "no", "Unexpected SSE buffering header.")
+        data = response.read()
+        require(data, "Endpoint check failed.")
         return data
     finally:
         connection.close()
 
 
-def probe(port, sha, previous):
+def probe(port, sha, previous, *, check_sse=False):
     request(port, "/healthz", 200, "json")
     request(port, "/api/admin/me", 401, "json")
+    if check_sse:
+        request(port, EVENTS_PATH, 401, "json")
     html = request(port, "/miniapp/", 200, "html")
     for filename in ("app.js", "styles.css"):
         require(f"/miniapp/releases/{sha}/{filename}".encode() in html, "Wrong release HTML.")
@@ -144,6 +153,13 @@ def probe(port, sha, previous):
             source = request(port, path, 200, "javascript").decode()
             imports = re.findall(r"""(?:\bfrom\s*|^\s*import\s*)["']([^"']+)["']""", source, re.MULTILINE)
             pending.extend(urljoin(path, item) for item in imports)
+
+
+def require_running(container, service):
+    state = container and container["State"]
+    require(state and state.get("Running") is True
+            and state.get("Paused") is False and state.get("Restarting") is False,
+            f"{service} is not running normally.")
 
 
 class Deployment:
@@ -180,10 +196,14 @@ class Deployment:
                 "Duplicate or unexpected active service.")
         return regular[0] if regular else None
 
-    def revision(self, service, *, replacing=False):
+    def revision(self, service, *, replacing=False, expect_unhealthy=False):
         container = self.container(service)
         if not container:
             return None
+        return self.role_revision(container, service, replacing=replacing, expect_unhealthy=expect_unhealthy)
+
+    def role_revision(self, container, service, *, replacing=False, expect_unhealthy=False):
+        require_running(container, service)
         sha = container["Config"]["Labels"].get(REVISION, "")
         require(SHA.fullmatch(sha), "Missing service revision.")
 
@@ -198,6 +218,9 @@ class Deployment:
         require(all(actual.get(key) == value for key, value in configured.items()),
                 "Role environment changed. Reconcile all roles in a separate maintenance window.")
         status = container["State"]["Health"]["Status"]
+        if expect_unhealthy:
+            require(status == "unhealthy", "API recovery requires an unhealthy active API.")
+            return sha
         if status != "healthy":
             # Never interrupt a normal restart for a UI or host-only update.
             require(status == "unhealthy" and replacing and needs_code(self.changes(sha), service),
@@ -227,7 +250,7 @@ class Deployment:
 
     def edge_instance(self):
         edge = self.container("edge")
-        require(edge, "Gateway is unavailable.")
+        require_running(edge, "edge")
         return [edge["Id"], edge["State"]["StartedAt"]]
 
     def edge_workers(self):
@@ -284,7 +307,7 @@ class Deployment:
             time.sleep(1)
         raise ReleaseError("Old Nginx workers did not drain. The web slot was preserved.")
 
-    def test_candidate(self, previous):
+    def test_candidate(self, previous, *, check_sse=False):
         candidate_id = run(
             *self.compose, "run", "--rm", "-d", "--no-deps", "-p", "127.0.0.1::80",
             "edge", "timeout", "180", "nginx", "-c", f"{MOUNT}/candidate.conf", "-g", "daemon off;",
@@ -294,7 +317,7 @@ class Deployment:
             run("docker", "exec", candidate_id, "nginx", "-t", "-c", f"{MOUNT}/candidate.conf")
             address = run("docker", "port", candidate_id, "80/tcp")
             require(address.startswith("127.0.0.1:"), "Invalid candidate endpoint.")
-            probe(int(address.split(":")[-1]), self.sha, previous)
+            probe(int(address.split(":")[-1]), self.sha, previous, check_sse=check_sse)
         finally:
             if run("docker", "ps", "-q", "--filter", f"id={candidate_id}"):
                 run("docker", "stop", candidate_id)
@@ -304,23 +327,121 @@ class Deployment:
             "--wait", "--wait-timeout", "180", service,
             timeout=570)
 
-    def public_probe(self, slot, sha, previous):
-        env = dict(item.split("=", 1) for item in self.container(slot)["Config"]["Env"])
+    def public_probe(self, slot, sha, previous, *, check_sse=False):
+        container = self.container(slot)
+        require_running(container, slot)
+        env = dict(item.split("=", 1) for item in container["Config"]["Env"])
         domain = env["APP_DOMAIN"]
         if domain != "localhost":
-            probe(domain, sha, previous)
+            probe(domain, sha, previous, check_sse=check_sse)
 
-    def deploy(self):
+    def check_gateway(self, edge):
+        require(any(m["Destination"] == MOUNT and m["Source"] == str(self.root) and not m["RW"]
+                    for m in edge["Mounts"]), "Unexpected gateway mount.")
+        wanted = run(*self.compose, "config", "--hash", "edge").split()
+        require(wanted == ["edge", edge["Config"]["Labels"]["com.docker.compose.config-hash"]],
+                "Gateway configuration changed. Recreate it in a separate maintenance window.")
+
+    def recovery_database(self):
+        postgres = self.container("postgres")
+        require_running(postgres, "postgres")
+        require(postgres["State"]["Health"]["Status"] == "healthy",
+                "API recovery requires healthy PostgreSQL.")
+        run(*self.compose, "exec", "-T", "postgres", "sh", "-c",
+            'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"', timeout=20)
+        return postgres["Id"], postgres["State"]["StartedAt"]
+
+    def recovery_roles(self):
+        roles = {}
+        for role in BACKGROUND:
+            container = self.container(role)
+            require(container, "API recovery requires healthy polling and worker.")
+            revision = self.role_revision(container, role)
+            roles[role] = (revision, container["Id"], container["State"]["StartedAt"])
+        return roles
+
+    def recover_api(self):
+        edge = self.container("edge")
+        require(edge and self.verified.is_file(), "API recovery requires a live gateway and verified route.")
+        require_running(edge, "edge")
+        self.check_gateway(edge)
+        active, previous, api_sha = self.verified.read_text().split()
+        require(active in SLOTS and SHA.fullmatch(previous) and SHA.fullmatch(api_sha), "Invalid verified route.")
+        require(self.sha != previous, "API recovery requires a candidate distinct from the verified route.")
+        old = (active, previous)
+        known_config = (self.root / f"{previous}.conf").read_text()
+        edge_instance = self.edge_instance()
+
+        def check_route():
+            require(self.edge_instance() == edge_instance and self.live() == old
+                    and self.current.read_text() == known_config
+                    and self.verified.read_text().split() == [active, previous, api_sha],
+                    "Conflicting gateway state. Preserve both slots and reconcile the route.")
+            require(not self.drain.exists() or json.loads(self.drain.read_text())["confirmed"] is not None,
+                    "Unconfirmed gateway reload. Preserve both slots and reconcile the route.")
+            require(self.revision(active, expect_unhealthy=True) == api_sha, "Unexpected active API revision.")
+
+        check_route()
+        db = self.recovery_database()
+        roles = self.recovery_roles()
+        changes = {revision: self.changes(revision) for revision in {api_sha, *(state[0] for state in roles.values())}}
+        require(not any(path.startswith("migrations/") or path == "alembic.ini"
+                        for paths in changes.values() for path in paths),
+                "Migration files differ. Reconcile schema in a separate maintenance window.")
+        for role, (revision, _, _) in roles.items():
+            require(not needs_code(changes[revision], role),
+                    "Candidate requires changes to background roles. Arrange a separate deployment.")
+        slot = "web-green" if active == "web-blue" else "web-blue"
+        if self.container(slot):
+            self.wait_reusable(old)
+
+        print("[deploy] Preparing recovery candidate without applying migrations.", flush=True)
+        run(*self.compose, "build", slot, timeout=300)
+        verify_main(self.sha)
+        try:
+            run(*self.compose, "run", "--rm", "--no-deps", slot, "alembic", "current", "--check-heads")
+        except subprocess.SubprocessError:
+            raise ReleaseError("Could not verify the candidate against the current database schema.") from None
+        self.up(slot)
+        require(self.revision(slot) == self.sha, "Wrong recovery API revision.")
+        prepare_assets(self.release, self.root / "assets" / self.sha)
+        config = nginx_config(self.release, slot)
+        write(self.candidate, config)
+        self.test_candidate(previous, check_sse=True)
+        check_route()
+        require(self.recovery_database() == db and self.recovery_roles() == roles,
+                "PostgreSQL or background roles changed during API recovery.")
+        require(self.revision(slot) == self.sha, "Recovery API became unavailable before switch.")
+        verify_main(self.sha)
+        write(self.root / f"{self.sha}.conf", config)
+        try:
+            self.reload(config, (slot, self.sha))
+            probe(18080, self.sha, previous, check_sse=True)
+            self.public_probe(slot, self.sha, previous, check_sse=True)
+            require(self.edge_instance() == edge_instance and self.live() == (slot, self.sha)
+                    and self.revision(slot) == self.sha
+                    and self.recovery_database() == db and self.recovery_roles() == roles,
+                    "Runtime changed during API recovery.")
+            write(self.verified, f"{slot} {self.sha} {self.sha}")
+        except Exception:
+            # Restore routing state only. The previously verified API already failed readiness.
+            print("[deploy] Restoring the previous route after failed API recovery; HTTP may remain unavailable.",
+                  flush=True)
+            require(self.edge_instance() == edge_instance, "Gateway changed. Reconcile the route before retrying.")
+            self.reload(known_config, old)
+            raise
+        print(f"[deploy] Verified recovery on {slot}, revision {self.sha}.")
+
+    def deploy(self, *, recover_api=False):
         require(not self.container("app") and not self.container("nginx"), "Stop legacy services before opt-in.")
         self.services = json.loads(run(*self.compose, "config", "--format", "json"))["services"]
+        if recover_api:
+            self.recover_api()
+            return
         edge = self.container("edge")
         old = None
         if edge:
-            require(any(m["Destination"] == MOUNT and m["Source"] == str(self.root) and not m["RW"]
-                        for m in edge["Mounts"]), "Unexpected gateway mount.")
-            wanted = run(*self.compose, "config", "--hash", "edge").split()
-            require(wanted == ["edge", edge["Config"]["Labels"]["com.docker.compose.config-hash"]],
-                    "Gateway configuration changed. Recreate it in a separate maintenance window.")
+            self.check_gateway(edge)
             serving = self.live()
             if self.verified.exists():
                 slot, sha, api_sha = self.verified.read_text().split()
@@ -415,7 +536,8 @@ class Deployment:
 
 if __name__ == "__main__":
     try:
-        Deployment(sys.argv[1], Path(sys.argv[2])).deploy()
+        require(len(sys.argv) == 3 or sys.argv[3:] == ["--recover-blue-green"], "Invalid Blue-Green arguments.")
+        Deployment(sys.argv[1], Path(sys.argv[2])).deploy(recover_api=len(sys.argv) == 4)
     except ReleaseError as exc:
         sys.exit(f"[deploy] {exc}")
     except Exception:
