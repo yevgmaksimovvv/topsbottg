@@ -113,7 +113,25 @@ export function renderCurrentPayout() {
 export function renderActionState() {
   const b = document.querySelector('[data-action="create-payout"]');
   if (b) {
-    b.disabled = !canUseApi() || state.loading.createPayout;
+    const intent = state.payoutCreateIntent;
+    const loading = state.loading.createPayout;
+    const completed = state.payoutCreateCompleted;
+    // Native disabling a pending submit would move keyboard focus to the document.
+    b.disabled = !canUseApi();
+    b.tabIndex = completed ? -1 : 0;
+    if (loading || completed) b.setAttribute("aria-disabled", "true");
+    else b.removeAttribute("aria-disabled");
+    b.textContent = loading ? "Создаём…" : completed ? "Выплата создана" : intent ? "Повторить запрос" : "Создать выплату";
+    if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
+    else b.removeAttribute("aria-describedby");
+    $("create-uncertain").classList.toggle("hidden", !intent || loading);
+    $("create-uncertain-note").textContent = intent?.rejected
+      ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
+      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
+    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
+    for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
+      $(id).readOnly = Boolean(intent) || completed;
+    }
   }
   const send = document.querySelector('[data-action="send-payout"]');
   const canSend = canSendPayout();

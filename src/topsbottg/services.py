@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import secrets
 import weakref
@@ -10,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from itertools import batched
 from string import Formatter
 from uuid import uuid4
@@ -709,7 +711,26 @@ async def list_users(
     return result
 
 
-async def create_payout(session: AsyncSession, *, actor_telegram_id: int, payload: dict) -> Payout:
+class PayoutCreateConflict(ValueError):
+    pass
+
+
+async def create_payout(
+    session: AsyncSession, *, actor_telegram_id: int, payload: dict, idempotency_key: str | None = None
+) -> Payout:
+    if idempotency_key is not None:
+        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest = sha256(canonical_payload.encode("ascii")).hexdigest()
+        existing = select(Payout).where(
+            Payout.created_by_telegram_id == actor_telegram_id,
+            Payout.create_idempotency_key == idempotency_key,
+        )
+        payout = await session.scalar(existing)
+        if payout is not None:
+            if payout.create_payload_digest != digest:
+                raise PayoutCreateConflict("payout_create_key_conflict")
+            return payout
+
     _log_payout_action(
         "payout_action_requested",
         "Запрошено создание выплаты",
@@ -738,7 +759,7 @@ async def create_payout(session: AsyncSession, *, actor_telegram_id: int, payloa
             else message_template.format(period_label=period_label)
         )
         validate_payout_message_length(rendered_message)
-        payout = Payout(
+        values = dict(
             period_start_day=period_start_day,
             period_start_month=period_start_month,
             period_end_day=period_end_day,
@@ -749,8 +770,26 @@ async def create_payout(session: AsyncSession, *, actor_telegram_id: int, payloa
             status=PayoutStatus.draft.value,
             created_by_telegram_id=actor_telegram_id,
         )
-        session.add(payout)
-        await session.flush()
+        if idempotency_key is None:
+            payout = Payout(**values)
+            session.add(payout)
+            await session.flush()
+        else:
+            insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            statement = (
+                insert(Payout)
+                .values(**values, create_idempotency_key=idempotency_key, create_payload_digest=digest)
+                .on_conflict_do_nothing(index_elements=[Payout.created_by_telegram_id, Payout.create_idempotency_key])
+                .returning(Payout)
+            )
+            payout = await session.scalar(statement)
+            if payout is None:
+                # The conflicting commit may be invisible to INSERT's snapshot at READ COMMITTED.
+                payout = (await session.scalars(existing)).one()
+                if payout.create_payload_digest != digest:
+                    raise PayoutCreateConflict("payout_create_key_conflict")
+                return payout
+
         await log_audit(
             session,
             actor_telegram_id=actor_telegram_id,

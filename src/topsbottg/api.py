@@ -69,6 +69,7 @@ from topsbottg.services import (
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
+    PayoutCreateConflict,
     PayoutDeliveryRetryConflict,
     PayoutHideConflict,
     PayoutRecipientSetConflict,
@@ -912,8 +913,16 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         payload: PayoutCreate,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> PayoutOut:
         telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        if payload.require_idempotency and idempotency_key is None:
+            raise HTTPException(status_code=400, detail="payout_create_key_required")
+        if idempotency_key is not None and (
+            not 1 <= len(idempotency_key) <= 128
+            or any(not 33 <= ord(char) <= 126 for char in idempotency_key)
+        ):
+            raise HTTPException(status_code=400, detail="invalid_payout_create_key")
         log_event(
             logger,
             "INFO",
@@ -923,7 +932,14 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             recipients_count=0,
         )
         try:
-            payout = await create_payout(session, actor_telegram_id=telegram_id, payload=payload.model_dump())
+            payout = await create_payout(
+                session,
+                actor_telegram_id=telegram_id,
+                payload=payload.model_dump(exclude={"require_idempotency"}),
+                idempotency_key=idempotency_key,
+            )
+        except PayoutCreateConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             log_event(
                 logger,
@@ -947,15 +963,18 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.commit()
         await session.refresh(payout)
+        if payout.deleted_at is not None:
+            raise HTTPException(status_code=410, detail="payout_create_hidden")
         log_event(
             logger,
             "INFO",
             "payout_create_completed",
-            "Выплата создана",
+            "Запрос создания выплаты обработан",
             actor_telegram_id=telegram_id,
             payout_id=payout.id,
         )
-        return serialize_payout(payout)
+        recipients = await get_payout_recipients(session, payout.id) if idempotency_key is not None else []
+        return serialize_payout(payout, recipients)
 
     @app.get("/api/admin/payouts/{payout_id}")
     async def admin_payout_detail(
