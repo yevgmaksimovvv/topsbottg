@@ -84,7 +84,9 @@ async def test_postgres_concurrent_conversation_creation_and_duplicate_update(po
     async with factory() as session:
         assert await session.scalar(select(func.count(Conversation.id))) == 1
         assert await session.scalar(select(func.count(ChatMessage.id))) == 5
-        messages, cursor = await list_conversation_messages(session, conversation_id=ids[0], limit=10)
+        messages, cursor, _, _ = await list_conversation_messages(
+            session, conversation_id=ids[0], admin_telegram_id=123, limit=10,
+        )
         assert cursor is None
         assert [message.id for message in messages] == sorted(message.id for message in messages)
         assert {message.telegram_message_id for message in messages} == {100, 101, 102, 103, 104}
@@ -251,7 +253,9 @@ async def test_concurrent_writers_lock_before_allocating_message_ids(postgres_co
     assert previous_id < first_id < second_id
     async with factory() as session:
         assert await get_unread_count(session, conversation_id=conv_id, admin_telegram_id=123) == 2
-        messages, _ = await list_conversation_messages(session, conversation_id=conv_id)
+        messages, _, _, _ = await list_conversation_messages(
+            session, conversation_id=conv_id, admin_telegram_id=123,
+        )
         assert [message.id for message in messages] == [previous_id, first_id, second_id]
 
 
