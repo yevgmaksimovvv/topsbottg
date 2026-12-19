@@ -2734,7 +2734,11 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
       assert.equal(await history.evaluate((node) => node.scrollTop), 0);
     }
 
+    await page.locator("#inbox-dialog").evaluate((dialog) => {
+      dialog.addEventListener("close", () => { dialog.dataset.testClosed = "true"; }, { once: true });
+    });
     await page.keyboard.press("Escape");
+    await page.locator('#inbox-dialog[data-test-closed="true"]').waitFor({ state: "attached" });
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     await opener.press("Enter");
     await page.locator("#inbox-campaign-new").press("Enter");
