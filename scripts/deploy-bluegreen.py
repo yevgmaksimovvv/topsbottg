@@ -167,6 +167,8 @@ class Deployment:
         self.release = release
         self.sha = release.name
         self.project = project
+        self.phase = None
+        self.phase_started = time.monotonic()
         self.root = Path.cwd() / ".deploy" / "bluegreen"
         require(self.root.resolve() == self.root, "Unsafe gateway directory.")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -184,6 +186,14 @@ class Deployment:
             "--env-file", str(Path.cwd() / ".env"), "-f", str(release / "docker-compose.yml"),
             "-f", str(release / "docker-compose.bluegreen.yml"),
         )
+
+    def start_phase(self, name):
+        now = time.monotonic()
+        if self.phase:
+            print(f"[deploy] blue-green phase={self.phase} elapsed_s={now - self.phase_started:.2f}", flush=True)
+        self.phase, self.phase_started = name, now
+        if name:
+            print(f"[deploy] blue-green phase={name} started", flush=True)
 
     def container(self, service):
         ids = run(
@@ -393,8 +403,10 @@ class Deployment:
                     "Candidate requires changes to background roles. Arrange a separate deployment.")
         slot = "web-green" if active == "web-blue" else "web-blue"
         if self.container(slot):
+            self.start_phase("slot-drain")
             self.wait_reusable(old)
 
+        self.start_phase("build-and-schema-check")
         print("[deploy] Preparing recovery candidate without applying migrations.", flush=True)
         run(*self.compose, "build", slot, timeout=300)
         verify_main(self.sha)
@@ -402,8 +414,10 @@ class Deployment:
             run(*self.compose, "run", "--rm", "--no-deps", slot, "alembic", "current", "--check-heads")
         except subprocess.SubprocessError:
             raise ReleaseError("Could not verify the candidate against the current database schema.") from None
+        self.start_phase("web-readiness")
         self.up(slot)
         require(self.revision(slot) == self.sha, "Wrong recovery API revision.")
+        self.start_phase("candidate-checks")
         prepare_assets(self.release, self.root / "assets" / self.sha)
         config = nginx_config(self.release, slot)
         write(self.candidate, config)
@@ -414,6 +428,7 @@ class Deployment:
         require(self.revision(slot) == self.sha, "Recovery API became unavailable before switch.")
         verify_main(self.sha)
         write(self.root / f"{self.sha}.conf", config)
+        self.start_phase("route-switch-and-verification")
         try:
             self.reload(config, (slot, self.sha))
             probe(18080, self.sha, previous, check_sse=True)
@@ -433,6 +448,7 @@ class Deployment:
         print(f"[deploy] Verified recovery on {slot}, revision {self.sha}.")
 
     def deploy(self, *, recover_api=False):
+        self.start_phase("runtime-reconciliation")
         require(not self.container("app") and not self.container("nginx"), "Stop legacy services before opt-in.")
         self.services = json.loads(run(*self.compose, "config", "--format", "json"))["services"]
         if recover_api:
@@ -478,7 +494,9 @@ class Deployment:
         update_web = not web_sha or needs_code(self.changes(web_sha), active)
         slot = ("web-green" if active == "web-blue" else "web-blue") if update_web else active
         if update_web and edge and self.container(slot):
+            self.start_phase("slot-drain")
             self.wait_reusable(old)
+        self.start_phase("background-planning")
         background = {}
         expected = {}
         for role in BACKGROUND:
@@ -487,6 +505,7 @@ class Deployment:
                 background[role] = actual
             expected[role] = self.sha if role in background else actual
         if update_web or background:
+            self.start_phase("build-and-migrate")
             print("[deploy] Building the release image and checking migrations.", flush=True)
             run(*self.compose, "build", slot, timeout=300)
             verify_main(self.sha)
@@ -494,14 +513,17 @@ class Deployment:
             heads = run(*self.compose, "run", "--rm", "--no-deps", slot, "alembic", "current")
             require("(head)" in heads, "Database migration did not reach head.")
         if update_web:
+            self.start_phase("web-readiness")
             self.up(slot)
         require(self.revision(slot) == (self.sha if update_web else web_sha), "Wrong API revision.")
+        self.start_phase("candidate-checks")
         prepare_assets(self.release, self.root / "assets" / self.sha)
         config = nginx_config(self.release, slot)
         write(self.candidate, config)
         self.test_candidate(previous)
         verify_main(self.sha)
         for role in background:
+            self.start_phase(f"replace-{role}")
             self.up(role)
             require(self.revision(role) == self.sha, "Wrong background revision.")
         verify_main(self.sha)
@@ -509,6 +531,7 @@ class Deployment:
             require(config == known_config, "Cannot overwrite verified configuration.")
         else:
             write(self.root / f"{self.sha}.conf", config)
+        self.start_phase("route-switch-and-verification")
         try:
             if edge:
                 self.reload(config, (slot, self.sha))
@@ -537,7 +560,11 @@ class Deployment:
 if __name__ == "__main__":
     try:
         require(len(sys.argv) == 3 or sys.argv[3:] == ["--recover-blue-green"], "Invalid Blue-Green arguments.")
-        Deployment(sys.argv[1], Path(sys.argv[2])).deploy(recover_api=len(sys.argv) == 4)
+        deployment = Deployment(sys.argv[1], Path(sys.argv[2]))
+        try:
+            deployment.deploy(recover_api=len(sys.argv) == 4)
+        finally:
+            deployment.start_phase(None)
     except ReleaseError as exc:
         sys.exit(f"[deploy] {exc}")
     except Exception:

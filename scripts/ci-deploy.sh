@@ -48,16 +48,34 @@ ssh_options=(
 )
 target="$DEPLOY_USER@$DEPLOY_HOST"
 echo "Transferring deploy script from CI-verified commit $DEPLOY_SHA."
-timeout 90s scp -q "${ssh_options[@]}" -P "$DEPLOY_PORT" \
+copy_started=$SECONDS
+timeout -k 5s 90s scp -q "${ssh_options[@]}" -P "$DEPLOY_PORT" \
   "$SCRIPT_DIR/deploy-production.sh" "$target:$remote_script"
+echo "Deploy script transferred in $((SECONDS - copy_started))s."
 
-echo "Starting production deploy for $DEPLOY_SHA."
-timeout 12m ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" \
-  "bash -s -- '$remote_script' '$DEPLOY_SHA'" <<'REMOTE_SCRIPT'
+echo "Starting production deploy for $DEPLOY_SHA (host limit 75m plus 60s for termination; SSH limit 78m)."
+deploy_started=$SECONDS
+deploy_status=0
+timeout -k 5s 78m ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" \
+  "bash -s -- '$remote_script' '$DEPLOY_SHA'" <<'REMOTE_SCRIPT' || deploy_status=$?
 set +e
-chmod 700 -- "$1" && bash "$1" "$2"
+umask 077
+# Preserve the host watchdog and deploy journal even if sshd closes the channel.
+trap '' HUP
+log_file="$(mktemp)" || exit 1
+trap 'rm -f -- "$log_file" "$1"' EXIT
+chmod 700 -- "$1" || exit 1
+timeout -k 60s 75m bash "$1" "$2" </dev/null >"$log_file" 2>&1
 deploy_status=$?
-rm -f -- "$1"
+cat -- "$log_file" || exit 255
 exit "$deploy_status"
 REMOTE_SCRIPT
-echo "Production deploy completed for $DEPLOY_SHA."
+elapsed=$((SECONDS - deploy_started))
+case "$deploy_status" in
+  0) echo "Production deploy completed for $DEPLOY_SHA in ${elapsed}s." ;;
+  75) echo "Production deploy blocked after ${elapsed}s: another host deployment holds the lock." >&2 ;;
+  124|137|129|130|141|143|255)
+    echo "Production deploy outcome unknown after ${elapsed}s (exit $deploy_status). Check the host lock, release markers and live route before retrying." >&2 ;;
+  *) echo "Production deploy failed after ${elapsed}s (exit $deploy_status). Check the host failure journal and live route before retrying." >&2 ;;
+esac
+exit "$deploy_status"

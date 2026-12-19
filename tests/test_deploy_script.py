@@ -325,7 +325,7 @@ def test_vps_flock_rejects_concurrent_deploy_before_compose_changes(tmp_path: Pa
     with lock_path.open("w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
         result = _run_deploy(tmp_path, project, sha, bin_dir)
-    assert result.returncode != 0
+    assert result.returncode == 75
     assert "Another production deployment is active" in result.stderr
     assert not (tmp_path / "docker.log").exists()
 
@@ -698,7 +698,10 @@ def test_successful_deploy_replaces_raw_legacy_log(tmp_path: Path) -> None:
     assert journal.stat().st_mode & 0o777 == 0o600
 
 
-def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_path: Path) -> None:
+@pytest.mark.parametrize("transport_status", [0, 124, 255])
+def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(
+    tmp_path: Path, transport_status: int,
+) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     remote_home = tmp_path / "remote-home"
     remote_home.mkdir()
@@ -724,6 +727,7 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_
         "remote_command=${@: -1}\n"
         "[[ $remote_command == *\"$REMOTE_SHA\"* ]] || exit 83\n"
         "cat > \"$REMOTE_HOME/remote-runner.sh\"\n"
+        "(( TRANSPORT_STATUS == 0 )) || exit \"$TRANSPORT_STATUS\"\n"
         "bash \"$REMOTE_HOME/remote-runner.sh\" \"$REMOTE_HOME/.topsbottg-deploy-42-1.sh\" \"$REMOTE_SHA\"\n",
         encoding="utf-8",
     )
@@ -739,6 +743,7 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_
         "SSH_CALL_LOG": str(tmp_path / "ssh.log"),
         "REMOTE_HOME": str(remote_home),
         "REMOTE_SHA": sha,
+        "TRANSPORT_STATUS": str(transport_status),
         "GITHUB_RUN_ID": "42",
         "GITHUB_RUN_ATTEMPT": "1",
         "DEPLOY_HOST": "vps.example.invalid",
@@ -750,7 +755,13 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(tmp_
     result = subprocess.run(
         ["bash", str(CI_DEPLOY_SCRIPT), sha], env=env, text=True, capture_output=True, timeout=40
     )
-    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.returncode == transport_status, result.stderr + result.stdout
+    if transport_status:
+        assert "outcome unknown" in result.stderr
+        assert "deploy completed" not in result.stdout
+        assert not (project / ".deployed-sha").exists()
+        return
+    assert "deploy completed" in result.stdout
     assert (project / ".deployed-sha").read_text(encoding="utf-8").strip() == sha
     assert not remote_script.exists(), "remote bootstrap script should be removed after execution"
     ssh_calls = (tmp_path / "ssh.log").read_text(encoding="utf-8")
