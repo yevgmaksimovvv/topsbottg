@@ -37,7 +37,7 @@ from topsbottg.worker import deliver_chat_outbox, run_worker
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 32 + b"\xff\xd9"
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 40
-VOICE = b"OggS" + b"\x00" * 28 + b"OpusHead" + b"\x00" * 40
+VOICE = (Path(__file__).parent / "fixtures" / "short-silence.ogg").read_bytes()
 
 
 async def _conversation(factory, telegram_id=84501):
@@ -268,23 +268,34 @@ async def test_cancelled_upload_removes_partial_staging_before_queue(
     ("voice", "voice.ogg", "audio/ogg", VOICE, 20_000_000, "file_too_large"),
 ])
 async def test_photo_and_voice_upload_limits(
-    kind, name, mime, signature, limit, detail, client, session_factory, settings, admin_init_data,
+    kind, name, mime, signature, limit, detail, client, app, session_factory, settings, admin_init_data,
 ):
     cid, _ = await _conversation(session_factory)
     url = f"/api/admin/conversations/{cid}/attachments"
     headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": f"{kind}-boundary"}
-    payload = signature + b"x" * (limit - len(signature))
+    payload = signature if kind == "voice" else signature.ljust(limit, b"x")
     accepted = await client.post(url, headers=headers, data={"kind": kind}, files={"file": (name, payload, mime)})
     assert accepted.status_code == 202
     headers["Idempotency-Key"] += "-oversize"
     rejected = await client.post(
-        url, headers=headers, data={"kind": kind}, files={"file": (name, payload + b"x", mime)},
+        url, headers=headers, data={"kind": kind}, files={"file": (name, payload.ljust(limit + 1, b"x"), mime)},
     )
     assert rejected.status_code == 413 and rejected.json()["detail"] == detail
     bot = FakeMediaBot()
     await deliver_chat_outbox(bot, session_factory, settings.chat_staging_dir)
     assert [call[0] for call in bot.calls] == [kind]
     assert not any(len(path.name) == 48 for path in Path(settings.chat_staging_dir).iterdir())
+    if kind == "voice":
+        from test_chat_attachments import MockBot
+
+        telegram = MockBot()
+        telegram.file_size = len(payload)
+        telegram.session.downloads = [payload]
+        app.state.bot = telegram
+        msg_id = accepted.json()["message"]["id"]
+        download = await client.get(f"/api/admin/chat-messages/{msg_id}/attachment", headers=headers)
+        assert download.status_code == 200 and download.content == VOICE
+        assert download.headers["content-type"] == "audio/ogg"
 
 
 @pytest.mark.asyncio

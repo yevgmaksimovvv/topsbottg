@@ -58,6 +58,7 @@ const inbox = {
   mediaSizes: new Map(),
   mediaRequests: new Map(),
   mediaErrors: new Map(),
+  oversizedMedia: new Set(),
   documentDownloads: new Map(),
   lastDocumentDownloadId: null,
   mediaObserver: null,
@@ -177,6 +178,7 @@ function clearMedia() {
   inbox.mediaUrls.clear();
   inbox.mediaSizes.clear();
   inbox.mediaErrors.clear();
+  inbox.oversizedMedia.clear();
   inbox.viewerPendingId = null;
   const viewer = el("inbox-photo-viewer");
   if (viewer?.open) viewer.close();
@@ -460,6 +462,10 @@ function messageClock(value) {
     : new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
+function attachmentTooLarge(id, attachment) {
+  return inbox.oversizedMedia.has(id) || attachment?.size > MAX_ATTACHMENT_BYTES;
+}
+
 function mediaMarkup(message) {
   const attachment = message.attachment;
   if (!attachment) return "";
@@ -469,10 +475,10 @@ function mediaMarkup(message) {
     kind === "photo" ? "Фотография" : "Документ");
   const size = fileSize(attachment.size, kind);
   const meta = size ? " · " + size : "";
-  const tooLarge = attachment.size > MAX_ATTACHMENT_BYTES;
+  const tooLarge = attachmentTooLarge(id, attachment);
   const unavailable = tooLarge || !attachment.available || !Number.isSafeInteger(id) || id <= 0;
-  const error = inbox.mediaErrors.get(id);
-  const download = inbox.documentDownloads.get(id);
+  const error = unavailable ? null : inbox.mediaErrors.get(id);
+  const download = unavailable ? null : inbox.documentDownloads.get(id);
   let content;
   if (kind === "photo" && !unavailable) {
     content = '<button type="button" class="inbox-photo-button" data-inbox-view-photo="' + id +
@@ -495,9 +501,11 @@ function mediaMarkup(message) {
       action + text(name) + text(meta) + '</button>';
   } else {
     content = '<span class="inbox-media-unavailable">' + text(name) + text(meta) +
-      (tooLarge ? " · Недоступно по размеру" :
-        message.delivery_status === "queued" || message.delivery_status === "sending"
-          ? " · Ожидает отправки" : " · Недоступно") + '</span>';
+      (inbox.oversizedMedia.has(id)
+        ? ' · <span role="status">Файл превышает допустимый размер.</span>'
+        : tooLarge ? " · Недоступно по размеру"
+          : message.delivery_status === "queued" || message.delivery_status === "sending"
+            ? " · Ожидает отправки" : " · Недоступно") + '</span>';
   }
   return '<div class="inbox-attachment">' + content +
     (error ? '<div class="inbox-media-error" role="status">' + text(error) +
@@ -545,7 +553,7 @@ async function downloadDocument(message, focusFrom) {
   const id = Number(message.id);
   const client = inbox.client;
   const conversationId = inbox.current?.id;
-  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
+  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available || attachmentTooLarge(id, message.attachment) ||
       !client || !isOpen() || conversationId !== message.conversation_id) return;
   const update = () => {
     const active = document.activeElement;
@@ -588,7 +596,8 @@ async function downloadDocument(message, focusFrom) {
   } catch (error) {
     if (!isCurrent() || isAbort(error) || handleRequestError(error)) return;
     inbox.documentDownloads.delete(id);
-    inbox.mediaErrors.set(id, error?.status === 404 ? "Файл больше недоступен." :
+    if (error?.status === 413) inbox.oversizedMedia.add(id);
+    else inbox.mediaErrors.set(id, error?.status === 404 ? "Файл больше недоступен." :
       "Не удалось получить ссылку на документ.");
     update();
   }
@@ -632,7 +641,7 @@ function openDocumentInBrowser(id, download, webApp, update) {
 
 async function loadMedia(message, { download = false, focusFrom = null } = {}) {
   const id = Number(message.id);
-  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
+  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available || attachmentTooLarge(id, message.attachment) ||
       !inbox.client || inbox.mediaRequests.has(id)) return;
   if (!download && inbox.mediaUrls.has(id)) {
     touchMedia(id);
@@ -671,11 +680,10 @@ async function loadMedia(message, { download = false, focusFrom = null } = {}) {
     if (controller.signal.aborted || isAbort(error)) return;
     if (handleRequestError(error)) return;
     if (inbox.current?.id !== conversationId || client !== inbox.client) return;
-    const label = error?.status === 413 ? "Файл превышает допустимый размер." :
-      error?.status === 415 ? "Формат файла не поддерживается." :
-        error?.status === 404 ? "Файл больше недоступен." :
-          error?.message || "Не удалось загрузить файл.";
-    inbox.mediaErrors.set(id, label);
+    if (error?.status === 413) inbox.oversizedMedia.add(id);
+    else inbox.mediaErrors.set(id, error?.status === 415 ? "Формат файла не поддерживается." :
+      error?.status === 404 ? "Файл больше недоступен." :
+        error?.message || "Не удалось загрузить файл.");
     renderHistory({ preserveScroll: true, focusFrom });
   } finally {
     if (inbox.mediaRequests.get(id) === controller) inbox.mediaRequests.delete(id);

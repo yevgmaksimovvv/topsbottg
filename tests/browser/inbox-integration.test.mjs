@@ -1235,7 +1235,8 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     });
     db.media.set(203, { type: "image/jpeg", content: image });
     db.media.set(204, { type: "application/octet-stream", content: Buffer.from("%PDF-1.7\nTest page\n%%EOF\n") });
-    db.media.set(205, { type: "audio/ogg", content: Buffer.from("T2dnUwACAAAAAAAAAAB8rLP3AAAAAFkXjjQBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAHyss/cBAAAAgVS/aQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MAAEC/AAAAAAAAfKyz9wIAAAA5vckwEQ8ODg4ODg4ODg4ODg4ODg4OGAL5jsjhz5S+lx76gm6wGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAACAfgEAAAAAAHyss/cDAAAAHw7+BxEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAADAPQIAAAAAAHyss/cEAAAAjhbikhEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAAR4kQIAAAAAAHyss/cFAAAAucVC7wgODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENI=", "base64") });
+    const voice = await readFile(new URL("../fixtures/short-silence.ogg", import.meta.url));
+    db.media.set(205, { type: "audio/ogg", content: voice });
 
     const { page, errors } = await createPage(123, 390);
     await page.locator("#inbox-open").click();
@@ -1407,9 +1408,9 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     await retryVoice.waitFor();
     assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Формат файла не поддерживается/);
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
-    db.mediaFaults.set(205, 413);
+    db.mediaFaults.set(205, 502);
     await page.keyboard.press("Space");
-    await voiceMessage.getByText("Файл превышает допустимый размер.").waitFor();
+    await voiceMessage.getByText(/Backend временно недоступен/).waitFor();
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
     await page.keyboard.press("Enter");
@@ -2337,5 +2338,49 @@ test("External download cleans the fragment and exchanges once, then saves safe 
     await page.getByText(/Не удалось получить документ/).waitFor();
     assert.equal(await save.isVisible(), false);
     assert.equal(await page.getByText("Unexpected HTML").count(), 0);
+  });
+});
+
+test("Permanent size failure leaves no voice retry before or after refreshed metadata", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const id = 205;
+    const message = {
+      ...incoming(id), kind: "voice", text: null,
+      attachment: { kind: "voice", filename: "", size: null, duration: 2, available: true },
+    };
+    db.messages.push(message);
+    db.mediaFaults.set(id, 413);
+    const { page } = await createPage(123, 320);
+    const open = async () => {
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    };
+    await open();
+    const voice = page.locator(`[data-inbox-message="${id}"]`);
+    await voice.getByRole("button", { name: /Голосовое сообщение/ }).click();
+    await voice.getByText("Файл превышает допустимый размер.").waitFor();
+    assert.equal(await voice.locator(".inbox-attachment button").count(), 0);
+
+    message.attachment.available = false;
+    await page.reload();
+    await open();
+    await voice.locator(".inbox-media-unavailable").getByText(/Недоступно/).waitFor();
+    assert.equal(await voice.locator(".inbox-attachment button").count(), 0);
+    assert.equal(db.requests.filter((request) => request.path.endsWith(`/${id}/attachment`)).length, 1);
+  });
+});
+
+test("An oversized document ticket gives a permanent failure without a retry prompt", async () => {
+  await withBackend(async ({ browser, createPage }) => {
+    const { page: miniApp } = await createPage();
+    const page = await browser.newPage();
+    await page.route("**/api/admin/document-download", (route) => route.fulfill({
+      status: 413, json: { detail: "attachment too large" },
+    }));
+    await page.goto(new URL("download.html#" + "M".repeat(43), miniApp.url()).href);
+    const status = page.locator("#download-status");
+    await status.getByText("Документ превышает допустимый размер.").waitFor();
+    assert.doesNotMatch(await status.innerText(), /откройте документ снова/i);
+    assert.equal(await page.locator("#download-save").isVisible(), false);
   });
 });
