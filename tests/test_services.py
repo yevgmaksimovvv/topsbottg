@@ -672,7 +672,7 @@ async def test_send_failure_sets_failed(session_factory):
 
 
 @pytest.mark.asyncio
-async def test_stale_sending_requires_manual_retry_after_interrupted_send(session_factory):
+async def test_stale_sending_has_unknown_outcome_after_interrupted_send(session_factory):
     payout, recipient, _ = await _create_payout_with_recipient(session_factory)
     async with session_factory() as session:
         db_payout = await session.get(Payout, payout.id)
@@ -688,6 +688,7 @@ async def test_stale_sending_requires_manual_retry_after_interrupted_send(sessio
     async with session_factory() as session:
         refreshed = await session.get(PayoutRecipient, recipient.id)
         assert refreshed.status == RecipientStatus.failed.value
+        assert refreshed.failure_code == "outcome_unknown"
         assert "Проверьте Telegram" in refreshed.failure_reason
         assert refreshed.failed_at is not None
         payout = await session.get(Payout, recipient.payout_id)
@@ -1049,7 +1050,7 @@ async def test_retry_failed_recipient(session_factory):
         [recipient] = await add_recipients(session, payout, [user.id])
         recipient.status = RecipientStatus.failed.value
         recipient.failed_at = datetime.now(UTC)
-        recipient.failure_reason = "oops"
+        recipient.failure_code = "local_error"
         await session.commit()
         recipient = await retry_failed_recipient(session, recipient, actor_telegram_id=123)
         await session.commit()

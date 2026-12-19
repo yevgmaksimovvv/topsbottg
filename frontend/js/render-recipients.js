@@ -39,6 +39,39 @@ function visibleRecipients() {
   return filtered.map(({ recipient }) => recipient);
 }
 
+const retryTimeFormat = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZoneName: "short",
+});
+
+function deliveryDetails(recipient) {
+  if (recipient.status === "failed") {
+    switch (recipient.failure_code) {
+      case "local_error":
+        return "<p>Не удалось подготовить сообщение к отправке.</p>";
+      case "rejected":
+        return "<p>Telegram отклонил сообщение. Повтор недоступен.</p>";
+      case "rate_limited": {
+        const deadline = Date.parse(recipient.retry_not_before);
+        if (Number.isFinite(deadline)) {
+          const label = retryTimeFormat.format(Math.ceil(deadline / 1000) * 1000);
+          return `<p>Telegram ограничил отправку. Повтор возможен с <time datetime="${escapeHtml(recipient.retry_not_before)}">${escapeHtml(label)}</time>.</p>`;
+        }
+        break;
+      }
+    }
+    return "<p>Исход отправки неизвестен. Проверьте Telegram.</p>";
+  }
+  if (recipient.sent_at && ["sent", "payment_required"].includes(recipient.status))
+    return "<p>Telegram принял сообщение.</p>";
+  return "";
+}
+
 function renderRow(recipient, payoutStatus) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
@@ -49,10 +82,6 @@ function renderRow(recipient, payoutStatus) {
     !state.recipientRefreshRequired[id];
   const operationError = state.recipientOperationError[id];
   const payoutIsFinal = ["completed", "cancelled"].includes(payoutStatus);
-  const failure =
-    recipient.status === "failed" && recipient.failure_reason
-      ? `<p>Ошибка отправки: ${escapeHtml(recipient.failure_reason)}</p>`
-      : "";
   const paidNote =
     recipient.status === "paid" && recipient.paid_note
       ? `<p>Примечание: ${escapeHtml(recipient.paid_note)}</p>`
@@ -71,7 +100,7 @@ function renderRow(recipient, payoutStatus) {
       ${Number(recipient.payment_snapshot_version || 0) > 1 ? `<p class="snapshot-updated">\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u044b${recipient.payment_snapshot_updated_at ? ` \u00b7 ${escapeHtml(formatTime(recipient.payment_snapshot_updated_at))}` : ""}</p>` : ""}
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(payoutIsFinal ? operationError : `Не удалось отметить выплату: ${operationError}. Попробуйте ещё раз.`)}</p>` : ""}
       ${details ? `<pre>${escapeHtml(details)}</pre><button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать телефон</button>` : ""}
-      ${failure}${paidNote}${noSnapshot}
+      ${deliveryDetails(recipient)}${paidNote}${noSnapshot}
       ${canMarkPaid ? `<button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button>` : ""}
     </div>
   </article>`;

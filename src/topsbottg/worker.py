@@ -10,8 +10,11 @@ from typing import Protocol
 from aiogram import Bot
 from aiogram.exceptions import (
     TelegramBadRequest,
+    TelegramEntityTooLarge,
     TelegramForbiddenError,
+    TelegramMigrateToChat,
     TelegramNetworkError,
+    TelegramNotFound,
     TelegramRetryAfter,
     TelegramServerError,
     TelegramUnauthorizedError,
@@ -36,6 +39,7 @@ from topsbottg.chat_outbox import (
 from topsbottg.models import (
     AdminInvitation,
     Payout,
+    PayoutDeliveryFailure,
     PayoutReadyNotification,
     PayoutRecipient,
     PayoutStatus,
@@ -130,27 +134,46 @@ async def process_recipient(
             profile = await get_payment_profile(session, recipient.user_id)
             has_profile = profile is not None
             chat_id = recipient.user.telegram_id
+            failure = None
+            retry_not_before = None
             try:
                 text, keyboard = build_payout_notice(render_message_template(payout), recipient.id, profile)
-                error: Exception | None = None
-            except Exception as exc:  # noqa: BLE001
-                error = exc
-            if error is None:
+            except Exception:  # noqa: BLE001
+                failure = PayoutDeliveryFailure.local_error
+            else:
                 try:
                     await bot.send_message(chat_id, text, reply_markup=keyboard)
-                except Exception as exc:  # noqa: BLE001
-                    error = exc
+                except TelegramRetryAfter as exc:
+                    if exc.retry_after > 0:
+                        failure = PayoutDeliveryFailure.rate_limited
+                        retry_not_before = datetime.now(UTC) + timedelta(seconds=exc.retry_after)
+                    else:
+                        failure = PayoutDeliveryFailure.outcome_unknown
+                except (
+                    TelegramBadRequest,
+                    TelegramEntityTooLarge,
+                    TelegramForbiddenError,
+                    TelegramMigrateToChat,
+                    TelegramNotFound,
+                    TelegramUnauthorizedError,
+                ):
+                    failure = PayoutDeliveryFailure.rejected
+                except Exception:  # noqa: BLE001
+                    # A lost or invalid response does not prove that the API rejected the message.
+                    failure = PayoutDeliveryFailure.outcome_unknown
             updated = await session.get(PayoutRecipient, recipient_id)
             if updated is None or updated.status != RecipientStatus.sending.value:
                 return
-            if error is None:
+            if failure is None:
                 updated.status = RecipientStatus.sent.value if has_profile else RecipientStatus.payment_required.value
                 updated.sent_at = datetime.now(UTC)
                 reason = "worker_sent" if has_profile else "worker_payment_required"
             else:
                 updated.status = RecipientStatus.failed.value
                 updated.failed_at = datetime.now(UTC)
-                updated.failure_reason = str(error)[:250]
+                updated.failure_code = failure.value
+                updated.failure_reason = failure.message
+                updated.retry_not_before = retry_not_before
                 reason = "worker_failed"
             queue_admin_event(
                 session, ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED, {"payout_id": payout_id, "reason": reason}
