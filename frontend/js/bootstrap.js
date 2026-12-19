@@ -183,6 +183,8 @@ function showConfirmation({
     },
     { once: true },
   );
+  // Native Escape restores the element focused immediately before showModal().
+  if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
   dialog.showModal();
   dialog.querySelector(".dialog-actions [data-dialog-cancel]").focus();
 }
@@ -383,16 +385,17 @@ function bindEvents() {
           const request = { revision, initData, view, controller: new AbortController() };
           state.pendingPayoutPreview = request;
           renderActionState();
+          let preview;
           try {
-            const preview = await api(`/admin/payouts/${payout.id}/send-preview`, {
+            const snapshot = await api(`/admin/payouts/${payout.id}/send-preview`, {
               method: "POST",
               body: JSON.stringify({ user_ids: recipientIds }),
               signal: request.controller.signal,
             });
-            if (!Array.isArray(preview?.recipients) || preview.recipient_count !== preview.recipients.length) {
+            if (!Array.isArray(snapshot?.recipients) || snapshot.recipient_count !== snapshot.recipients.length) {
               throw new Error("Сервер вернул неполный список получателей.");
             }
-            if (state.pendingPayoutPreview === request) present(preview);
+            if (state.pendingPayoutPreview === request) preview = snapshot;
           } catch (error) {
             if (state.pendingPayoutPreview === request && isSameSelection()) {
               setToast(`Не удалось сверить получателей: ${error.message}`, "error");
@@ -404,6 +407,7 @@ function bindEvents() {
               renderActionState();
             }
           }
+          if (preview) present(preview);
           return;
         }
         case "clear-selection":

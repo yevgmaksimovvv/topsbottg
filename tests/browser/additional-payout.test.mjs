@@ -763,7 +763,7 @@ test("a new selection can request a preview while its previous preview is waitin
       assert.match(await page.locator("#dialog-content").innerText(), /Получателей: 3/);
       assert.match(await page.locator("#dialog-recipients").innerText(), /Участник 3 · #3/);
       await page.keyboard.press("Escape");
-      await page.waitForFunction(() => document.activeElement?.dataset.action === "send-payout");
+      assert.equal(await sendButton(page).evaluate((element) => document.activeElement === element), true);
     } finally {
       waiting.release();
     }
