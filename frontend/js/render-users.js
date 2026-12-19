@@ -1,4 +1,4 @@
-﻿import { state, canUseApi, $, payoutSendMode, payoutMemberIds } from "./store.js";
+﻿import { state, canUseApi, $, payoutSendMode, payoutSendRecipientCount } from "./store.js";
 import { escapeHtml, plural } from "./utils.js";
 import { renderActionState } from "./render-common.js";
 function userGroupLabel(user) {
@@ -40,7 +40,8 @@ export function renderUsersInto() {
   const payout = state.selectedPayoutDetail?.payout;
   const mode = payoutSendMode();
   const locked = !mode || state.loading.sendPayout;
-  const members = payout && payout.status !== "draft" ? payoutMemberIds() : new Set();
+  const draft = payout?.status === "draft";
+  const members = new Map(state.recipients.map((recipient) => [Number(recipient.user_id), recipient.status]));
   const note = $("users-lock-note");
   if (note) {
     note.textContent = state.loading.recipients ? "Загрузка состава выплаты…"
@@ -72,8 +73,15 @@ export function renderUsersInto() {
     const row = root.querySelector(`[data-user-row="${id}"]`);
     const checkbox = row?.querySelector("input[data-user-id]");
     const member = members.has(id);
-    const selected = state.selectedUsers.has(id);
-    row?.querySelector(".user-membership")?.classList.toggle("hidden", !member);
+    const savedInDraft = draft && members.get(id) === "pending";
+    const selected = draft && member ? savedInDraft : state.selectedUsers.has(id);
+    const membership = row?.querySelector(".user-membership");
+    if (membership) {
+      membership.classList.toggle("hidden", !member);
+      membership.textContent = draft
+        ? (savedInDraft ? "В черновике" : "Исключён из рассылки")
+        : "Уже в выплате";
+    }
     row?.classList.toggle("is-locked", locked || member);
     if (checkbox) checkbox.checked = selected;
     row?.classList.toggle("selected", selected);
@@ -87,7 +95,7 @@ export function renderUsersInto() {
       checkbox.disabled = locked || member;
       checkbox.setAttribute(
         "aria-label",
-        `Выбрать ${user.full_name || ""}`,
+        member && draft ? `${user.full_name || ""} · ${membership?.textContent}` : `Выбрать ${user.full_name || ""}`,
       );
     }
   }
@@ -95,8 +103,12 @@ export function renderUsersInto() {
   root.dataset.payoutId = String(state.selectedPayoutId ?? "");
   root.dataset.selectedUsers = [...state.selectedUsers].sort((a, b) => a - b).join(",");
   const count = $("selected-count");
-  if (count)
-    count.textContent = `${state.selectedUsers.size} ${plural(state.selectedUsers.size, "получатель", "получателя", "получателей")}`;
+  if (count) {
+    const total = payoutSendRecipientCount(draft ? "initial" : mode);
+    count.textContent = `${total} ${plural(total, "получатель", "получателя", "получателей")}`;
+  }
+  const clear = document.querySelector('[data-action="clear-selection"]');
+  if (clear) clear.disabled = !state.selectedUsers.size;
   renderActionState();
   document
     .querySelector('[data-action="load-more-users"]')
