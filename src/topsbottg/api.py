@@ -1357,6 +1357,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             recipient_id=recipient_id,
         )
         async with payout_send_lock(payout_id, session):
+            # Match the payout lifecycle lock order. Revocation can finish while this row is busy.
+            await session.scalar(select(Payout.id).where(Payout.id == payout_id).with_for_update())
             await _require_admin(init_data, settings, session, lock_grant=True)
             recipient = await session.scalar(
                 select(PayoutRecipient)

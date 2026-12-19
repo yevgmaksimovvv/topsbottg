@@ -56,6 +56,8 @@ from topsbottg.services import (
     add_recipients,
     create_payout,
     get_or_create_user,
+    save_payment_reply,
+    upsert_payment_profile,
 )
 from topsbottg.worker import deliver_chat_outbox
 
@@ -964,6 +966,110 @@ async def test_pg_callback_replay_cannot_confirm_payment_from_profile_form(chat_
         recipient = await session.get(PayoutRecipient, recipient_id)
         assert recipient.status == RecipientStatus.payment_received.value
         assert recipient.payment_profile_snapshot["raw_payment_details"] == "SYNTHETIC-PAYOUT-DETAILS-3507"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("payout_form", [False, True], ids=["profile-form", "payout-form"])
+async def test_pg_payment_details_refresh_open_snapshots_and_preserve_history(chat_stack, admin_init_data, payout_form):
+    stack = chat_stack
+    telegram_id = 71013
+    user_id = await register(stack, telegram_id)
+    old_details = "synthetic original profile"
+    new_details = "synthetic updated profile"
+    old_timestamp = datetime(2026, 9, 1, tzinfo=UTC)
+    payouts = {}
+    async with stack.factory.begin() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        await upsert_payment_profile(session, user, old_details)
+        for month, status, recipient_status in [
+            (9, PayoutStatus.sent, RecipientStatus.payment_received),
+            (10, PayoutStatus.partially_failed, RecipientStatus.payment_received),
+            (11, PayoutStatus.sending, RecipientStatus.payment_required),
+            (12, PayoutStatus.sent, RecipientStatus.sent),
+            (5, PayoutStatus.sent, RecipientStatus.paid),
+            (6, PayoutStatus.cancelled, RecipientStatus.payment_received),
+            (7, PayoutStatus.completed, RecipientStatus.payment_received),
+        ]:
+            payout = await create_payout(session, actor_telegram_id=123, payload={
+                "period_start_day": 1, "period_start_month": month,
+                "period_end_day": 7, "period_end_month": month,
+            })
+            [recipient] = await add_recipients(session, payout, [user_id])
+            payout.status = status.value
+            recipient.status = recipient_status.value
+            if recipient_status in {RecipientStatus.payment_received, RecipientStatus.paid}:
+                await save_payment_reply(session, recipient, old_details)
+                recipient.payment_profile_snapshot = {"raw_payment_details": old_details}
+                recipient.payment_snapshot_version = 1
+                recipient.payment_snapshot_updated_at = old_timestamp
+            if recipient_status == RecipientStatus.paid:
+                recipient.paid_at = old_timestamp
+                recipient.paid_by_admin_id = 123
+            payouts[month] = (payout.id, recipient.id)
+
+    async def read_history():
+        result = {}
+        for month, (payout_id, _) in payouts.items():
+            response = await stack.client.get(
+                f"/api/admin/payouts/{payout_id}/recipients", headers=headers(admin_init_data),
+            )
+            assert response.status_code == 200
+            [result[month]] = response.json()
+        return result
+
+    async def open_form(dispatcher, number):
+        if payout_form:
+            await dispatcher.feed_update(stack.bot, callback_update(stack.bot, telegram_id, payouts[11][1], number))
+        else:
+            await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, number)
+
+    before = await read_history()
+    dispatcher = stack.dispatcher()
+    await feed(stack, dispatcher, telegram_id, "/start", 3700)
+    await open_form(dispatcher, 3701)
+    await feed(stack, dispatcher, telegram_id, "/cancel", 3702)
+    assert message_methods(stack)[-1].text == "Ввод платёжных данных отменён."
+    assert await read_history() == before
+    async with stack.factory() as session:
+        assert (await session.scalar(select(PaymentProfile))).raw_payment_details == old_details
+
+    await open_form(dispatcher, 3703)
+    details_update = update(stack.bot, telegram_id, new_details, 3704)
+    messages = len(message_methods(stack))
+    await dispatcher.feed_update(stack.bot, details_update)
+    assert [method.text for method in message_methods(stack)[messages:]] == ["Платёжные данные сохранены."]
+    saved = await read_history()
+    for month in (5, 6, 7, 12):
+        assert saved[month] == before[month]
+    for month in (9, 10):
+        refreshed = saved[month]
+        assert refreshed["payment_snapshot_updated_at"] != before[month]["payment_snapshot_updated_at"]
+        assert refreshed == {
+            **before[month],
+            "payment_profile_snapshot": {"raw_payment_details": new_details},
+            "payment_snapshot_version": 2,
+            "payment_snapshot_updated_at": refreshed["payment_snapshot_updated_at"],
+        }
+    if payout_form:
+        assert saved[11]["status"] == RecipientStatus.payment_received.value
+        assert saved[11]["payment_profile_snapshot"] == {"raw_payment_details": new_details}
+        assert saved[11]["payment_snapshot_version"] == 1
+        assert saved[11]["replied_at"] is not None
+    else:
+        assert saved[11] == before[11]
+
+    restarted = stack.dispatcher()
+    messages = len(message_methods(stack))
+    await restarted.feed_update(stack.bot, details_update)
+    assert len(message_methods(stack)) == messages
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3705)
+    await feed(stack, restarted, telegram_id, new_details, 3706)
+    assert await read_history() == saved
+    async with stack.factory() as session:
+        assert (await session.scalar(select(PaymentProfile))).raw_payment_details == new_details
+        assert await session.scalar(select(func.count(BotSensitiveMessage.telegram_message_id))) == 2
+        assert await session.scalar(select(ChatMessage)) is None
 
 
 @pytest.mark.postgres

@@ -232,6 +232,53 @@ async def test_pg_payout_retry_rechecks_grant_after_waiting_for_payout_lock(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("route", ["retry", "retry-delivery"])
+async def test_pg_payout_retry_rechecks_grant_after_waiting_for_payout_row(
+    postgres_api_client, dynamic_admin_init_data, monkeypatch, route,
+):
+    client, factory = postgres_api_client
+    payout_id, target_id, _, _ = await payout_retry_fixture(factory)
+    retry_pid = asyncio.get_running_loop().create_future()
+
+    @asynccontextmanager
+    async def observe_retry_lock(payout_id, session):
+        async with payout_send_lock(payout_id, session):
+            retry_pid.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
+            yield
+
+    monkeypatch.setattr(api_module, "payout_send_lock", observe_retry_lock)
+    path = f"/api/admin/payouts/{payout_id}/recipients/{target_id}/{route}"
+    payload = {"expected_retry_count": 0} if route == "retry-delivery" else None
+    async with asyncio.timeout(10):
+        async with factory() as blocker:
+            await blocker.scalar(select(Payout.id).where(Payout.id == payout_id).with_for_update())
+            blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
+            request = asyncio.create_task(client.post(
+                path, headers={"X-Telegram-Init-Data": dynamic_admin_init_data}, json=payload,
+            ))
+            try:
+                pid = await retry_pid
+                async with factory() as revoker:
+                    while blocker_pid not in await revoker.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": pid},
+                    ):
+                        await asyncio.sleep(0.01)
+                    # Retry must still be waiting without holding the grant.
+                    await revoker.execute(text("SET LOCAL lock_timeout = '1s'"))
+                    assert await revoke_admin(revoker, actor_telegram_id=123, target_telegram_id=555, owner_ids={123})
+                    await revoker.commit()
+            finally:
+                await blocker.commit()
+                response = await request
+
+    assert response.status_code == 403
+    async with factory() as session:
+        saved = await session.get(PayoutRecipient, target_id)
+        assert saved.status == "failed"
+        assert saved.delivery_retry_count == 0
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("first_commits", [True, False])
 async def test_pg_concurrent_create_payout_serializes_same_key(
     postgres_api_client, admin_init_data, monkeypatch, first_commits
