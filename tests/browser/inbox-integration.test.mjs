@@ -2352,6 +2352,8 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
       ...incoming(id), direction: "outgoing", author_admin_telegram_id: 123,
       delivery_status: "sent", ...fields,
     });
+    const chatRetryWarning = "Сообщение могло дойти. Повтор может создать дубль.";
+    const campaignRetryWarning = "Сообщения могли дойти. Повтор может создать дубли.";
     db.messages = [
       outgoing(201, { text: "Обычное сообщение" }),
       outgoing(202, { text: "Расписание отправлено", delivery_outcome_uncertain: true }),
@@ -2359,18 +2361,30 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
         kind: "document", text: null, delivery_status: "failed", delivery_outcome_uncertain: true,
         attachment: { kind: "document", filename: "Расписание.pdf", size: 12, available: false },
       }),
+      outgoing(204, { text: "Подтверждённый отказ", delivery_status: "failed" }),
     ];
+    const campaignRecipient = (user_id, full_name, status, delivery_outcome_uncertain) => ({
+      user_id, full_name, status, delivery_outcome_uncertain, retry_count: 0,
+    });
     db.campaigns.push({
       id: 1, text: "Новое расписание", actor: 123, created_at: "2026-11-16T12:32:00Z",
       recipients: [
-        { user_id: 1, full_name: "Анна Петрова", status: "sent", delivery_outcome_uncertain: true },
-        { user_id: 2, full_name: "Иван Иванов", status: "sent" },
+        campaignRecipient(1, "Анна Петрова", "sent", true),
+        campaignRecipient(2, "Иван Иванов", "failed", true),
+        campaignRecipient(3, "Ольга Сидорова", "failed", false),
+      ],
+    }, {
+      id: 2, text: "Смешанные исходы", actor: 123, created_at: "2026-11-16T12:33:00Z",
+      recipients: [
+        campaignRecipient(1, "Анна Петрова", "sent", true),
+        campaignRecipient(2, "Иван Иванов", "failed", false),
       ],
     });
     const { page, errors } = await createPage();
     await mkdir(screenshots, { recursive: true });
 
-    const capture = async (screen, selectors) => {
+    const retryLayouts = [];
+    const capture = async (screen, selectors, warning, retry) => {
       for (const theme of ["light", "dark"]) {
         await page.evaluate((value) => {
           window.Telegram.WebApp.colorScheme = value;
@@ -2384,6 +2398,11 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
             assert.equal(await page.locator(selector).evaluateAll((nodes) =>
               nodes.every((node) => node.scrollWidth <= node.clientWidth + 1)), true);
           }
+          await retry.scrollIntoViewIfNeeded();
+          const warningBox = await warning.count() ? await warning.boundingBox() : null;
+          const retryBox = await retry.boundingBox();
+          retryLayouts.push(Boolean(warningBox && retryBox && warningBox.y >= 0 &&
+            retryBox.y >= warningBox.y + warningBox.height && retryBox.y + retryBox.height <= 844));
           await page.screenshot({ path: resolve(screenshots, `delivery-${screen}-${theme}-${width}.png`) });
         }
       }
@@ -2391,25 +2410,48 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
 
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator('[data-inbox-message="203"]').waitFor();
-    await capture("chat", [".inbox-delivery-warning"]);
-    const chatWarnings = await page.locator(".inbox-delivery-warning").allTextContents();
     const attachment = page.locator('[data-inbox-message="203"]');
-    const warning = await attachment.locator(".inbox-delivery-warning").boundingBox();
-    const retry = await attachment.locator(".inbox-retry-action").boundingBox();
-    assert.ok(warning && retry && retry.y >= warning.y + warning.height);
+    const chatWarning = attachment.locator(".inbox-delivery-warning");
+    const chatRetry = attachment.getByRole("button", { name: "Отправить заново" });
+    await chatRetry.focus();
+    await capture("chat", [".inbox-delivery-warning"], chatWarning, chatRetry);
+    const chatWarnings = await page.locator(".inbox-delivery-warning").allTextContents();
+    const chatDescription = await chatRetry.getAttribute("aria-describedby");
+    const chatWarningId = await chatWarning.getAttribute("id");
+    const cleanChatDescription = await page.locator('[data-inbox-retry="204"]').getAttribute("aria-describedby");
 
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-campaign-history").click();
     await page.locator('[data-campaign-id="1"]').click();
-    await page.locator("#campaign-detail-recipients").getByText("Анна Петрова").waitFor();
-    await capture("campaign", [".campaign-history-item small", ".campaign-delivery-warning"]);
-    assert.deepEqual(chatWarnings, [
-      "Возможен дубль: исход одной из попыток неизвестен.",
-      "Исход одной из попыток неизвестен. Возможна доставка.",
-    ]);
-    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход: 1/);
-    assert.deepEqual(await page.locator(".campaign-delivery-warning").allTextContents(), ["Возможен дубль"]);
+    const campaignRetry = page.getByRole("button", { name: "Повторить неуспешные" });
+    const campaignWarning = page.locator("#campaign-retry-warning");
+    await campaignRetry.focus();
+    await capture("campaign", [".campaign-history-item small", ".campaign-delivery-warning", "#campaign-retry-warning"],
+      campaignWarning, campaignRetry);
+
+    assert.deepEqual(chatWarnings, ["Возможен дубль: исход одной из попыток неизвестен.", chatRetryWarning]);
+    assert.ok(chatWarningId);
+    assert.equal(chatDescription, chatWarningId);
+    assert.equal(cleanChatDescription, null);
+    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход: 2/);
+    assert.equal(await campaignWarning.innerText(), campaignRetryWarning);
+    assert.equal(await campaignRetry.getAttribute("aria-describedby"), "campaign-retry-warning");
+    assert.ok(retryLayouts.every(Boolean));
+
+    await page.locator('[data-campaign-id="2"]').click();
+    await campaignRetry.waitFor();
+    assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2");
+    assert.equal(await campaignWarning.isVisible(), false);
+    assert.equal(await campaignRetry.getAttribute("aria-describedby"), null);
+
+    await page.locator('[data-campaign-id="1"]').click();
+    await campaignWarning.waitFor();
+    await campaignRetry.click();
+    await page.waitForFunction(() => document.getElementById("campaign-detail-summary")
+      .textContent.includes("В очереди: 2"));
+    assert.equal(await campaignWarning.isVisible(), false);
+    assert.equal(await page.locator("#campaign-retry-button").getAttribute("aria-describedby"), null);
+    assert.deepEqual(db.campaigns[0].recipients.map((recipient) => recipient.status), ["sent", "queued", "queued"]);
     assert.deepEqual(errors, []);
   });
 });

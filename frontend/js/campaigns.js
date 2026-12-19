@@ -261,6 +261,7 @@ export function leaveCampaignScreens() {
   campaign.detail = null;
   campaign.selectedCampaignId = null;
   campaign.retryBusy = false;
+  renderDetail();
 }
 
 export function openCampaignCompose(client, onAuthError) {
@@ -508,12 +509,21 @@ async function loadHistory(reset = false) {
 function renderDetail() {
   const detail = campaign.detail?.id === campaign.selectedCampaignId ? campaign.detail : null;
   setHidden("campaign-detail", campaign.selectedCampaignId == null);
+  const retryButton = el("campaign-retry-button");
+  const canRetry = Boolean(detail?.failed_count);
+  const warnOnRetry = canRetry && detail.recipients.some(
+    (recipient) => recipient.status === "failed" && recipient.delivery_outcome_uncertain,
+  );
+  retryButton.hidden = !canRetry;
+  retryButton.disabled = campaign.retryBusy;
+  setHidden("campaign-retry-warning", !warnOnRetry);
+  if (warnOnRetry) retryButton.setAttribute("aria-describedby", "campaign-retry-warning");
+  else retryButton.removeAttribute("aria-describedby");
   if (!detail) {
     message("campaign-detail-id", campaign.selectedCampaignId == null
       ? "" : "#" + campaign.selectedCampaignId);
     message("campaign-detail-summary", "");
     el("campaign-detail-recipients").replaceChildren();
-    setHidden("campaign-retry-button", true);
     return;
   }
   message("campaign-detail-id", "#" + detail.id);
@@ -529,8 +539,6 @@ function renderDetail() {
         ? "Возможен дубль" : "Исход попытки неизвестен") + "</small>" : "") +
     (recipient.retry_count ? '<small>Повторов: ' + Number(recipient.retry_count) + "</small>" : "") +
     "</span></div>").join("");
-  setHidden("campaign-retry-button", !detail.failed_count);
-  el("campaign-retry-button").disabled = campaign.retryBusy;
 }
 
 async function loadDetail(id) {

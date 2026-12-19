@@ -2077,6 +2077,12 @@ textarea::placeholder {
 .campaign-recipient > span:last-child { text-align: right; }
 .campaign-recipient .campaign-error { color: var(--danger); }
 .campaign-recipient .campaign-delivery-warning { color: var(--text); font-weight: 600; }
+.campaign-retry-warning {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
 .campaign-empty { padding: 12px; color: var(--muted); font-size: 13px; }
 @media (max-width: 420px) {
   .campaign-content { padding: 12px; }
