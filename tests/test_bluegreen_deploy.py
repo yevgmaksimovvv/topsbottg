@@ -63,6 +63,16 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
         "State": {"Health": {"Status": "unhealthy"}},
         "Mounts": [{"Destination": "/var/lib/topsbottg/chat-staging", "Name": "test_chat_staging", "RW": True}],
     }
+    container = deployment.container("worker")
+    deployment.container = lambda _: container
+    deployment.changes = lambda _: ["frontend/app.js"]
+    with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
+        deployment.revision("worker", replacing=True)
+    deployment.changes = lambda _: ["src/topsbottg/worker.py"]
+    container["State"]["Health"]["Status"] = "starting"
+    with pytest.raises(namespace["ReleaseError"], match="starting"):
+        deployment.revision("worker", replacing=True)
+    container["State"]["Health"]["Status"] = "unhealthy"
     assert deployment.revision("worker", replacing=True) is None
     with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
         deployment.revision("worker")

@@ -194,8 +194,11 @@ class Deployment:
         actual = dict(item.split("=", 1) for item in container["Config"]["Env"])
         require(all(actual.get(key) == value for key, value in configured.items()),
                 "Role environment changed. Reconcile all roles in a separate maintenance window.")
-        if container["State"]["Health"]["Status"] != "healthy":
-            require(replacing, "Unhealthy active service.")
+        status = container["State"]["Health"]["Status"]
+        if status != "healthy":
+            # Never interrupt a normal restart for a UI or host-only update.
+            require(status == "unhealthy" and replacing and needs_code(self.changes(sha), service),
+                    "Unhealthy or starting service. Check readiness before retrying.")
             return None
         return sha
 
