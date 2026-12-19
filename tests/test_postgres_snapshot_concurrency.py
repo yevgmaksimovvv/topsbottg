@@ -20,17 +20,21 @@ from topsbottg.models import (
 )
 from topsbottg.services import (
     PayoutClosedConflict,
+    ProfileConfirmationStatus,
     SnapshotVersionConflict,
     _send_locks,
     add_recipients,
     cancel_payout,
     claim_ready_notifications,
     complete_payout,
+    confirm_saved_profile,
     create_payout,
     delete_payout,
     get_or_create_user,
+    get_payment_profile,
     mark_paid,
     payout_send_lock,
+    profile_confirmation_token,
     queue_payout_ready,
     save_profile_and_snapshot,
     upsert_payment_profile,
@@ -842,6 +846,92 @@ async def test_close_and_mark_paid_serialize_with_payout_lock(close_first):
             await second_engine.dispose()
         if first_engine is not None:
             await first_engine.dispose()
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_profile_confirmation_waits_for_profile_edit_and_rejects_stale_display():
+    database_url = os.getenv("POSTGRES_TEST_URL")
+    if not database_url:
+        pytest.skip("POSTGRES_TEST_URL is not configured")
+
+    schema = f"profile_confirmation_test_{uuid4().hex}"
+    admin_engine = create_async_engine(database_url)
+    engine = create_async_engine(database_url, connect_args={"server_settings": {"search_path": schema}})
+    try:
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as session:
+            user = await get_or_create_user(session, 81001, "Synthetic user")
+            profile = await upsert_payment_profile(session, user, "synthetic revision A")
+            payout = await create_payout(
+                session,
+                actor_telegram_id=1,
+                payload={
+                    "period_start_day": 1,
+                    "period_start_month": 1,
+                    "period_end_day": 7,
+                    "period_end_month": 1,
+                },
+            )
+            [recipient] = await add_recipients(session, payout, [user.id])
+            payout.status = PayoutStatus.sent.value
+            recipient.status = RecipientStatus.sent.value
+            old_token = profile_confirmation_token(recipient.id, profile)
+            await session.commit()
+
+        async with sessions() as editor, sessions() as confirmer:
+            existing = await get_payment_profile(confirmer, user.id)
+            assert existing is not None and existing.raw_payment_details == "synthetic revision A"
+            confirmer_pid = await confirmer.scalar(text("SELECT pg_backend_pid()"))
+            editor_pid = await editor.scalar(text("SELECT pg_backend_pid()"))
+            await save_profile_and_snapshot(editor, user=user, payload="synthetic revision B", active_recipient=None)
+
+            confirmation = asyncio.create_task(
+                confirm_saved_profile(confirmer, recipient_id=recipient.id, user_id=user.id, token=old_token)
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while not await editor.scalar(
+                        text("SELECT CAST(:editor AS int) = ANY (pg_blocking_pids(CAST(:confirmer AS int)))"),
+                        {"editor": editor_pid, "confirmer": confirmer_pid},
+                    ):
+                        assert not confirmation.done(), "Confirmation bypassed the profile update lock"
+                        await asyncio.sleep(0.01)
+                    await editor.commit()
+                    stale = await confirmation
+            finally:
+                if not confirmation.done():
+                    confirmation.cancel()
+                    await asyncio.gather(confirmation, return_exceptions=True)
+
+            assert stale.status == ProfileConfirmationStatus.stale
+            assert stale.profile is not None and stale.profile.raw_payment_details == "synthetic revision B"
+            new_token = profile_confirmation_token(recipient.id, stale.profile)
+            assert new_token != old_token
+            await confirmer.rollback()
+
+        async with sessions() as session:
+            current = await session.get(PayoutRecipient, recipient.id)
+            assert current.status == RecipientStatus.sent.value
+            assert current.payment_profile_snapshot is None
+            assert current.payment_snapshot_version == 0
+            saved = await confirm_saved_profile(session, recipient_id=recipient.id, user_id=user.id, token=new_token)
+            assert saved.status == ProfileConfirmationStatus.confirmed
+            await session.commit()
+
+        async with sessions() as session:
+            current = await session.get(PayoutRecipient, recipient.id)
+            assert current.status == RecipientStatus.payment_received.value
+            assert current.payment_profile_snapshot == {"raw_payment_details": "synthetic revision B"}
+            assert current.payment_snapshot_version == 1
+    finally:
+        await engine.dispose()
         async with admin_engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await admin_engine.dispose()

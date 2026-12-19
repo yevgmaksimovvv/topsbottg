@@ -6,7 +6,8 @@ import pytest
 from aiogram.types import InlineKeyboardMarkup
 
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
-from topsbottg.models import PayoutRecipient, PayoutStatus, RecipientStatus
+from topsbottg.models import PaymentProfile, PayoutRecipient, PayoutStatus, RecipientStatus
+from topsbottg.payout_notice import MAX_TELEGRAM_MESSAGE_LENGTH, build_payout_notice
 from topsbottg.services import (
     add_recipients,
     create_payout,
@@ -14,7 +15,7 @@ from topsbottg.services import (
     get_or_create_user,
     upsert_payment_profile,
 )
-from topsbottg.worker import MAX_TELEGRAM_MESSAGE_LENGTH, _recipient_keyboard, process_recipient, run_worker
+from topsbottg.worker import process_recipient, run_worker
 
 
 class FakeBot:
@@ -81,15 +82,17 @@ async def test_worker_sends_profile_block_and_two_buttons(session_factory, setti
     ]
 
 
-@pytest.mark.asyncio
-async def test_worker_keyboard_has_no_url(session_factory, settings):
-    keyboard = _recipient_keyboard(10, has_profile=True)
-    buttons = keyboard.inline_keyboard
-    assert all(button.url is None for row in buttons for button in row)
-    assert {button.callback_data for row in buttons for button in row} == {
-        "confirm_profile:10",
-        "fill_payment:10",
-    }
+def test_payout_notice_buttons_fit_telegram_limit_and_exclude_details():
+    recipient_id = 2_147_483_647
+    profile = PaymentProfile(user_id=99, raw_payment_details="synthetic profile", details_revision="a" * 32)
+    _, keyboard = build_payout_notice("Payout", recipient_id, profile)
+    confirm, edit = keyboard.inline_keyboard[0]
+    assert confirm.url is None and edit.url is None
+    assert confirm.callback_data.startswith(f"verify_profile:{recipient_id}:")
+    assert edit.callback_data == f"fill_payment:{recipient_id}"
+    assert all(1 <= len(button.callback_data.encode()) <= 64 for button in (confirm, edit))
+    assert "synthetic profile" not in confirm.callback_data
+    assert profile.details_revision not in confirm.callback_data
 
 
 @pytest.mark.asyncio
