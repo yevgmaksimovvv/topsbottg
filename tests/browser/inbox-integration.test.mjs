@@ -7,6 +7,7 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { installResponseCheckpoints, waitForResponseCheckpoint } from "./response-checkpoint.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend");
 const screenshots = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
@@ -63,8 +64,8 @@ async function withBackend(run) {
     nextConversationId: 13,
     lastKey: null,
     delayedQuery: null,
-    delayedOpenUserId: null,
-    releaseOpen: null,
+    delayedOpen: null,
+    delayedHistoryPage: null,
     groups: [{ id: 9, code: "Г-9" }, { id: 10, code: "Г-10" }],
     campaigns: [],
     campaignKeys: new Map(),
@@ -78,8 +79,8 @@ async function withBackend(run) {
     detailFailureIds: new Set(),
   };
 
-  const json = (route, payload, status = 200) => route.fulfill({
-    status, contentType: "application/json", body: JSON.stringify(payload),
+  const json = (route, payload, status = 200, headers) => route.fulfill({
+    status, headers, contentType: "application/json", body: JSON.stringify(payload),
   });
   const messagesFor = (id) => db.messages.filter((message) => message.conversation_id === id);
   const unreadFor = (admin, id) =>
@@ -130,6 +131,7 @@ async function withBackend(run) {
     page.setDefaultTimeout(12000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    await installResponseCheckpoints(page);
     await page.addInitScript((id) => {
       const callbacks = {};
       const backHandlers = new Set();
@@ -152,7 +154,7 @@ async function withBackend(run) {
           this.readyState = 1;
           this.listeners = new Map();
           window.__sse.push(this);
-          setTimeout(() => this.emit("open", {}), 0);
+          queueMicrotask(() => this.emit("open", {}));
         }
         addEventListener(event, handler) {
           const list = this.listeners.get(event) || [];
@@ -318,7 +320,7 @@ async function withBackend(run) {
       if (path === "/api/admin/conversations" && method === "GET") {
         if (db.failList) return json(route, { detail: "Список временно недоступен" }, 503);
         const query = url.searchParams.get("query") || "";
-        if (query === db.delayedQuery) await new Promise((done) => setTimeout(done, 800));
+        if (query === db.delayedQuery?.query) await db.delayedQuery.response;
         const group = url.searchParams.get("study_group_id");
         const cursor = url.searchParams.get("cursor");
         const limit = Math.min(50, Number(url.searchParams.get("limit") || 50));
@@ -334,12 +336,12 @@ async function withBackend(run) {
       }
       if (path === "/api/admin/conversations" && method === "POST") {
         const { user_id } = JSON.parse(req.postData() || "{}");
-        if (db.delayedOpenUserId === user_id)
-          await new Promise((resolve) => { db.releaseOpen = resolve; });
+        const held = db.delayedOpen?.userId === user_id ? db.delayedOpen : null;
+        if (held) await held.response;
         if (!db.users.find((u) => u.id === user_id)) return json(route, { detail: "not found" }, 404);
         let conv = db.conversations.find((c) => c.user_id === user_id);
         if (!conv) { conv = { id: db.nextConversationId++, user_id }; db.conversations.push(conv); }
-        return json(route, { conversation_id: conv.id });
+        return json(route, { conversation_id: conv.id }, 200, held ? { "x-test-checkpoint": "late-open" } : undefined);
       }
       const match = /^\/api\/admin\/conversations\/(\d+)\/(messages|read|attachments)$/.exec(path);
       if (match) {
@@ -347,6 +349,7 @@ async function withBackend(run) {
         if (!db.conversations.some((conv) => conv.id === cid)) return json(route, { detail: "not found" }, 404);
         if (action === "messages" && method === "GET") {
           const before = url.searchParams.get("before");
+          if (before === db.delayedHistoryPage?.before) await db.delayedHistoryPage.response;
           const limit = Number(url.searchParams.get("limit") || 50);
           const all = messagesFor(cid).filter((message) => before === null ||
             message.id < Number(before)).sort((a, b) => a.id - b.id);
@@ -517,12 +520,22 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(555);
     await page.locator("#inbox-open").click();
-    db.delayedQuery = "Анна";
+    const held = Promise.withResolvers();
+    db.delayedQuery = { query: "Анна", response: held.promise };
+    const started = page.waitForRequest((request) =>
+      new URL(request.url()).searchParams.get("query") === "Анна");
     await page.locator("#inbox-search").fill("Анна");
-    await page.waitForTimeout(340);
-    await page.locator("#inbox-search").fill("Иван");
-    await page.locator("#inbox-conversations").getByText("Иван Иванов").waitFor();
-    await page.waitForTimeout(900);
+    await started;
+    const staleCancelled = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).searchParams.get("query") === "Анна",
+    });
+    try {
+      await page.locator("#inbox-search").fill("Иван");
+      await page.locator("#inbox-conversations").getByText("Иван Иванов").waitFor();
+      await staleCancelled;
+    } finally {
+      held.resolve();
+    }
     assert.equal(await page.locator("#inbox-conversations").getByText("Анна Петрова").count(), 0);
 
     await page.locator("#inbox-search").fill("");
@@ -691,25 +704,68 @@ test("More than 50 unread messages require continuous actual viewing; other admi
     assert.equal(unreadFor(555, 11), 120);
     assert.equal(db.requests.filter((r) => r.path === "/api/admin/conversations/11/read").length, 0);
 
-    await a.locator("#inbox-older").click();
-    await a.locator("#inbox-history [data-inbox-message='21']").waitFor();
-    assert.equal(unreadFor(123, 11), 120);
-    await a.locator("#inbox-older").click();
+    const held = Promise.withResolvers();
+    db.delayedHistoryPage = { before: "21", response: held.promise };
+    const thirdPage = a.waitForRequest((request) => {
+      const { pathname, searchParams } = new URL(request.url());
+      return pathname === "/api/admin/conversations/11/messages" && searchParams.get("before") === "21";
+    });
+    try {
+      await a.locator("#inbox-older").click();
+      await a.locator("#inbox-history [data-inbox-message='21']").waitFor();
+      assert.equal(unreadFor(123, 11), 120);
+      // Crossing the scroll threshold can already have started the next page.
+      await a.locator("#inbox-history").evaluate((history) => {
+        history.scrollTop = 0;
+        history.dispatchEvent(new Event("scroll"));
+      });
+      await thirdPage;
+      assert.equal(await a.locator("#inbox-history .is-incoming").count(), 100);
+      assert.equal(unreadFor(123, 11), 120);
+      // Restore the viewport to message 21 before the oldest page is prepended.
+      await a.locator("#inbox-history [data-inbox-message='21']").scrollIntoViewIfNeeded();
+    } finally {
+      held.resolve();
+    }
     await a.locator("#inbox-history [data-inbox-message='1']").waitFor();
     assert.equal(await a.locator("#inbox-history .is-incoming").count(), 120);
     assert.equal(unreadFor(123, 11), 120,
       "Loading a page is not equivalent to viewing its messages");
 
+    const readPath = "/api/admin/conversations/11/read";
+    const firstRead = a.waitForResponse((response) =>
+      new URL(response.url()).pathname === readPath && response.ok());
     await a.locator("#inbox-history [data-inbox-message='1']").scrollIntoViewIfNeeded();
     await a.waitForFunction(() => document.querySelector("#inbox-history").scrollTop < 60);
-    await a.waitForTimeout(150);
-    assert.ok(unreadFor(123, 11) > 0, "Reading only the first page must leave later messages unread");
+    const { unread_count: partialUnread, last_read_message_id: partialMarker } = await (await firstRead).json();
+    assert.ok(partialUnread > 0 && partialUnread < 120,
+      "Reading only the first page must leave later messages unread");
+    await a.locator(`.inbox-unread-divider + [data-inbox-message="${partialMarker + 1}"]`)
+      .waitFor({ state: "attached" });
     assert.equal(unreadFor(555, 11), 120);
 
+    await a.clock.install();
+    await a.evaluate((path) => {
+      const fetch = window.fetch;
+      window.__jumpReadAttempts = [];
+      window.fetch = (url, options) => {
+        if (url === path && options?.method === "POST") {
+          window.__jumpReadAttempts.push(JSON.parse(options.body).last_read_message_id);
+        }
+        return fetch(url, options);
+      };
+    }, readPath);
     await a.locator("#inbox-history [data-inbox-message='120']").scrollIntoViewIfNeeded();
-    await a.waitForTimeout(150);
-    assert.ok(unreadFor(123, 11) > 0,
+    await a.waitForFunction(() => {
+      const history = document.querySelector("#inbox-history");
+      return history.scrollHeight - history.clientHeight - history.scrollTop < 20;
+    });
+    await a.locator("#inbox-history").dispatchEvent("scroll");
+    // Observe client calls through a virtual second of deferred scroll work before viewing the middle.
+    await a.clock.runFor(1000);
+    assert.deepEqual(await a.evaluate(() => window.__jumpReadAttempts), [],
       "Jumping to the newest message cannot skip the unviewed middle");
+    assert.equal(unreadFor(123, 11), partialUnread);
     assert.equal(unreadFor(555, 11), 120);
 
     await a.evaluate(async () => {
@@ -718,7 +774,7 @@ test("More than 50 unread messages require continuous actual viewing; other admi
       for (let top = 0; top <= list.scrollHeight + step; top += step) {
         list.scrollTop = top;
         list.dispatchEvent(new Event("scroll"));
-        await new Promise((resolve) => setTimeout(resolve, 12));
+        await new Promise(requestAnimationFrame);
       }
       list.scrollTop = list.scrollHeight;
       list.dispatchEvent(new Event("scroll"));
@@ -735,19 +791,39 @@ test("More than 50 unread messages require continuous actual viewing; other admi
 test("Late conversation creation cannot replace a manually selected chat and draft", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123);
-    db.delayedOpenUserId = 3;
+    const held = Promise.withResolvers();
+    db.delayedOpen = { userId: 3, response: held.promise };
+    // Let this fixture finish the POST after the client requests cancellation
+    // so the test exercises the stale-result guard as well as the abort.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === "/api/admin/conversations" && options?.method === "POST") {
+          window.__lateOpenSignal = options.signal;
+          return fetch(url, { ...options, signal: undefined });
+        }
+        return fetch(url, options);
+      };
+    });
     await page.locator('[data-mobile-view="users"]').click();
     assert.equal(await page.locator("[data-inbox-write]").count(), 0);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-new").click();
-    await page.locator("#inbox-new-users [data-inbox-new-user='3']").click();
-    await page.waitForFunction(() => window.document.querySelector("#inbox-new-screen:not([hidden])"));
-    await page.locator("#inbox-back").click();
-    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator("#inbox-history [data-inbox-message='202']").waitFor();
-    await page.locator("#inbox-text").fill("Черновик выбранного диалога");
-    db.releaseOpen?.();
-    await page.waitForTimeout(350);
+    const openStarted = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/conversations" && request.method() === "POST");
+    try {
+      await page.locator("#inbox-new-users [data-inbox-new-user='3']").click();
+      await openStarted;
+      await page.locator("#inbox-new-screen").waitFor();
+      await page.locator("#inbox-back").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await page.locator("#inbox-history [data-inbox-message='202']").waitFor();
+      await page.locator("#inbox-text").fill("Черновик выбранного диалога");
+      assert.equal(await page.evaluate(() => window.__lateOpenSignal?.aborted), true);
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "late-open");
     assert.equal(await page.locator("#inbox-conversation-name").innerText(), "Анна Петрова");
     assert.equal(await page.locator("#inbox-text").inputValue(), "Черновик выбранного диалога");
     assert.equal(await page.locator("#inbox-dialog").isVisible(), true);

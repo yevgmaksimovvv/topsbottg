@@ -98,6 +98,7 @@ from topsbottg.services import (
     send_selected_payout,
     update_payout,
 )
+from topsbottg.worker import worker_heartbeat_status
 
 logger = logging.getLogger(__name__)
 
@@ -379,10 +380,11 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
                     app.state.telegram_health_checked_until = now + 60
                 telegram_ready = app.state.telegram_health_ok and not bot_task.done()
             worker_task = getattr(app.state, "worker_task", None)
-            last_heartbeat = getattr(app.state, "worker_heartbeat", None)
             worker_alive = (
                 worker_task is not None and not worker_task.done()
-                and (last_heartbeat is None or now - last_heartbeat <= 30)
+                and worker_heartbeat_status(
+                    getattr(app.state, "worker_heartbeat", None), now, getattr(app.state, "worker_progress", None),
+                ) != "heartbeat_stale"
             )
             checks = {
                 "database": "ok" if await check_database_ready(session_factory) else "failed",

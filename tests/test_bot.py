@@ -176,6 +176,7 @@ def _inline_keyboard_button(reply_markup, text: str):
 
 def _expected_payment_prompt() -> str:
     return (
+        "Открыта форма платёжных данных. После сохранения форма закроется. Для отмены отправьте /cancel.\n\n"
         "Отправьте платёжные данные одним сообщением в свободной форме.\n\n"
         "Например:\n"
         "СБП +7 999 999-99-99, Т-Банк, Иван Иванович И.\n"
@@ -573,7 +574,10 @@ async def test_fill_payment_callback_uses_callback_user_identity(session_factory
     assert method.__class__.__name__ == "AnswerCallbackQuery"
     edit_method = recording_session.methods[-2]
     assert edit_method.__class__.__name__ == "EditMessageText"
-    assert edit_method.text == "Введите платёжные данные одним сообщением."
+    assert edit_method.text == (
+        "Открыта форма платёжных данных. После сохранения форма закроется. Для отмены отправьте /cancel.\n\n"
+        "Введите платёжные данные одним сообщением."
+    )
     assert edit_method.reply_markup is None
     assert method.text == "Введите платёжные данные."
 
