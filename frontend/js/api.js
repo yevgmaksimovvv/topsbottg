@@ -427,6 +427,7 @@ export async function reconcileAdditionalPayout(id, initData) {
 
 function clearPayoutAccess(message) {
   state.initData = "";
+  state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
   state.adminRole = null;
   ++state.usersRequestId;
@@ -682,10 +683,13 @@ export async function startAdminEvents(retryTokenRefresh = false) {
     adminEventsRetryTimer = null;
   }
   const generation = adminEventsGeneration;
+  const initData = state.initData;
+  const isCurrentAttempt = () =>
+    generation === adminEventsGeneration && adminEventsDesired && state.initData === initData;
   adminEventsStartPromise = (async () => {
     try {
       await createEventsToken();
-      if (generation !== adminEventsGeneration || !adminEventsDesired) return null;
+      if (!isCurrentAttempt()) return null;
       if (adminEventsSource && adminEventsSource.readyState !== EventSource.CLOSED)
         return adminEventsSource;
       const source = new EventSource("/api/admin/events");
@@ -723,10 +727,9 @@ export async function startAdminEvents(retryTokenRefresh = false) {
       source.onerror = () => handleAdminEventsError(source, openedAt);
       return source;
     } catch (error) {
-      if (generation !== adminEventsGeneration || !adminEventsDesired) return null;
+      if (!isCurrentAttempt()) return null;
       if (error?.status === 401 || error?.status === 403) {
-        disableInboxAccess();
-        stopAdminEvents();
+        clearPayoutAccess(error.message);
         return null;
       }
       stopAdminEvents({ resetRecovery: false });

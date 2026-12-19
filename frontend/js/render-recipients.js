@@ -39,8 +39,8 @@ function visibleRecipients() {
   return filtered.map(({ recipient }) => recipient);
 }
 
-function snapshotCheckMessage(check, version, operationError) {
-  if (check?.copiedVersion != null && check.copiedVersion !== version)
+function snapshotCheckMessage(check, version, copiedVersion, operationError) {
+  if (copiedVersion != null && copiedVersion !== version)
     return "Реквизиты изменились после копирования. Скопированный номер мог устареть.";
   if (check?.failed || state.recipientsLoadError)
     return "Не удалось сверить реквизиты с сервером. Актуальность не подтверждена.";
@@ -91,7 +91,7 @@ function deliveryDetails(recipient, payoutIsFinal) {
   return "";
 }
 
-function renderRow(recipient, payoutStatus) {
+function renderRow(recipient, payoutStatus, copiedVersion) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
   const details = paymentSnapshotText(recipient.payment_profile_snapshot);
@@ -104,7 +104,7 @@ function renderRow(recipient, payoutStatus) {
   const canCheckSnapshot = recipient.status === "payment_received" &&
     !["draft", "completed", "cancelled"].includes(payoutStatus);
   const check = state.recipientSnapshotChecks.get(id);
-  const checkMessage = snapshotCheckMessage(check, Number(recipient.payment_snapshot_version || 0), operationError);
+  const checkMessage = snapshotCheckMessage(check, Number(recipient.payment_snapshot_version || 0), copiedVersion, operationError);
   const paidNote =
     recipient.status === "paid" && recipient.paid_note
       ? `<p>Примечание: ${escapeHtml(recipient.paid_note)}</p>`
@@ -203,6 +203,8 @@ export function renderRecipientsInto() {
     const id = String(Number(recipient.id));
     let row = existingRows.get(id);
     const expanded = state.expandedRecipients.has(Number(id));
+    const lastCopy = state.lastCopiedRecipientSnapshot;
+    const copiedVersion = lastCopy?.recipientId === Number(id) ? lastCopy.version : undefined;
     const signature = JSON.stringify({
       recipient,
       payoutStatus,
@@ -210,6 +212,7 @@ export function renderRecipientsInto() {
       operationError: state.recipientOperationError[id] || "",
       refreshRequired: state.recipientRefreshRequired[id],
       snapshotCheck: expanded && state.recipientSnapshotChecks.get(Number(id)),
+      copiedVersion: expanded && copiedVersion,
       snapshotLoading: expanded && state.loading.recipients,
       copyLoading: expanded && state.loading.copyRecipientPhone,
       snapshotLoadError: expanded && state.recipientsLoadError,
@@ -218,7 +221,7 @@ export function renderRecipientsInto() {
     });
     if (!row) {
       const template = document.createElement("template");
-      template.innerHTML = renderRow(recipient, payoutStatus);
+      template.innerHTML = renderRow(recipient, payoutStatus, copiedVersion);
       row = template.content.firstElementChild;
       root.append(row);
     } else if (row.dataset.renderSignature !== signature) {
@@ -234,7 +237,7 @@ export function renderRecipientsInto() {
         active && "selectionStart" in active
           ? [active.selectionStart, active.selectionEnd]
           : null;
-      const markup = renderRow(recipient, payoutStatus);
+      const markup = renderRow(recipient, payoutStatus, copiedVersion);
       row.innerHTML = markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</article>"));
       if (focusKey.length) {
         const selector = focusKey

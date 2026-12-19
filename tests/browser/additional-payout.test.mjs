@@ -943,3 +943,131 @@ test("a background refresh exposes changed copied details after a failed manual 
     assert.equal(await page.evaluate(() => window.clipboardValue), phoneA);
   });
 });
+
+for (const status of [401, 403]) {
+  test(`SSE token reauthorization ${status} clears payout data and confirmation`, async () => {
+    await withApp("light", async ({ page, choose, tab, fixtures, paid }) => {
+      const phone = "+79000000101";
+      snapshotPhone(fixtures.get(71).recipients[1], phone, 3);
+      await page.evaluate(() => {
+        navigator.clipboard.writeText = () => window.holdCopy
+          ? new Promise((resolve) => { window.completeCopy = resolve; })
+          : Promise.resolve();
+      });
+      await choose(71);
+      await tab("recipients");
+      await page.locator('[data-expand-recipient="103"]').click();
+      const copy = page.locator('[data-copy-recipient="103"]');
+      await copy.click();
+      await page.locator("#toast").getByText("Номер телефона скопирован", { exact: true }).waitFor();
+      await page.evaluate(() => { window.holdCopy = true; });
+      await copy.click();
+      await page.waitForFunction(() => window.completeCopy);
+      await page.getByRole("button", { name: "Отметить выплаченным" }).click();
+      const dialog = page.locator("#confirm-dialog");
+      assert.ok((await dialog.innerText()).includes(phone));
+      assert.equal(await confirm(page).evaluate((button) => typeof button.onclick), "function");
+
+      await page.route("**/api/admin/events-token", (route) =>
+        route.fulfill({ status, json: {} }));
+      const denied = page.waitForResponse((response) =>
+        response.url().endsWith("/api/admin/events-token") && response.status() === status);
+      await page.evaluate(() => window.testEvents.onerror());
+      await (await denied).finished();
+      await dialog.waitFor({ state: "hidden" });
+      assert.ok(!(await page.locator("body").textContent()).includes(phone));
+      assert.deepEqual(await dialog.evaluate((node) => ({
+        payload: ["title", "content", "warning", "recipients"].map((id) =>
+          node.querySelector(`#dialog-${id}`).textContent,
+        ),
+        retainedHandlers: [...node.querySelectorAll("#dialog-confirm, [data-dialog-cancel]")]
+          .some((button) => button.onclick !== null),
+      })), { payload: ["", "", "", ""], retainedHandlers: false });
+      await page.evaluate(() => window.completeCopy());
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return !state.loading.copyRecipientPhone;
+      });
+      assert.equal(await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.lastCopiedRecipientSnapshot;
+      }), null);
+      await confirm(page).dispatchEvent("click");
+      assert.deepEqual(paid, []);
+    });
+  });
+}
+
+test("snapshot check compares the last copy after clearing selection and switching payouts", async () => {
+  await withApp("light", async ({ page, choose, tab, fixtures }) => {
+    const phoneA = "+79000000101";
+    const phoneB = "+79000000102";
+    const phoneOther = "+79000000105";
+    const row = fixtures.get(71).recipients[1];
+    const otherRow = recipient(5, "payment_received");
+    snapshotPhone(row, phoneA, 3);
+    snapshotPhone(otherRow, phoneOther, 3);
+    fixtures.get(72).recipients.push(otherRow);
+    await page.evaluate(() => {
+      window.holdCopy = true;
+      navigator.clipboard.writeText = async (value) => {
+        if (window.holdCopy) await new Promise((resolve) => { window.completeCopy = resolve; });
+        window.clipboardValue = value;
+      };
+    });
+    const expand = async (payoutId, id) => {
+      await choose(payoutId);
+      await tab("recipients");
+      const button = page.locator(`[data-expand-recipient="${id}"]`);
+      if (await button.getAttribute("aria-expanded") !== "true") await button.click();
+    };
+    const check = () => page.getByRole("button", { name: "Сверить реквизиты" });
+    const message = page.locator("#snapshot-check-103");
+    await expand(71, 103);
+    await page.locator('[data-copy-recipient="103"]').click();
+    await page.waitForFunction(() => window.completeCopy);
+    snapshotPhone(row, phoneB, 4);
+    await tab("payouts");
+    await page.getByRole("button", { name: "Снять выбор" }).click();
+
+    await expand(72, 105);
+    await page.evaluate(() => { window.holdCopy = false; window.completeCopy(); });
+    await page.locator('[data-copy-recipient="105"][aria-disabled="false"]').waitFor();
+    await expand(71, 103);
+    await check().click();
+    await message.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.clipboardValue), phoneA);
+    assert.doesNotMatch(await message.innerText(), /Версия совпала/);
+
+    await expand(72, 105);
+    await page.locator('[data-copy-recipient="105"]').click();
+    await page.waitForFunction((number) => window.clipboardValue === number, phoneOther);
+    await expand(71, 103);
+    await check().click();
+    await message.getByText("Версия совпала на момент сверки.", { exact: false }).waitFor();
+  });
+});
+
+test("SSE reconnect retries a temporary token failure without clearing the payout", async () => {
+  await withApp("light", async ({ page, choose, tab, fixtures }) => {
+    const phone = "+79000000101";
+    snapshotPhone(fixtures.get(71).recipients[1], phone, 3);
+    await choose(71);
+    await tab("recipients");
+    await page.locator('[data-expand-recipient="103"]').click();
+    await page.getByRole("button", { name: "Отметить выплаченным" }).click();
+    await page.route("**/api/admin/events-token",
+      (route) => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    const recovered = page.waitForResponse((response) =>
+      response.url().endsWith("/api/admin/events-token") && response.ok());
+    await page.evaluate(() => {
+      window.previousEvents = window.testEvents;
+      window.testEvents.onerror();
+    });
+    await recovered;
+    await page.waitForFunction(() => window.testEvents !== window.previousEvents);
+    const dialog = page.locator("#confirm-dialog");
+    assert.equal(await dialog.isVisible(), true);
+    assert.ok((await dialog.innerText()).includes(phone));
+  });
+});

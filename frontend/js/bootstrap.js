@@ -120,11 +120,9 @@ async function copyRecipientPhone(recipientId, payoutId) {
       try {
         await navigator.clipboard.writeText(result.phone);
         if (state.initData !== initData) return;
-        const check = state.recipientSnapshotChecks.get(id);
-        state.recipientSnapshotChecks.set(id, {
-          ...(check?.comparedVersion === snapshotVersion ? check : {}),
-          copiedVersion: snapshotVersion,
-        });
+        state.lastCopiedRecipientSnapshot = { recipientId: id, version: snapshotVersion };
+        if (state.recipientSnapshotChecks.get(id)?.comparedVersion !== snapshotVersion)
+          state.recipientSnapshotChecks.delete(id);
         if (isCurrentCard()) setToast("Номер телефона скопирован", "success");
       } catch {
         if (isCurrentCard())
@@ -149,13 +147,11 @@ async function checkRecipientSnapshot(recipientId) {
   const version = Number(recipient.payment_snapshot_version || 0);
   const refreshed = await refreshSelectedPayout({ silent: true });
   if (state.payoutSelectionRevision !== selectionRevision || state.initData !== initData) return;
-  const check = state.recipientSnapshotChecks.get(id);
   const current = state.recipients.find((item) => Number(item.id) === id);
   if (!current || current.status !== "payment_received") return;
   state.recipientSnapshotChecks.set(id, {
-    ...check,
     checkedVersion: refreshed ? Number(current.payment_snapshot_version || 0) : undefined,
-    comparedVersion: check?.copiedVersion ?? version,
+    comparedVersion: version,
     failed: !refreshed,
   });
   renderRecipients();

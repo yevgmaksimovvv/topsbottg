@@ -46,6 +46,7 @@ export const state = {
   recipientOperationError: {},
   recipientRefreshRequired: {},
   recipientSnapshotChecks: new Map(),
+  lastCopiedRecipientSnapshot: null,
   loading: {
     users: false,
     payouts: false,
@@ -91,7 +92,12 @@ export function payoutPeriodLabel(payout) {
 export function refreshTelegramAuthState() {
   const webApp = window.Telegram?.WebApp;
   state.isTelegramEnvironment = Boolean(webApp);
-  state.initData = webApp?.initData || "";
+  const initData = webApp?.initData || "";
+  if (state.initData !== initData) {
+    state.lastCopiedRecipientSnapshot = null;
+    state.recipientSnapshotChecks.clear();
+  }
+  state.initData = initData;
   state.authStatus = !webApp
     ? "browser"
     : state.initData
