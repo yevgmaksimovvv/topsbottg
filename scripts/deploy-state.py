@@ -59,9 +59,18 @@ def mount_sources(container):
         yield path_reference(mount["Source"])
 
 
+SPLIT_SERVICES = ("web-blue", "web-green", "edge", "worker", "polling")
+
+
+def running_split(containers):
+    return [service for service in SPLIT_SERVICES
+            if any(c["State"]["Running"] for c in service_containers(containers, service))]
+
+
 def report(containers, marker, checkout):
     matches = True
-    for service in ("app", "nginx"):
+    split = running_split(containers)
+    for service in split or ("app", "nginx"):
         found = service_containers(containers, service)
         revision = state = health = "unknown"
         if len(found) == 1:
@@ -76,7 +85,9 @@ def report(containers, marker, checkout):
                 health = value
         matches &= len(found) == 1 and revision == marker and state == "running"
         print(f"[deploy] runtime {service} count={len(found)} revision={revision} status={state} health={health}")
-    if not matches or (marker and marker != checkout):
+    if split:
+        print("[deploy] runtime split services may have different revisions. Check the serving edge route.")
+    elif not matches or (marker and marker != checkout):
         print("[deploy] Runtime and recorded release could not be matched; checking the current main release.")
 
 
@@ -368,7 +379,23 @@ def overlaps(left, right):
     return left == right or left in right.parents or right in left.parents
 
 
-def cleanup(project, root, active, previous):
+def verify_split_runtime(containers, active):
+    # Check what the serving Nginx workers report before cleaning any worktree.
+    (edge,) = service_containers(containers, "edge")
+    route = run("docker", "exec", edge["Id"], "wget", "-qO-", "http://127.0.0.1:8089/").decode().split()
+    if len(route) != 2 or route[0] not in ("web-blue", "web-green") or route[1] != active:
+        raise ValueError
+    for service in (route[0], "worker", "polling"):
+        (container,) = service_containers(containers, service)
+        if (
+            not SHA.fullmatch(container["Config"]["Labels"][REVISION_LABEL])
+            or not container["State"]["Running"]
+            or container["State"]["Health"]["Status"] != "healthy"
+        ):
+            raise ValueError
+
+
+def cleanup(project, root, active, previous, split=False):
     if not SHA.fullmatch(active) or (previous and not SHA.fullmatch(previous)):
         raise ValueError
     for path, attributes in worktrees().items():
@@ -380,7 +407,9 @@ def cleanup(project, root, active, previous):
             continue
         # Include stopped containers, one-offs and other services. An ambiguous reference blocks deletion.
         containers = project_containers(project)
-        for service in ("app", "nginx"):
+        if split:
+            verify_split_runtime(containers, active)
+        for service in (() if split else ("app", "nginx")):
             (active_container,) = service_containers(containers, service)
             if (
                 active_container["Config"]["Labels"].get(REVISION_LABEL) != active
@@ -406,12 +435,15 @@ def main():
             raise WorktreeCheckError(problem)
     else:
         project, *args = args
-        if mode == "cleanup":
+        if mode in {"cleanup", "cleanup-split"}:
             root, active, previous = args
-            cleanup(project, Path(root), active, previous)
+            cleanup(project, Path(root), active, previous, split=mode == "cleanup-split")
         else:
             containers = project_containers(project)
-            if mode == "verify":
+            if mode == "legacy":
+                if running_split(containers):
+                    raise ValueError
+            elif mode == "verify":
                 model, release, revision, *services = args
                 verify(containers, model, Path(release), revision, services)
             elif mode == "report":
@@ -429,7 +461,7 @@ if __name__ == "__main__":
         print(f"[deploy] {error}", file=sys.stderr)
         sys.exit(1)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        if len(sys.argv) > 1 and sys.argv[1] in {"worktree", "cleanup"}:
+        if len(sys.argv) > 1 and sys.argv[1] in {"worktree", "cleanup", "cleanup-split"}:
             print("[deploy] Could not verify worktree or cleanup state.", file=sys.stderr)
         # Docker/Compose and Git errors may contain configuration values or file contents.
         sys.exit(1)

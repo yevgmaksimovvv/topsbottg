@@ -67,7 +67,6 @@ function deploymentFor(files) {
 const hostScriptsAndUnits = [
   "scripts/backup-offsite.sh",
   "scripts/ci-deploy.sh",
-  "scripts/deploy-production.sh",
   "scripts/generate-local-certs.sh",
   "scripts/issue-letsencrypt-cert.sh",
   "scripts/prod-bootstrap.sh",
@@ -105,6 +104,11 @@ const cases = [
   { files: [".github/ci-paths.yml"], expected: suites, deployment: false },
   { files: ["scripts/ci/check-results.mjs"], expected: suites, deployment: false },
   { files: ["scripts/ci/nginx_test_upstream.py"], expected: suites, deployment: false },
+  ...["deploy-production.sh", "deploy-state.py", "deploy-bluegreen.py"].map((file) => ({
+    files: [`scripts/${file}`], expected: ["lint", "python", "package"], deployment: true,
+  })),
+  { files: ["docker-compose.bluegreen.yml"], expected: suites, deployment: true },
+  { files: ["tests/test_bluegreen_deploy.py"], expected: ["lint", "python", "package"], deployment: false },
   ...hostScriptsAndUnits.map((file) => ({ files: [file], expected: ["lint", "python"], deployment: true })),
   { files: ["scripts/backup-archive.sh"], expected: ["lint", "python", "postgres"], deployment: true },
   { files: ["scripts/backup.sh"], expected: ["lint", "python", "postgres"], deployment: true },

@@ -15,6 +15,11 @@ const tabs = ["composer", "users", "recipients", "payouts"];
 async function withApp(width, theme, run) {
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, "http://localhost").pathname;
+    if (pathname === "/api/admin/events" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": connected\n\n");
+      return;
+    }
     const file = resolve(root, pathname.replace(/^\/miniapp\/?/, "") || "index.html");
     if (file !== resolve(root, "index.html") && !file.startsWith(root + sep)) {
       res.writeHead(403).end();
@@ -66,7 +71,7 @@ async function withApp(width, theme, run) {
       const path = new URL(route.request().url()).pathname;
       const method = route.request().method();
       if (path === "/api/admin/events" && method === "GET")
-        return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": connected\n\n" });
+        return route.continue();
       if (path === "/api/admin/admin-directory") {
         fixture.directoryCalls += 1;
         if (fixture.directoryMode === "hold") {
@@ -98,8 +103,6 @@ async function withApp(width, theme, run) {
     await page.locator("#admins-open").waitFor({ state: "visible" });
     await page.locator("#inbox-open").waitFor({ state: "visible" });
     await page.evaluate((selectedTheme) => document.documentElement.dataset.theme = selectedTheme, theme);
-    // The finite mock SSE stream reconnects; hide its unrelated warning in visual evidence.
-    await page.addStyleTag({ content: "#toast { display: none !important; }" });
     await mkdir(evidence, { recursive: true });
     await run({ page, fixture });
     assert.deepEqual(errors, [], "Uncaught browser errors");

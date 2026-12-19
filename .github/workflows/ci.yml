@@ -365,6 +365,11 @@ jobs:
       - name: Build Docker image
         run: docker build --tag topsbottg:ci .
 
+      - name: Exercise blue-green releases with synthetic Telegram transport
+        env:
+          TOPSBOT_BLUEGREEN_TEST: "1"
+        run: uv run --locked python -m pytest -qs tests/test_bluegreen_deploy.py
+
   checks:
     name: checks
     runs-on: ubuntu-latest

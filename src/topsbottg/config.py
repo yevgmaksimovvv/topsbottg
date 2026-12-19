@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     postgresql_max_connections: int = Field(default=5, ge=1, le=20)
     app_host: str = Field(default="0.0.0.0")
     app_port: int = Field(default=8000, ge=1, le=65535)
+    topsbot_role: Literal["combined", "web", "polling", "worker"] = "combined"
     environment: Literal["development", "test", "production"] = "development"
 
     @field_validator(

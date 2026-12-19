@@ -46,6 +46,10 @@ migrations:
   - 'tests/test_postgres_legacy_migrations.py'
   - '!**/*.md'
 package:
+  - 'scripts/deploy-production.sh'
+  - 'scripts/deploy-state.py'
+  - 'scripts/deploy-bluegreen.py'
+  - 'tests/test_bluegreen_deploy.py'
   - 'src/**'
   - 'frontend/**'
   - 'migrations/**'

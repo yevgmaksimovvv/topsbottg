@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import urllib.request
@@ -14,6 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from topsbottg.access import AccessDenied, require_admin, require_owner, revoke_admin
+from topsbottg.admin_events import (
+    ADMIN_EVENT_PING,
+    ADMIN_EVENTS_TOKEN_TTL_SECONDS,
+    PostgresAdminEvents,
+    consume_postgres_token,
+    issue_postgres_token,
+)
 from topsbottg.attachment_api import register_attachment_routes
 from topsbottg.campaign_api import register_campaign_routes
 from topsbottg.chat_api import register_conversation_routes
@@ -56,9 +62,6 @@ from topsbottg.schemas import (
 )
 from topsbottg.security import InitDataError, validate_telegram_init_data
 from topsbottg.services import (
-    ADMIN_EVENT_PING,
-    ADMIN_EVENTS_KEEPALIVE_SECONDS,
-    ADMIN_EVENTS_TOKEN_TTL_SECONDS,
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
@@ -72,7 +75,6 @@ from topsbottg.services import (
     create_payout,
     delete_payout,
     format_payout_period_label,
-    get_admin_events_broadcaster,
     get_latest_replies_for_recipients,
     get_payment_profile_for_admin_reveal,
     get_payout,
@@ -277,17 +279,20 @@ async def _sse_permission_valid(telegram_id: int, settings: Settings, session_fa
 
 
 async def _admin_events_stream(
-    *, telegram_id: int, settings: Settings, session_factory, token_hash: str | None = None
+    *, telegram_id: int, settings: Settings, session_factory, broadcaster
 ):
-    broadcaster = get_admin_events_broadcaster()
     queue = broadcaster.subscribe()
     try:
+        if isinstance(broadcaster, PostgresAdminEvents) and not broadcaster.ready.is_set():
+            return
         if not await _sse_permission_valid(telegram_id, settings, session_factory):
             return
         yield _sse_frame(ADMIN_EVENT_PING, {})
         while True:
             try:
-                message = await asyncio.wait_for(queue.get(), timeout=min(5.0, ADMIN_EVENTS_KEEPALIVE_SECONDS))
+                message = await asyncio.wait_for(queue.get(), timeout=5)
+                if message is None:
+                    return
                 frame = _sse_frame(message["event"], message["payload"])
             except TimeoutError:
                 frame = _sse_frame(ADMIN_EVENT_PING, {})
@@ -335,11 +340,12 @@ async def get_readiness_checks(settings: Settings, session_factory) -> dict[str,
     }
 
 
-def create_app(settings: Settings, session_factory) -> FastAPI:
-    app = FastAPI(title="topsbottg")
+def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespan=None) -> FastAPI:
+    app = FastAPI(title="topsbottg", lifespan=lifespan)
     app.state.settings = settings
     app.state.session_factory = session_factory
-    app.state.admin_events_broadcaster, app.state.admin_events_token_store = configure_admin_events()
+    postgres = session_factory.kw["bind"].dialect.name == "postgresql"
+    app.state.admin_events_broadcaster = broadcaster or configure_admin_events()[0]
     app.state.telegram_health_checked_until = 0.0
     app.state.telegram_health_ok = False
     app.state.telegram_health_lock = asyncio.Lock()
@@ -355,6 +361,8 @@ def create_app(settings: Settings, session_factory) -> FastAPI:
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
+        if role_healthz := getattr(app.state, "role_healthz", None):
+            return await role_healthz()
         bot_task = getattr(app.state, "bot_task", None)
         if bot_task is None:
             checks = await get_readiness_checks(settings, session_factory)
@@ -400,9 +408,15 @@ def create_app(settings: Settings, session_factory) -> FastAPI:
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> AdminEventsTokenOut:
         telegram_id = await _require_admin(x_telegram_init_data, settings, session)
-        token = issue_admin_events_token(telegram_id)
+        if postgres:
+            try:
+                token = await issue_postgres_token(session, telegram_id)
+            except SQLAlchemyError as exc:
+                raise HTTPException(status_code=503, detail="events unavailable") from exc
+        else:
+            token = issue_admin_events_token(telegram_id).token
         response.set_cookie(
-            "topsbottg_events", token.token, max_age=ADMIN_EVENTS_TOKEN_TTL_SECONDS,
+            "topsbottg_events", token, max_age=ADMIN_EVENTS_TOKEN_TTL_SECONDS,
             path="/api/admin/events", httponly=True, secure=True, samesite="strict",
         )
         return AdminEventsTokenOut(expires_in=ADMIN_EVENTS_TOKEN_TTL_SECONDS)
@@ -413,24 +427,27 @@ def create_app(settings: Settings, session_factory) -> FastAPI:
     ) -> StreamingResponse:
         if not token:
             raise HTTPException(status_code=401, detail="token required")
-        consumed = consume_admin_events_token(token)
-        if consumed is None:
-            raise HTTPException(status_code=403, detail="invalid token")
-        # Токен одноразовый, но права могли измениться после его выдачи.
         async with session_factory() as session:
             try:
-                await require_admin(session, consumed.telegram_id, settings.admin_ids_set)
+                if postgres:
+                    telegram_id = await consume_postgres_token(session, token)
+                else:
+                    consumed = consume_admin_events_token(token)
+                    telegram_id = consumed.telegram_id if consumed else None
+                if telegram_id is None:
+                    raise HTTPException(status_code=403, detail="invalid token")
+                # The administrator may have lost access since the token was issued.
+                await require_admin(session, telegram_id, settings.admin_ids_set)
             except AccessDenied as exc:
                 raise HTTPException(status_code=403, detail="admin only") from exc
             except SQLAlchemyError as exc:
                 raise HTTPException(status_code=503, detail="authorization unavailable") from exc
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:8]
         response = StreamingResponse(
             _admin_events_stream(
-                telegram_id=consumed.telegram_id,
+                telegram_id=telegram_id,
                 settings=settings,
                 session_factory=session_factory,
-                token_hash=token_hash,
+                broadcaster=app.state.admin_events_broadcaster,
             ),
             media_type="text/event-stream",
         )
