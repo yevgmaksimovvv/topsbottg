@@ -2,12 +2,15 @@
 
 import json
 import os
+import re
 import runpy
 import shutil
+import signal
 import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -39,6 +42,15 @@ async def local(self, bot, method, timeout=None):
     raise RuntimeError("real transport forbidden")
 
 original_create_app = api.create_app
+original_worker = main.run_worker
+
+async def slow_worker(*args, **kwargs):
+    await original_worker(*args, **kwargs)
+    if Path("/tmp/synthetic-slow-stop").exists():
+        await asyncio.sleep(8)
+        Path("/var/lib/topsbottg/chat-staging/slow-stop").touch()
+
+main.run_worker = slow_worker
 
 def create_app(*args, **kwargs):
     app = original_create_app(*args, **kwargs)
@@ -61,6 +73,26 @@ api.check_telegram_ready = ready
 AiohttpSession.make_request = local
 main.main()
 """
+
+
+def test_phase_budget_after_python_subprocess_timeout(tmp_path, monkeypatch):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEPLOY_STOP_AT", str(int(time.time()) + 4))
+    deploy = namespace["Deployment"]("test", tmp_path / ("a" * 40))
+    deploy.start_phase("replace-worker")
+    pid_file = tmp_path / "child-pid"
+    with pytest.raises(subprocess.TimeoutExpired):
+        namespace["run"]("bash", "-c", 'sleep 60 & echo "$!" > child-pid; wait', timeout=4)
+    stat = Path("/proc", pid_file.read_text().strip(), "stat")
+    deadline = time.monotonic() + 2
+    while stat.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    if stat.exists():
+        # PID 1 may not have reaped the plugin yet, but it no longer runs.
+        assert stat.read_text().split(") ", 1)[1][0] == "Z"
+    with pytest.raises(namespace["PhaseBudgetExceeded"], match="before route-switch"):
+        deploy.start_phase("route-switch")
 
 
 def test_role_dependencies():
@@ -455,6 +487,15 @@ def test_switch(tmp_path, scenario):
         host = commit("scripts/backup.sh", "\n# host only\n")
         deploy(host)
         assert ids() == baseline
+        compose("exec", "-T", "worker", "touch", "/tmp/synthetic-slow-stop")
+        worker_release = commit("src/topsbottg/worker.py", "\n# Worker-only release\n")
+        worker_result = deploy(worker_release)
+        elapsed = re.search(r"phase=replace-worker elapsed_s=(\d+\.\d+)", worker_result.stdout)
+        assert elapsed and 8 <= float(elapsed[1]) < 570, worker_result.stdout
+        compose("exec", "-T", "worker", "test", "-f", "/var/lib/topsbottg/chat-staging/slow-stop")
+        assert ids()["worker"] != baseline["worker"]
+        assert all(ids()[service] == baseline[service] for service in baseline if service != "worker")
+        print(f"Graceful worker replacement: {elapsed[1]}s, shutdown witness present", flush=True)
         for slot in ("web-green", "web-blue"):
             credential = ticket()
             sha = commit("src/topsbottg/api.py", "\n# API release\n")
@@ -496,16 +537,57 @@ def test_switch(tmp_path, scenario):
         assert route() == good_route
         bootstrap.write_text(module)
         _git(project, "add", str(bootstrap))
-        # Interrupt after reload. The next failing release must roll back to verified, not live.
+        # Terminate the host deploy process group before and after reload.
         controller = project / "scripts/deploy-bluegreen.py"
         original = controller.read_text()
-        controller.write_text(original.replace("            probe(18080, self.sha, previous)",
-                                               "            raise SystemExit(1)"))
-        _git(project, "add", str(controller))
-        interrupted = commit("src/topsbottg/api.py", "\n# Interrupted API release\n")
-        deploy(interrupted, success=False)
-        assert route().endswith(interrupted)
-        assert (project / ".deployed-sha").read_text().strip() == sha
+        schema = query("SELECT version_num FROM alembic_version")
+        for after_switch in (False, True):
+            hook = "            probe(18080, self.sha, previous)" if after_switch else (
+                '        self.start_phase("route-switch-and-verification")'
+            )
+            indent = hook[:len(hook) - len(hook.lstrip())]
+            checkpoint = project / ".deploy/interrupt-ready"
+            checkpoint.unlink(missing_ok=True)
+            normal_deploy = original.index("    def deploy(self,")
+            instrumented = original[:normal_deploy] + original[normal_deploy:].replace(
+                hook,
+                f'{indent}(self.root.parent / "interrupt-ready").touch()\n'
+                f'{indent}time.sleep(60)\n' + hook,
+                1,
+            )
+            assert instrumented != original
+            controller.write_text(instrumented)
+            _git(project, "add", str(controller))
+            interrupted = commit("src/topsbottg/api.py", "\n# Interrupted API release\n")
+            command = ["bash", str(project / "scripts/deploy-production.sh"), interrupted]
+            with subprocess.Popen(command, cwd=project, env=env, text=True, start_new_session=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+                try:
+                    deadline = time.monotonic() + 300
+                    while not checkpoint.exists() and runner.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.2)
+                    assert checkpoint.exists(), "Interrupted release did not reach checkpoint"
+                    live = f"web-green {interrupted}" if after_switch else good_route
+                    assert route() == live
+                    duplicate = deploy(interrupted, success=False)
+                    assert duplicate.returncode == 75
+                    assert "Another production deployment is active" in duplicate.stderr
+                finally:
+                    if runner.poll() is None:
+                        os.killpg(runner.pid, signal.SIGTERM)
+                    stdout, stderr = runner.communicate(timeout=30)
+            assert runner.returncode == 143
+            assert "[deploy] SUCCESS" not in stdout
+            assert (project / ".deploy-in-progress").read_text().strip() == interrupted
+            assert (project / ".deployed-sha").read_text().strip() == sha
+            journal = (project / ".deploy-failures.log").read_text()
+            assert f"sha={interrupted} phase=blue-green exit=143" in journal
+            assert f"live-route={live}" in journal
+            assert token not in stdout + stderr + journal
+            assert query("SELECT version_num FROM alembic_version") == schema
+            assert query("SELECT value FROM release_witness") == "42"
+            print(f"Interruption after_switch={after_switch}: route verified, lock conflict 75, exit 143",
+                  flush=True)
         # Inject a failure only in the post-reload probe of the synthetic release.
         retry_controller = original.replace("            probe(18080, self.sha, previous)",
                                             '            raise ReleaseError("injected post-switch failure")')
