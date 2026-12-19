@@ -88,6 +88,21 @@ npx playwright install chromium
 npm run test:browser
 ```
 
+В Linux-контейнере с локалью POSIX задайте `LANG=C.UTF-8` для браузерного прогона. Chromium использует UTF-8 для кириллических имён скачиваемых файлов.
+
+Четыре группы основного сценария Mini App можно запускать отдельно:
+
+```bash
+node --test --test-name-pattern='^Mini App editor and creation$' tests/browser/frontend.test.mjs
+node --test --test-name-pattern='^Mini App payout selection$' tests/browser/frontend.test.mjs
+node --test --test-name-pattern='^Mini App responsive lists and recipient details$' tests/browser/frontend.test.mjs
+node --test --test-name-pattern='^Mini App send and payment confirmation$' tests/browser/frontend.test.mjs
+```
+
+Для проверки готовности тесты ждут состояние страницы или сетевое событие. В сценариях с запоздавшими ответами заглушка отдаёт ответ после заданного действия. Тесты, в которых устаревший ответ не должен изменить страницу, проверяют состояние после его обработки в браузере.
+
+Виртуальные часы в поиске администраторов проводят таймер за порог debounce. В истории диалога они дают запуститься отложенным обработчикам прокрутки до проверки, что прыжок к последнему сообщению не отправил запрос чтения. В сценариях открытия вложений подмена `performance.now()` задаёт время действия пользовательского жеста. Ожидания восстановления SSE проверяют повторное подключение в пределах заданного таймаута.
+
 PostgreSQL-тестам нужна база и `POSTGRES_TEST_URL`:
 
 ```bash

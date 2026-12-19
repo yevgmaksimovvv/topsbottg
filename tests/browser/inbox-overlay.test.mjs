@@ -127,13 +127,18 @@ async function installFixture(page, unread = 3) {
         last_message: { text: "Привет" }, last_message_at: date, unread_count: Math.max(0, unreadCount - 1) },
     ];
     const state = { unread: unreadCount, conversations, messages, log: [],
-      sendFailures: 1, accepted: new Map(), opened: [], read: [], newId: 60, delayed: "Анна" };
+      sendFailures: 1, accepted: new Map(), opened: [], read: [], newId: 60, delaySearch: false };
     window.__inboxFixture = state;
     configureInboxClient({
       async summary() { return { unread_count: state.unread }; },
       async conversations({ query, study_group_id, cursor, limit }) {
         state.log.push({ query, study_group_id, cursor, limit });
-        if (query === state.delayed) await new Promise((done) => setTimeout(done, 850));
+        if (query === "Анна" && state.delaySearch) {
+          state.delaySearch = false;
+          await new Promise((resolve) => { state.releaseSearch = resolve; });
+          // Continue after the awaiting inbox code has consumed this result.
+          requestAnimationFrame(() => { state.staleSearchSettled = true; });
+        }
         if (query || study_group_id)
           return { items: state.conversations.filter((item) =>
             item.user.full_name.toLowerCase().includes(query.toLowerCase()) &&
@@ -185,7 +190,6 @@ async function installFixture(page, unread = 3) {
       },
       async send(conversationId, payload) {
         state.log.push({ send: payload, conversationId });
-        await new Promise((done) => setTimeout(done, 90));
         let accepted = state.accepted.get(payload.idempotency_key);
         if (accepted) {
           if (accepted.text !== payload.text ||
@@ -290,11 +294,13 @@ test("Inbox: empty list, per-admin unread, cursor, group filter and stale search
     assert.equal(await page.locator("#inbox-conversations .inbox-conversation").count(), 1);
     await page.locator("#inbox-more").click();
     await page.waitForFunction(() => document.querySelectorAll("#inbox-conversations .inbox-conversation").length === 2);
+    await page.evaluate(() => { window.__inboxFixture.delaySearch = true; });
     await page.locator("#inbox-search").fill("Анна");
-    await page.waitForFunction(() => window.__inboxFixture.log.some((entry) => entry.query === "Анна"));
+    await page.waitForFunction(() => !!window.__inboxFixture.releaseSearch);
     await page.locator("#inbox-search").fill("Иван");
     await page.locator("#inbox-conversations").getByText("Иван Иванов").waitFor();
-    await page.waitForTimeout(950);
+    await page.evaluate(() => window.__inboxFixture.releaseSearch());
+    await page.waitForFunction(() => window.__inboxFixture.staleSearchSettled);
     assert.equal(await page.locator("#inbox-conversations").getByText("Анна Петрова").count(), 0);
     await page.locator("#inbox-search").fill("");
     await page.locator("#inbox-group").selectOption("9");
@@ -466,7 +472,7 @@ test("Unread stays unread when history is scrolled up during refresh", async () 
     });
     await page.evaluate(async () => (await import("/miniapp/js/inbox.js")).refreshInboxFromEvent(11));
     await page.locator("#inbox-history [data-inbox-message='55']").waitFor();
-    await page.waitForTimeout(100);
+    await page.locator("#inbox-history").dispatchEvent("scroll");
     const beforeScroll = await page.evaluate(() => ({
       calls: window.__inboxFixture.read.length,
       unread: window.__inboxFixture.unread,
