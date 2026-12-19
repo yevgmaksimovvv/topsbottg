@@ -34,9 +34,11 @@ INSPECT_FORMAT = (
     '{{json (index .Config.Labels "com.docker.compose.project.config_files")}},'
     '{{json .Mounts}}]'
 )
+# Docker expands backslash escapes before parsing the template. Use println
+# to delimit records while keeping the projection free of Docker labels.
 DETAIL_FORMAT = (
-    '{{range .Images}}["image",{{json .SharedSize}}]{{"\\n"}}{{end}}'
-    '{{range .Volumes}}["volume",{{json .Name}},{{json .Size}}]{{"\\n"}}{{end}}'
+    '{{range .Images}}["image",{{json .SharedSize}}]{{println}}{{end}}'
+    '{{range .Volumes}}["volume",{{json .Name}},{{json .Size}}]{{println}}{{end}}'
 )
 UNAVAILABLE = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 

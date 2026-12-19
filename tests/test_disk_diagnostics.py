@@ -51,6 +51,7 @@ def stand(tmp_path, monkeypatch):
         ("system", "df", "--verbose"): "\n".join(map(json.dumps, [
             ["image", "80 MB"],
             ["image", "80MB"],
+            ["volume", "synthetic-private-docker-volume", "4.2 MB"],
             *[["volume", f"{PROJECT}_{name}", "2.5 MB"] for name in names],
         ])),
         ("ps", "-aq", "--no-trunc"): "\n".join(container[0] for container in containers),
@@ -65,6 +66,11 @@ def stand(tmp_path, monkeypatch):
             assert args[:2] == ("du", "-skx")
             return run(*args, **kwargs)
         key = args[1:4]
+        if key == ("system", "df", "--verbose"):
+            assert args[4] == "--format"
+            # Docker expands this escape before Go parses the quoted string.
+            if r'"\n"' in args[5]:
+                raise subprocess.CalledProcessError(1, args, stderr="unterminated quoted string")
         if key == ("exec", EDGE_CID, "wget"):
             assert args[4:] == ("-qO-", "http://127.0.0.1:8089/")
         response = reply[key]
