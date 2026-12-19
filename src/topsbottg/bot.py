@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
+from uuid import uuid4
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -245,10 +246,13 @@ async def _start_payment_details_flow(
                 user_id=user.id,
                 active_recipient_id=active_recipient_id,
             )
-    payment_state_data = {"active_recipient_id": active_recipient_id}
+    payment_state_data: dict[str, int | str | None] = {"active_recipient_id": active_recipient_id}
     if not confirm_active_recipient:
         payment_state_data["confirm_active_recipient"] = False
     if isinstance(state.storage, DatabaseFSMStorage):
+        payment_state_data["payment_step_id"] = uuid4().hex
+        if message is not None and not edit_message:
+            payment_state_data["opened_by_message_id"] = message.message_id
         await state.storage.set_state_and_data(
             state.key, RegistrationFSM.payment_details, payment_state_data
         )
@@ -291,6 +295,51 @@ def _insert_sensitive_message(session):
     raise NotImplementedError(f"Unsupported dialect for sensitive messages: {dialect}")
 
 
+async def _mark_sensitive_message(session, message: Message) -> bool:
+    statement = _insert_sensitive_message(session).values(
+        telegram_chat_id=message.chat.id, telegram_message_id=message.message_id
+    )
+    identifier = await session.scalar(
+        statement.on_conflict_do_nothing(
+            index_elements=[
+                BotSensitiveMessage.telegram_chat_id,
+                BotSensitiveMessage.telegram_message_id,
+            ],
+        ).returning(BotSensitiveMessage.telegram_message_id)
+    )
+    return identifier is not None
+
+
+def _matches_payment_step(step, expected_id: str | None, message_id: int) -> bool:
+    return (
+        step is not None
+        and step.state == RegistrationFSM.payment_details.state
+        and step.data.get("payment_step_id") == expected_id
+        and message_id > (step.data.get("opened_by_message_id") or 0)
+        and message_id > (step.payment_message_floor or 0)
+    )
+
+
+async def _reserve_payment_input(message: Message, state: FSMContext, session_factory) -> str | None:
+    expected_id = (await state.get_data()).get("payment_step_id")
+    async with session_factory() as session:
+        step = await state.storage.lock_state(session, state.key)
+        newly_marked = await _mark_sensitive_message(session, message)
+        reserved_id = None
+        if _matches_payment_step(step, expected_id, message.message_id) and (
+            newly_marked or step.data.get("pending_message_id") == message.message_id
+        ):
+            reserved_id = expected_id or uuid4().hex
+            step.data = {
+                **step.data,
+                "payment_step_id": reserved_id,
+                "pending_message_id": message.message_id,
+            }
+        # The inbox must recognize this input even if saving the profile rolls back.
+        await session.commit()
+        return reserved_id
+
+
 async def _save_payment_details(
     message: Message,
     state: FSMContext,
@@ -307,31 +356,24 @@ async def _save_payment_details(
         )
         return
     storage = state.storage
+    if isinstance(storage, DatabaseFSMStorage):
+        expected_id = await _reserve_payment_input(message, state, session_factory)
+        if expected_id is None:
+            return
+
     async with session_factory() as session:
         if isinstance(storage, DatabaseFSMStorage):
-            # Recheck the state under lock before using the step selected by the dispatcher.
             step = await storage.lock_state(session, state.key)
-            if step is None or step.state != RegistrationFSM.payment_details.state:
+            if not _matches_payment_step(step, expected_id, message.message_id) or (
+                step.data.get("pending_message_id") != message.message_id
+            ):
                 return
             data = step.data
         else:
             step = None
+            if not await _mark_sensitive_message(session, message):
+                return
             data = await state.get_data()
-
-        # Claim before changing the profile, including when a replay arrives in a new form.
-        statement = _insert_sensitive_message(session).values(
-            telegram_chat_id=message.chat.id, telegram_message_id=message.message_id
-        )
-        claimed = await session.scalar(
-            statement.on_conflict_do_nothing(
-                index_elements=[
-                    BotSensitiveMessage.telegram_chat_id,
-                    BotSensitiveMessage.telegram_message_id,
-                ],
-            ).returning(BotSensitiveMessage.telegram_message_id)
-        )
-        if claimed is None:
-            return
 
         active_recipient_id = data.get("active_recipient_id")
         confirm_active_recipient = data.get("confirm_active_recipient", True)
@@ -352,6 +394,7 @@ async def _save_payment_details(
         if step is not None:
             step.state = None
             step.data = {}
+            step.payment_message_floor = message.message_id
         await session.commit()
     if step is None:
         await state.clear()
@@ -388,11 +431,17 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
             user, needs_name = await start_user(session, message.from_user.id)
             needs_group = not needs_name and user.registration_completed_at is None
             await session.commit()
-        await state.clear()
+        next_state = (
+            RegistrationFSM.registration_full_name if needs_name
+            else RegistrationFSM.registration_study_group if needs_group
+            else None
+        )
         if isinstance(state.storage, DatabaseFSMStorage):
-            await state.storage.trust_after_start(state.key)
+            await state.storage.reset_after_start(state.key, next_state, message.message_id)
+        else:
+            await state.clear()
+            await state.set_state(next_state)
         if needs_name:
-            await state.set_state(RegistrationFSM.registration_full_name)
             log_event(
                 logger,
                 "INFO",
@@ -403,7 +452,6 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
             await _safe_message_answer(message, message.from_user.id, "Здравствуйте. Для регистрации укажите ФИО.")
             return
         if needs_group:
-            await state.set_state(RegistrationFSM.registration_study_group)
             await _safe_message_answer(
                 message, message.from_user.id, GROUP_PROMPT, reply_markup=ReplyKeyboardRemove()
             )
@@ -675,7 +723,15 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
     @router.message(RegistrationFSM.payment_details, Command("cancel"))
     async def cancel_payment_details(message: Message, state: FSMContext):
         if isinstance(state.storage, DatabaseFSMStorage):
-            await state.storage.set_state_and_data(state.key, None, {})
+            expected_id = (await state.get_data()).get("payment_step_id")
+            async with session_factory() as session:
+                step = await state.storage.lock_state(session, state.key)
+                if not _matches_payment_step(step, expected_id, message.message_id):
+                    return
+                step.state = None
+                step.data = {}
+                step.payment_message_floor = message.message_id
+                await session.commit()
         else:
             await state.clear()
         await _safe_message_answer(
@@ -878,11 +934,11 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
         async def incoming_chat_text(message: Message, state: FSMContext):
             if message.from_user is None or message.from_user.is_bot:
                 return
-            # The first migration cannot recover pending payment input from MemoryStorage.
-            # Require a context created by the new bot before accepting free-form text.
-            if isinstance(state.storage, DatabaseFSMStorage) and not await state.storage.has_context(state.key):
-                return
             async with session_factory() as session:
+                if isinstance(state.storage, DatabaseFSMStorage) and not await state.storage.accepts_inbox_input(
+                    session, state.key, message.message_id
+                ):
+                    return
                 user = await get_user_by_telegram_id(session, message.from_user.id)
                 if user is None or user.registration_completed_at is None:
                     return
@@ -916,9 +972,11 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
                 return
             if message.caption and message.caption.lstrip().startswith("/"):
                 return
-            if isinstance(state.storage, DatabaseFSMStorage) and not await state.storage.has_context(state.key):
-                return
             async with session_factory() as session:
+                if isinstance(state.storage, DatabaseFSMStorage) and not await state.storage.accepts_inbox_input(
+                    session, state.key, message.message_id
+                ):
+                    return
                 user = await get_user_by_telegram_id(session, message.from_user.id)
                 if user is None or user.registration_completed_at is None:
                     return

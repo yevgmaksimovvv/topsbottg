@@ -339,6 +339,7 @@ class BotFSMState(Base):
     inbox_trusted_after_start: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false",
     )
+    payment_message_floor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class BotSensitiveMessage(Base):

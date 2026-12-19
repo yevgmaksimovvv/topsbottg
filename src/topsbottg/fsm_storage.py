@@ -71,32 +71,33 @@ class DatabaseFSMStorage(BaseStorage):
             select(BotFSMState).where(BotFSMState.storage_key == self._storage_key(key)).with_for_update()
         )
 
-    async def trust_after_start(self, key: StorageKey) -> None:
-        """Trust only a completed /start from the current dispatcher."""
+    async def reset_after_start(self, key: StorageKey, state: StateType, message_id: int) -> None:
+        value = state.state if isinstance(state, State) else state
         async with self._session_factory() as session:
             await session.execute(
                 self._insert(session)
                 .values(
-                    storage_key=self._storage_key(key),
-                    state=None,
-                    data={},
-                    inbox_trusted_after_start=True,
+                    storage_key=self._storage_key(key), state=value, data={},
+                    inbox_trusted_after_start=True, payment_message_floor=message_id,
                 )
-                .on_conflict_do_update(
-                    index_elements=[BotFSMState.storage_key],
-                    set_={"inbox_trusted_after_start": True},
-                )
+                .on_conflict_do_nothing(index_elements=[BotFSMState.storage_key])
             )
+            row = await self.lock_state(session, key)
+            row.state = value
+            row.data = {}
+            row.inbox_trusted_after_start = True
+            row.payment_message_floor = max(row.payment_message_floor or 0, message_id)
             await session.commit()
 
-    async def has_context(self, key: StorageKey) -> bool:
-        """A pre-existing FSM row alone does not authorize free-text capture."""
-        async with self._session_factory() as session:
-            return bool(await session.scalar(
-                select(BotFSMState.inbox_trusted_after_start).where(
-                    BotFSMState.storage_key == self._storage_key(key)
-                )
-            ))
+    async def accepts_inbox_input(self, session: AsyncSession, key: StorageKey, message_id: int) -> bool:
+        # Legacy MemoryStorage has no recoverable state. A new /start must precede chat capture.
+        row = await self.lock_state(session, key)
+        return bool(
+            row is not None
+            and row.inbox_trusted_after_start
+            and row.state is None
+            and message_id > (row.payment_message_floor or 0)
+        )
 
     async def get_state(self, key: StorageKey) -> str | None:
         async with self._session_factory() as session:

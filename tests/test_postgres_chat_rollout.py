@@ -22,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from topsbottg import bot as bot_module
 from topsbottg.admin_events import PostgresAdminEvents
 from topsbottg.api import create_app
 from topsbottg.bot import (
@@ -33,6 +34,7 @@ from topsbottg.bot import (
     build_router,
 )
 from topsbottg.chat_outbox import claim_chat_outbox
+from topsbottg.fsm_storage import DatabaseFSMStorage
 from topsbottg.main import create_bot_dispatcher
 from topsbottg.models import (
     AdminGrant,
@@ -590,15 +592,26 @@ async def test_pg_payment_commit_and_restart(chat_stack, inbox, monkeypatch, cap
     await feed(stack, dispatcher, telegram_id, CHAT_ENTRYPOINT_TEXT, 3104)
     assert "/cancel" in message_methods(stack)[-1].text
 
-    async def interrupted_before_commit(session):
-        await session.flush()
-        raise RuntimeError("interrupted before commit")
-
     commit = AsyncSession.commit
+    save = bot_module.save_profile_and_snapshot
+
+    async def mark_save_session(session, **kwargs):
+        result = await save(session, **kwargs)
+        session.info["test_profile_save"] = True
+        return result
+
+    monkeypatch.setattr(bot_module, "save_profile_and_snapshot", mark_save_session)
+
+    async def interrupted_before_commit(session):
+        if session.info.get("test_profile_save"):
+            await session.flush()
+            raise RuntimeError("interrupted before commit")
+        await commit(session)
 
     async def interrupted_after_commit(session):
         await commit(session)
-        raise RuntimeError("interrupted after commit")
+        if session.info.get("test_profile_save"):
+            raise RuntimeError("interrupted after commit")
 
     sensitive_text = "SYNTHETIC-PAYMENT-DETAILS-3105"
     with monkeypatch.context() as patch:
@@ -607,10 +620,11 @@ async def test_pg_payment_commit_and_restart(chat_stack, inbox, monkeypatch, cap
             await feed(stack, dispatcher, telegram_id, sensitive_text, 3105)
     async with stack.factory() as session:
         assert await session.scalar(select(PaymentProfile)) is None
-        assert await session.get(BotSensitiveMessage, (telegram_id, 3105)) is None
+        assert await session.get(BotSensitiveMessage, (telegram_id, 3105)) is not None
         context = await session.scalar(select(BotFSMState))
         assert context.state == "RegistrationFSM:payment_details"
-        assert context.data == {"active_recipient_id": None, "confirm_active_recipient": False}
+        assert context.data["pending_message_id"] == 3105
+        assert context.data["opened_by_message_id"] == 3101
 
     restarted = stack.dispatcher(inbox=inbox)
     with monkeypatch.context() as patch:
@@ -663,6 +677,93 @@ async def test_pg_payment_commit_and_restart(chat_stack, inbox, monkeypatch, cap
         assert (await session.scalar(select(BotFSMState))).state is None
         assert await session.scalar(select(func.count(BotSensitiveMessage.telegram_message_id))) == 2
     assert sensitive_text not in caplog.text
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("interrupt_with", ["/cancel", "/start"])
+async def test_pg_rolled_back_input_stays_sensitive_after_interruption(chat_stack, monkeypatch, interrupt_with):
+    stack = chat_stack
+    telegram_id = 71008
+    await register(stack, telegram_id)
+    dispatcher = stack.dispatcher()
+    await feed(stack, dispatcher, telegram_id, "/start", 3200)
+    await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3201)
+    sensitive_text = "SYNTHETIC-ROLLED-BACK-INPUT"
+    save = bot_module.save_profile_and_snapshot
+
+    async def interrupted_save(session, **kwargs):
+        await save(session, **kwargs)
+        await session.flush()
+        raise RuntimeError("save rolled back")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bot_module, "save_profile_and_snapshot", interrupted_save)
+        with pytest.raises(RuntimeError, match="save rolled back"):
+            await feed(stack, dispatcher, telegram_id, sensitive_text, 3202)
+
+    await feed(stack, dispatcher, telegram_id, interrupt_with, 3203)
+    restarted = stack.dispatcher()
+    await feed(stack, restarted, telegram_id, sensitive_text, 3202)
+    await feed(stack, restarted, telegram_id, "Вопрос после отмены", 3204)
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3205)
+    if interrupt_with == "/cancel":
+        await feed(stack, restarted, telegram_id, "/cancel", 3203)
+    await feed(stack, restarted, telegram_id, sensitive_text, 3202)
+
+    async with stack.factory() as session:
+        assert await session.scalar(select(PaymentProfile)) is None
+        assert await session.get(BotSensitiveMessage, (telegram_id, 3202)) is not None
+        context = await session.scalar(select(BotFSMState))
+        assert context.state == "RegistrationFSM:payment_details"
+        assert context.data["opened_by_message_id"] == 3205
+        messages = (await session.scalars(select(ChatMessage))).all()
+        assert [message.text for message in messages] == ["Вопрос после отмены"]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stale_id", [3302, 3305])
+async def test_pg_inflight_payment_cannot_close_replacement_step(chat_stack, monkeypatch, stale_id):
+    stack = chat_stack
+    telegram_id = 71009
+    await register(stack, telegram_id)
+    first, second = stack.dispatcher(), stack.dispatcher()
+    await feed(stack, first, telegram_id, "/start", 3300)
+    await feed(stack, first, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3301)
+    sensitive_text = "SYNTHETIC-STALE-FORM-INPUT"
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    lock = DatabaseFSMStorage.lock_state
+
+    async def pause_before_old_storage_lock(storage, session, key):
+        if storage is first.storage and not paused.is_set():
+            paused.set()
+            await release.wait()
+        return await lock(storage, session, key)
+
+    monkeypatch.setattr(DatabaseFSMStorage, "lock_state", pause_before_old_storage_lock)
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        tasks.create_task(feed(stack, first, telegram_id, sensitive_text, stale_id))
+        await paused.wait()
+        await feed(stack, second, telegram_id, "/cancel", 3303)
+        # The marker is absent until the old handler gets the lock. A replay older than
+        # the cancel command is already rejected by the persisted message boundary.
+        if stale_id < 3303:
+            await feed(stack, second, telegram_id, sensitive_text, stale_id)
+        await feed(stack, second, telegram_id, "Платёжные данные", 3304)
+        release.set()
+
+    async with stack.factory() as session:
+        assert await session.scalar(select(PaymentProfile)) is None
+        assert await session.scalar(select(ChatMessage)) is None
+        context = await session.scalar(select(BotFSMState))
+        assert context.state == "RegistrationFSM:payment_details"
+        assert context.data["opened_by_message_id"] == 3304
+        assert "confirm_active_recipient" not in context.data
+
+    await feed(stack, second, telegram_id, "SYNTHETIC-CURRENT-FORM-INPUT", 3306)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(PaymentProfile))).raw_payment_details == "SYNTHETIC-CURRENT-FORM-INPUT"
 
 
 @pytest.mark.postgres
