@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
@@ -353,6 +354,7 @@ class PaymentProfile(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
     raw_payment_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details_revision: Mapped[str] = mapped_column(String(32), default=lambda: uuid4().hex)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="payment_profile")

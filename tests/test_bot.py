@@ -38,8 +38,11 @@ from topsbottg.services import (
     get_admin_events_broadcaster,
     get_or_create_user,
     get_payment_profile,
+    save_profile_and_snapshot,
+    soft_delete_payment_profile,
     upsert_payment_profile,
 )
+from topsbottg.worker import process_recipient
 
 
 class RecordingSession(BaseSession):
@@ -591,106 +594,139 @@ async def test_fill_payment_callback_uses_callback_user_identity(session_factory
 
 
 @pytest.mark.asyncio
-async def test_confirm_profile_callback_updates_message_and_uses_actor_identity(
+async def test_confirm_profile_callback_refreshes_stale_and_confirms_only_new_display(
     session_factory, settings, caplog: pytest.LogCaptureFixture
 ):
     caplog.set_level(logging.INFO)
-    actor_telegram_id = 1823119058
-    bot_message_telegram_id = 8841263494
-    async with session_factory() as session:
-        user = await get_or_create_user(session, actor_telegram_id, "Иван Иванов")
-        await upsert_payment_profile(session, user, "Иван Иванов\n+79990000000\nT-Bank")
-        payout = await create_payout(
-            session,
-            actor_telegram_id=123,
-            payload=_payout_payload(),
-        )
-        payout.status = PayoutStatus.sending.value
-        [recipient] = await add_recipients(session, payout, [user.id])
-        recipient.status = RecipientStatus.sent.value
-        await session.commit()
-
+    actor_telegram_id = 81001
     bot, recording_session = _make_bot()
     dispatcher = _make_dispatcher(session_factory, settings)
+    async with session_factory() as session:
+        user = await get_or_create_user(session, actor_telegram_id, "Synthetic user")
+        await upsert_payment_profile(session, user, "synthetic revision A")
+        payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        payout.status = PayoutStatus.sending.value
+        [recipient] = await add_recipients(session, payout, [user.id])
+        recipient.status = RecipientStatus.sending.value
+        await session.commit()
 
-    await dispatcher.feed_update(
-        bot,
-        _make_callback_update(
-            bot,
-            callback_user_id=actor_telegram_id,
-            message_from_user_id=bot_message_telegram_id,
-            chat_id=actor_telegram_id,
-            data=f"confirm_profile:{recipient.id}",
-            update_id=2,
-        ),
-    )
-
-    method = recording_session.methods[-1]
-    assert method.__class__.__name__ == "AnswerCallbackQuery"
-    assert method.text == "Данные подтверждены."
-    edit_method = recording_session.methods[-2]
-    assert edit_method.__class__.__name__ == "EditMessageText"
-    assert edit_method.text == "Данные подтверждены."
-    assert edit_method.reply_markup is None
+    await process_recipient(bot, session_factory, settings, recipient.id)
+    notice = recording_session.methods[-1]
+    assert "synthetic revision A" in notice.text
+    original_button = notice.reply_markup.inline_keyboard[0][0].callback_data
+    assert len(original_button.encode()) <= 64
 
     async with session_factory() as session:
-        db_actor_user = await session.scalar(select(User).where(User.telegram_id == actor_telegram_id))
-        db_bot_user = await session.scalar(select(User).where(User.telegram_id == bot_message_telegram_id))
-        refreshed = await session.get(type(recipient), recipient.id)
-        assert db_actor_user is not None
-        assert db_bot_user is None
-        assert refreshed.status == RecipientStatus.payment_received.value
-        assert refreshed.payment_profile_snapshot["raw_payment_details"] == "Иван Иванов\n+79990000000\nT-Bank"
+        await save_profile_and_snapshot(session, user=user, payload="synthetic revision B", active_recipient=None)
+        await session.commit()
 
-    events = _events(caplog)
-    assert any(event.get("event") == "bot_profile_confirmed" for event in events)
-    assert not any(event.get("event") == "bot_callback_rejected" for event in events)
+    async def click(data, update_id, actor_id=actor_telegram_id):
+        await dispatcher.feed_update(
+            bot,
+            _make_callback_update(
+                bot,
+                callback_user_id=actor_id,
+                message_from_user_id=1234567890,
+                chat_id=actor_telegram_id,
+                data=data,
+                update_id=update_id,
+            ),
+        )
+
+    await click(original_button, 2, actor_id=81002)
+    assert recording_session.methods[-1].text == "Не удалось подтвердить данные."
+
+    await click(original_button, 3)
+    updated_notice, answer = recording_session.methods[-2:]
+    assert updated_notice.__class__.__name__ == "EditMessageText"
+    assert "synthetic revision B" in updated_notice.text
+    assert "synthetic revision A" not in updated_notice.text
+    assert "Сверьте" in answer.text
+    new_button = updated_notice.reply_markup.inline_keyboard[0][0].callback_data
+    assert new_button != original_button
+    assert len(new_button.encode()) <= 64
+
+    await click(f"confirm_profile:{recipient.id}", 4)
+    legacy_refresh = recording_session.methods[-2]
+    assert legacy_refresh.reply_markup.inline_keyboard[0][0].callback_data == new_button
+
+    async with session_factory() as session:
+        current = await session.get(type(recipient), recipient.id)
+        assert current.status == RecipientStatus.sent.value
+        assert current.payment_profile_snapshot is None
+        assert current.payment_snapshot_version == 0
+
+    await click(new_button, 5)
+    assert recording_session.methods[-1].text == "Данные подтверждены."
+    assert recording_session.methods[-2].text == "Данные подтверждены."
+    assert recording_session.methods[-2].reply_markup is None
+    await click(new_button, 6)
+    assert recording_session.methods[-1].text == "Данные уже подтверждены."
+
+    async with session_factory() as session:
+        current = await session.get(type(recipient), recipient.id)
+        assert current.status == RecipientStatus.payment_received.value
+        assert current.payment_profile_snapshot["raw_payment_details"] == "synthetic revision B"
+        assert current.payment_snapshot_version == 1
+
+    assert sum(event.get("event") == "bot_profile_confirmed" for event in _events(caplog)) == 1
+    assert "synthetic revision" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_repeat_confirm_profile_returns_already_confirmed(
-    session_factory,
-    settings,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("change", ["delete_profile", "close_payout", "restore_profile"])
+async def test_confirm_profile_rejects_deleted_closed_and_restored_profile(
+    session_factory, settings, change
 ):
-    caplog.set_level(logging.INFO)
-    actor_telegram_id = 1823119058
-    async with session_factory() as session:
-        user = await get_or_create_user(session, actor_telegram_id, "Иван Иванов")
-        await upsert_payment_profile(session, user, "Иван Иванов\n+79990000000\nT-Bank")
-        payout = await create_payout(
-            session,
-            actor_telegram_id=123,
-            payload=_payout_payload(),
-        )
-        payout.status = PayoutStatus.sending.value
-        [recipient] = await add_recipients(session, payout, [user.id])
-        recipient.status = RecipientStatus.payment_received.value
-        recipient.payment_profile_snapshot = {"raw_payment_details": "Иван Иванов\n+79990000000\nT-Bank"}
-        await session.commit()
-
+    actor = 81001
     bot, recording_session = _make_bot()
     dispatcher = _make_dispatcher(session_factory, settings)
+    async with session_factory() as session:
+        user = await get_or_create_user(session, actor, "Synthetic user")
+        await upsert_payment_profile(session, user, "synthetic revision A")
+        payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        payout.status = PayoutStatus.sending.value
+        [recipient] = await add_recipients(session, payout, [user.id])
+        recipient.status = RecipientStatus.sending.value
+        await session.commit()
+    await process_recipient(bot, session_factory, settings, recipient.id)
+    token = recording_session.methods[-1].reply_markup.inline_keyboard[0][0].callback_data
+
+    async with session_factory() as session:
+        if change == "close_payout":
+            refreshed_payout = await session.get(type(payout), payout.id)
+            refreshed_payout.status = PayoutStatus.completed.value
+        else:
+            await soft_delete_payment_profile(session, user)
+            if change == "restore_profile":
+                await upsert_payment_profile(session, user, "synthetic revision A")
+        await session.commit()
 
     await dispatcher.feed_update(
         bot,
         _make_callback_update(
             bot,
-            callback_user_id=actor_telegram_id,
+            callback_user_id=actor,
             message_from_user_id=1234567890,
-            chat_id=actor_telegram_id,
-            data=f"confirm_profile:{recipient.id}",
-            update_id=3,
+            chat_id=actor,
+            data=token,
+            update_id=2,
         ),
     )
+    if change == "delete_profile":
+        [fill_button] = recording_session.methods[-2].reply_markup.inline_keyboard[0]
+        assert fill_button.callback_data == f"fill_payment:{recipient.id}"
+        assert "synthetic revision A" not in recording_session.methods[-2].text
+    elif change == "restore_profile":
+        assert recording_session.methods[-2].reply_markup.inline_keyboard[0][0].callback_data != token
+    else:
+        assert recording_session.methods[-1].text == "Не удалось подтвердить данные."
 
-    method = recording_session.methods[-1]
-    assert method.__class__.__name__ == "AnswerCallbackQuery"
-    assert method.text == "Данные уже подтверждены."
-    assert len([m for m in recording_session.methods if m.__class__.__name__ == "EditMessageText"]) == 0
-
-    events = _events(caplog)
-    assert not any(event.get("event") == "bot_callback_rejected" for event in events)
+    async with session_factory() as session:
+        current = await session.get(type(recipient), recipient.id)
+        assert current.status == RecipientStatus.sent.value
+        assert current.payment_profile_snapshot is None
+        assert current.payment_snapshot_version == 0
 
 
 @pytest.mark.asyncio
