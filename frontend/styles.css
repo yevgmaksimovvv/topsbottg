@@ -1344,6 +1344,7 @@ textarea::placeholder {
   overscroll-behavior: contain;
 }
 .inbox-chat-list { padding-bottom: 10px; }
+.inbox-chat-list:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .inbox-conversation,
 .inbox-new-user {
   display: flex;

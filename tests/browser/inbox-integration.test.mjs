@@ -442,6 +442,207 @@ async function withBackend(run) {
   }
 }
 
+async function pagedInbox(page) {
+  const rows = [
+    { id: 11, user: { full_name: "Анна Петрова" }, last_message: "Синтетическое сообщение" },
+    ...Array.from({ length: 53 }, (_, index) => ({
+      id: 100 + index, user: { full_name: "Тестовый диалог " + (index + 2) },
+      last_message: "Синтетическое сообщение",
+    })),
+  ];
+  const snapshots = new Map();
+  const requests = [];
+  let intercept = async () => 200;
+  await page.route(/\/api\/admin\/conversations\?/, async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const cursor = params.get("cursor");
+    const query = params.get("query") || "";
+    const [sid, offset] = cursor ? cursor.split(":").map(Number) : [snapshots.size + 1, 0];
+    if (!cursor) snapshots.set(sid, structuredClone(rows.filter((item) =>
+      item.user.full_name.toLowerCase().includes(query.toLowerCase()))));
+    const request = { sid, offset, query };
+    requests.push(request);
+    const status = await intercept(request);
+    if (status !== 200) return route.fulfill({ status, json: {
+      detail: status === 422 ? "invalid cursor" : "test failure",
+    } });
+    const data = snapshots.get(sid);
+    const limit = Number(params.get("limit"));
+    return route.fulfill({ json: {
+      items: data.slice(offset, offset + limit),
+      next_cursor: offset + limit < data.length ? sid + ":" + (offset + limit) : null,
+    } });
+  });
+  return { rows, requests, snapshots, intercept(next) { intercept = next; } };
+}
+
+async function emitInboxBurst(page, count = 1, type = "chat.changed") {
+  await page.evaluate(({ count, type }) => {
+    for (let i = 0; i < count; ++i) window.__sse.at(-1).emit(type, { conversation_id: 152 });
+  }, { count, type });
+}
+
+async function expectConversationRows(page, count) {
+  await page.waitForFunction((wanted) =>
+    document.querySelectorAll("[data-inbox-conversation]").length === wanted, count);
+  const ids = await page.locator("[data-inbox-conversation]").evaluateAll((rows) =>
+    rows.map((row) => row.dataset.inboxConversation));
+  assert.equal(new Set(ids).size, count);
+}
+
+test("Conversation refresh preserves depth and anchor, batching bursts received during a snapshot", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage(123, 390);
+    const api = await pagedInbox(page);
+    const list = page.locator("#inbox-conversations");
+    const anchor = list.locator('[data-inbox-conversation="115"]');
+    const offset = () => anchor.evaluate((row) =>
+      row.getBoundingClientRect().top - row.parentElement.getBoundingClientRect().top);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-more").click();
+    await expectConversationRows(page, 54);
+    await anchor.evaluate((row) => {
+      const list = row.parentElement;
+      list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top + 8;
+      row.focus({ preventScroll: true });
+    });
+    const initialOffset = await offset();
+    const before = api.requests.length;
+    const nextPage = page.waitForRequest((request) => request.url().includes("cursor=2%3A50"));
+    const release = Promise.withResolvers();
+    api.intercept(async ({ sid, offset }) => {
+      if (sid === 2 && offset === 50) await release.promise;
+      return 200;
+    });
+    try {
+      await emitInboxBurst(page, 12);
+      await nextPage;
+      assert.equal(await list.locator("button").count(), 54);
+      const changed = api.rows.pop();
+      changed.last_message = "Новое событие из второй страницы";
+      api.rows.unshift(changed);
+      await emitInboxBurst(page, 12);
+    } finally {
+      release.resolve();
+    }
+    await list.getByText("Новое событие из второй страницы").waitFor();
+    await expectConversationRows(page, 54);
+    assert.deepEqual(api.requests.slice(before).map(({ sid, offset }) => [sid, offset]),
+      [[2, 0], [2, 50], [3, 0], [3, 50]]);
+    assert.equal([...api.snapshots.values()].slice(1).reduce((sum, rows) => sum + rows.length, 0), 108);
+    assert.ok(Math.abs((await offset()) - initialOffset) <= 1);
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.inboxConversation), "115");
+
+    await list.getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="202"]').waitFor();
+    const reconnect = api.requests.length;
+    api.rows[0].last_message = "Обновление после переподключения";
+    const reloaded = page.waitForResponse((response) =>
+      response.url().includes("cursor=4%3A50"));
+    await emitInboxBurst(page, 8, "open");
+    await reloaded;
+    assert.equal(await page.locator("#inbox-conversation-name").textContent(), "Анна Петрова");
+    assert.deepEqual(api.requests.slice(reconnect).map(({ sid, offset }) => [sid, offset]), [[4, 0], [4, 50]]);
+    await page.locator("#inbox-back").click();
+    await list.getByText("Обновление после переподключения").waitFor();
+    await expectConversationRows(page, 54);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("Conversation refresh returns offscreen keyboard focus to the list without activating another row", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123, 320);
+    const api = await pagedInbox(page);
+    const list = page.locator("#inbox-conversations");
+    const anchor = list.locator('[data-inbox-conversation="115"]');
+    const anchorOffset = () => anchor.evaluate((row) =>
+      row.getBoundingClientRect().top - row.parentElement.getBoundingClientRect().top);
+
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-more").click();
+    await expectConversationRows(page, 54);
+    await anchor.evaluate((row) => {
+      const list = row.parentElement;
+      list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top + 8;
+    });
+    await list.locator('[data-inbox-conversation="118"]').focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.inboxConversation), "119");
+    const before = await anchorOffset();
+
+    const [moved] = api.rows.splice(api.rows.findIndex((item) => item.id === 119), 1);
+    moved.last_message = "Обновление у клавиатурного фокуса";
+    api.rows.unshift(moved);
+    await emitInboxBurst(page);
+    await list.getByText(moved.last_message).waitFor();
+    await expectConversationRows(page, 54);
+    assert.ok(Math.abs((await anchorOffset()) - before) <= 1);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "inbox-conversations");
+    assert.equal(await list.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#inbox-history-screen").isVisible(), false);
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: resolve(screenshots, "inbox-focus-after-reordering-320.png") });
+
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.inboxConversation), "116");
+    assert.ok(Math.abs((await anchorOffset()) - before) <= 1);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#inbox-conversation-name").textContent(), "Тестовый диалог 18");
+  });
+});
+
+test("Conversation list recovers an expired cursor and preserves the previous snapshot on page failure", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123, 390);
+    const list = page.locator("#inbox-conversations");
+    const api = await pagedInbox(page);
+    await page.locator("#inbox-open").click();
+    await expectConversationRows(page, 50);
+    api.intercept(async ({ sid, offset }) => sid === 1 && offset === 50 ? 422 : 200);
+    await page.locator("#inbox-more").click();
+    await expectConversationRows(page, 54);
+    assert.deepEqual(api.requests.map(({ sid, offset }) => [sid, offset]),
+      [[1, 0], [1, 50], [2, 0], [2, 50]]);
+
+    api.rows[0].last_message = "Новый снимок после повтора";
+    api.intercept(async ({ sid, offset }) => sid === 3 && offset === 50 ? 503 : 200);
+    await emitInboxBurst(page);
+    await page.locator("#inbox-list-retry").waitFor();
+    await expectConversationRows(page, 54);
+    assert.equal(await list.getByText("Новый снимок после повтора").count(), 0);
+    await page.locator("#inbox-list-retry").click();
+    await list.getByText("Новый снимок после повтора").waitFor();
+    await expectConversationRows(page, 54);
+    assert.deepEqual(api.requests.slice(4).map(({ sid, offset }) => [sid, offset]),
+      [[3, 0], [3, 50], [4, 0], [4, 50]]);
+
+    const nextPage = page.waitForRequest((request) => request.url().includes("cursor=5%3A50"));
+    const release = Promise.withResolvers();
+    api.intercept(async ({ sid, offset }) => {
+      if (sid === 5 && offset === 50) await release.promise;
+      return 200;
+    });
+    try {
+      await emitInboxBurst(page);
+      await nextPage;
+      const cancelled = page.waitForEvent("requestfailed", {
+        predicate: (request) => request.url().includes("cursor=5%3A50"),
+      });
+      await page.locator("#inbox-search").fill("Анна");
+      await emitInboxBurst(page, 8);
+      await expectConversationRows(page, 1);
+      await cancelled;
+    } finally {
+      release.resolve();
+    }
+    assert.equal(await list.getByText("Анна Петрова").count(), 1);
+    assert.deepEqual(api.requests.slice(-3),
+      [{ sid: 5, offset: 0, query: "" }, { sid: 5, offset: 50, query: "" }, { sid: 6, offset: 0, query: "Анна" }]);
+  });
+});
+
 test("HTTP inbox, SSE delivery, independent admin read markers, reload and navigation", async () => {
   await withBackend(async ({ db, createPage, unreadFor }) => {
     db.payouts.push(draftPayout(71));
@@ -603,7 +804,7 @@ test("History advances through 201 and 212 only after both are seen while the li
     db.failList = false;
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").waitFor();
-    assert.equal(await page.locator("#inbox-conversations .inbox-count").count(), 0);
+    await page.locator("#inbox-conversations .inbox-count").waitFor({ state: "detached" });
   });
 });
 
