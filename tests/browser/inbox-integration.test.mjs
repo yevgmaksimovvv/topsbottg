@@ -938,7 +938,7 @@ test("Authorized photo, document and voice stay in history after reload, faults 
         { filename: null, size: image.length, width: 1, height: 1, mime_type: "image/jpeg" }, 301),
       mediaMessage(204, "document", "Документ в истории",
         { filename: "план.pdf", size: 26, mime_type: "application/pdf" }),
-      mediaMessage(205, "voice", "Слышу сообщение",
+      mediaMessage(205, "voice", null,
         { filename: null, size: 25, mime_type: "audio/ogg", duration: 8 }),
     );
     db.media.set(203, { type: "image/jpeg", content: image });
@@ -953,7 +953,6 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     await page.locator('[data-inbox-photo="203"][src^="blob:"]').waitFor();
     assert.match(await page.locator('[data-inbox-message="203"]').innerText(), /Фотография с подписью/);
     assert.match(await page.locator('[data-inbox-message="204"]').innerText(), /план.pdf/);
-    assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Слышу сообщение/);
     assert.equal(await page.locator('[data-inbox-jump="201"]').count(), 1);
     await page.locator('[data-inbox-jump="201"]').click();
     assert.equal(await page.locator('[data-inbox-message="201"]').evaluate(
@@ -973,8 +972,47 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     const result = await downloaded;
     assert.equal(result.suggestedFilename(), "план.pdf");
     await page.locator('[data-inbox-message="204"] .inbox-media-error').waitFor({ state: "detached" });
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-audio-player="205"][src^="blob:"]').waitFor();
+    const loadVoice = page.getByRole("button", { name: /Голосовое сообщение/ });
+    const audio = page.locator('[data-inbox-audio-player="205"][src^="blob:"]');
+    const voiceMessage = page.locator('[data-inbox-message="205"]');
+    const widths = [320, 390, 768, 1280];
+    const setVoiceViewport = async (width) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.evaluate(() => {
+        for (const cb of window.Telegram.WebApp.__callbacks.viewportChanged || []) cb();
+      });
+    };
+    const voiceSizes = async (control) => {
+      const bubble = await voiceMessage.boundingBox();
+      const media = await control.boundingBox();
+      return { bubble: bubble.width, control: media.width, height: media.height };
+    };
+    const unloaded = [];
+    for (const width of widths) {
+      await setVoiceViewport(width);
+      unloaded.push(await voiceSizes(loadVoice));
+    }
+    await setVoiceViewport(390);
+    await loadVoice.press("Enter");
+    await audio.waitFor();
+    assert.equal(await audio.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await audio.evaluate((node) => node.paused), true);
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        window.Telegram.WebApp.colorScheme = theme;
+        for (const cb of window.Telegram.WebApp.__callbacks.themeChanged || []) cb();
+      }, theme);
+      assert.equal(await audio.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, `inbox-voice-focus-${theme}.png`) });
+    }
+    for (const [index, width] of widths.entries()) {
+      await setVoiceViewport(width);
+      const loaded = await voiceSizes(audio);
+      assert.deepEqual(loaded, unloaded[index], `Voice dimensions at ${width}px`);
+      assert.ok(loaded.control >= 200 && loaded.control <= 265, `Usable player at ${width}px`);
+    }
+    await setVoiceViewport(390);
     await page.evaluate(async () => {
       const audio = document.querySelector('[data-inbox-audio-player="205"]');
       window.__playingVoice = audio;
@@ -1015,23 +1053,51 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await page.evaluate(() => !!document.querySelector('[src*="api.telegram.org"]')), false);
     assert.equal(await page.locator("#inbox-messages").getAttribute("data-telegram-file-id"), null);
 
+    db.messages.find((message) => message.id === 205).caption = "Слышу сообщение";
     await page.reload();
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator('[data-inbox-message="205"]').waitFor();
+    await voiceMessage.getByText("Слышу сообщение").waitFor();
     await page.locator('[data-inbox-message="203"]').waitFor({ state: "attached" });
     await page.evaluate(() => document.querySelector('[data-inbox-message="203"]')?.scrollIntoView({ block: "center" }));
     await page.locator('[data-inbox-photo="203"][src^="blob:"]').waitFor();
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-audio-player="205"][src^="blob:"]').waitFor();
+    let markVoiceStarted;
+    let releaseVoice;
+    const voiceStarted = new Promise((resolve) => { markVoiceStarted = resolve; });
+    const voiceGate = new Promise((resolve) => { releaseVoice = resolve; });
+    await page.route("**/api/admin/chat-messages/205/attachment", async (route) => {
+      markVoiceStarted();
+      await voiceGate;
+      return route.fallback();
+    }, { times: 1 });
+    const composer = page.locator("#inbox-text");
+    try {
+      await loadVoice.press("Space");
+      await voiceStarted;
+      await composer.fill("Черновик");
+    } finally {
+      releaseVoice();
+    }
+    await audio.waitFor();
+    assert.equal(await composer.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await composer.inputValue(), "Черновик");
 
     db.mediaFaults.set(205, 415);
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-message="205"] .inbox-media-error').waitFor();
+    await loadVoice.press("Enter");
+    const retryVoice = page.locator('[data-inbox-reload-media="205"]');
+    await retryVoice.waitFor();
     assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Формат файла не поддерживается/);
+    assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
+    db.mediaFaults.set(205, 413);
+    await page.keyboard.press("Space");
+    await voiceMessage.getByText("Файл превышает допустимый размер.").waitFor();
+    assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
+    await page.keyboard.press("Enter");
+    await audio.waitFor();
+    assert.equal(await audio.evaluate((node) => document.activeElement === node && node.paused), true);
 
     const other = await createPage(555, 390);
     await other.page.locator("#inbox-open").click();
