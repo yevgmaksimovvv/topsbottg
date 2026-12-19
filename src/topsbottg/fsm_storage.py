@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aiogram.fsm.state import State
@@ -12,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from topsbottg.models import BotFSMState
+from topsbottg.models import BotFSMState, BotPaymentCallback
 
 
 class DatabaseFSMStorage(BaseStorage):
@@ -71,23 +72,54 @@ class DatabaseFSMStorage(BaseStorage):
             select(BotFSMState).where(BotFSMState.storage_key == self._storage_key(key)).with_for_update()
         )
 
-    async def reset_after_start(self, key: StorageKey, state: StateType, message_id: int) -> None:
-        value = state.state if isinstance(state, State) else state
+    async def lock_or_create_state(self, session: AsyncSession, key: StorageKey) -> BotFSMState:
+        existing = await self.lock_state(session, key)
+        if existing is not None:
+            return existing
+        await session.execute(
+            self._insert(session)
+            .values(storage_key=self._storage_key(key), state=None, data={})
+            .on_conflict_do_nothing(index_elements=[BotFSMState.storage_key])
+        )
+        return await self.lock_state(session, key)
+
+    @staticmethod
+    def is_fresh_transition(row: BotFSMState, update_id: int, message_id: int | None) -> bool:
+        if message_id is not None and message_id <= max(
+            row.payment_message_floor or 0, row.data.get("opened_by_message_id") or 0
+        ):
+            return False
+        if row.last_payment_update_id is None or update_id > row.last_payment_update_id:
+            return True
+        # Telegram may restart update numbering after a week without updates.
+        previous_at = row.last_payment_update_at
+        return previous_at is not None and datetime.now(UTC) - previous_at.replace(tzinfo=UTC) >= timedelta(days=7)
+
+    @staticmethod
+    def record_transition(row: BotFSMState, update_id: int, message_id: int | None) -> None:
+        row.last_payment_update_id = update_id
+        row.last_payment_update_at = datetime.now(UTC)
+        if message_id is not None:
+            row.payment_message_floor = message_id
+
+    async def replace_state_for_update(
+        self, key: StorageKey, state: StateType, data: Mapping[str, Any], *,
+        update_id: int, message_id: int | None = None, callback_query_id: str | None = None,
+    ) -> bool:
         async with self._session_factory() as session:
-            await session.execute(
-                self._insert(session)
-                .values(
-                    storage_key=self._storage_key(key), state=value, data={},
-                    inbox_trusted_after_start=True, payment_message_floor=message_id,
-                )
-                .on_conflict_do_nothing(index_elements=[BotFSMState.storage_key])
-            )
-            row = await self.lock_state(session, key)
-            row.state = value
-            row.data = {}
-            row.inbox_trusted_after_start = True
-            row.payment_message_floor = max(row.payment_message_floor or 0, message_id)
+            row = await self.lock_or_create_state(session, key)
+            if callback_query_id is not None:
+                if await session.get(BotPaymentCallback, (row.storage_key, callback_query_id)) is not None:
+                    return False
+                # A repeat remains harmless after Telegram resets its update sequence.
+                session.add(BotPaymentCallback(storage_key=row.storage_key, callback_query_id=callback_query_id))
+            accepted = self.is_fresh_transition(row, update_id, message_id)
+            if accepted:
+                self.record_transition(row, update_id, message_id)
+                row.state = state.state if isinstance(state, State) else state
+                row.data = dict(data)
             await session.commit()
+            return accepted
 
     async def accepts_inbox_input(self, session: AsyncSession, key: StorageKey, message_id: int) -> bool:
         # Legacy MemoryStorage has no recoverable state. A new /start must precede chat capture.

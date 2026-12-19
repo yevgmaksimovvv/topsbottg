@@ -799,7 +799,9 @@ async def test_pg_flag_matrix_requires_start_for_inbox_and_both_flags_for_button
         assert context.inbox_trusted_after_start is True
 
 
-def callback_update(bot: Bot, telegram_id: int, recipient_id: int, number: int) -> Update:
+def callback_update(
+    bot: Bot, telegram_id: int, recipient_id: int, number: int, *, message_id: int | None = None,
+) -> Update:
     return Update.model_validate({
         "update_id": number,
         "callback_query": {
@@ -807,7 +809,7 @@ def callback_update(bot: Bot, telegram_id: int, recipient_id: int, number: int) 
             "from": {"id": telegram_id, "first_name": "Sandbox", "is_bot": False},
             "chat_instance": "sandbox",
             "message": {
-                "message_id": 8000 + number,
+                "message_id": message_id if message_id is not None else 8000 + number,
                 "date": int(datetime.now(UTC).timestamp()),
                 "chat": {"id": telegram_id, "type": "private"},
                 "from": {"id": 9000, "first_name": "Bot", "is_bot": True},
@@ -816,6 +818,109 @@ def callback_update(bot: Bot, telegram_id: int, recipient_id: int, number: int) 
             "data": f"fill_payment:{recipient_id}",
         },
     }, context={"bot": bot})
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "old_action", ["/start", "Платёжные данные", CHANGE_NAME_BUTTON_TEXT, CHANGE_GROUP_BUTTON_TEXT],
+)
+async def test_pg_stale_message_action_cannot_replace_payment_step(chat_stack, old_action):
+    stack = chat_stack
+    telegram_id = 71010
+    await register(stack, telegram_id)
+    dispatcher = stack.dispatcher()
+    await feed(stack, dispatcher, telegram_id, "/start", 3400)
+    old_update = update(stack.bot, telegram_id, old_action, 3401)
+    await dispatcher.feed_update(stack.bot, old_update)
+    if old_action == "Платёжные данные":
+        await feed(stack, dispatcher, telegram_id, "/cancel", 3402)
+    elif old_action in (CHANGE_NAME_BUTTON_TEXT, CHANGE_GROUP_BUTTON_TEXT):
+        await feed(stack, dispatcher, telegram_id, "/start", 3402)
+    await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3403)
+    async with stack.factory() as session:
+        data = (await session.scalar(select(BotFSMState))).data
+
+    restarted = stack.dispatcher()
+    await restarted.feed_update(stack.bot, old_update)
+    async with stack.factory() as session:
+        row = await session.scalar(select(BotFSMState))
+        assert row.state == "RegistrationFSM:payment_details"
+        assert row.data == data
+        assert row.data["confirm_active_recipient"] is False
+    await feed(stack, restarted, telegram_id, "SYNTHETIC-CURRENT-FORM-3404", 3404)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(PaymentProfile))).raw_payment_details == "SYNTHETIC-CURRENT-FORM-3404"
+        assert await session.scalar(select(ChatMessage)) is None
+
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3405)
+    await feed(stack, restarted, telegram_id, "/start", 3406)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(BotFSMState))).state is None
+
+
+@pytest.mark.postgres
+async def test_pg_callback_replay_cannot_confirm_payment_from_profile_form(chat_stack):
+    stack = chat_stack
+    telegram_id = 71011
+    user_id = await register(stack, telegram_id)
+    async with stack.factory() as session:
+        payout = await create_payout(session, actor_telegram_id=123, payload={
+            "period_start_day": 1, "period_start_month": 11,
+            "period_end_day": 30, "period_end_month": 11,
+            "message_template": None,
+        })
+        payout.status = PayoutStatus.sending.value
+        [recipient] = await add_recipients(session, payout, [user_id])
+        recipient.status = RecipientStatus.sent.value
+        await session.commit()
+        recipient_id = recipient.id
+
+    dispatcher = stack.dispatcher()
+    await feed(stack, dispatcher, telegram_id, "/start", 3500)
+    old_callback = callback_update(stack.bot, telegram_id, recipient_id, 3501, message_id=30)
+    await dispatcher.feed_update(stack.bot, old_callback)
+    await feed(stack, dispatcher, telegram_id, "/cancel", 3502)
+    await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3504)
+    async with stack.factory() as session:
+        general_form = (await session.scalar(select(BotFSMState))).data
+
+    restarted = stack.dispatcher()
+    await restarted.feed_update(stack.bot, old_callback)
+    late_callback = callback_update(stack.bot, telegram_id, recipient_id, 3503, message_id=30)
+    await restarted.feed_update(stack.bot, late_callback)
+    async with stack.factory() as session:
+        row = await session.scalar(select(BotFSMState))
+        assert row.data == general_form
+        assert row.data["confirm_active_recipient"] is False
+
+    await feed(stack, restarted, telegram_id, "SYNTHETIC-PROFILE-ONLY-3505", 3505)
+    async with stack.factory() as session:
+        recipient = await session.get(PayoutRecipient, recipient_id)
+        assert recipient.status == RecipientStatus.sent.value
+        assert recipient.payment_profile_snapshot is None
+        row = await session.scalar(select(BotFSMState))
+        row.last_payment_update_at -= timedelta(days=8)
+        await session.commit()
+
+    # Telegram may restart update numbering after a week without updates.
+    new_start = update(stack.bot, telegram_id, "/start", 3506).model_copy(update={"update_id": 5})
+    await restarted.feed_update(stack.bot, new_start)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(BotFSMState))).last_payment_update_id == 5
+
+    await restarted.feed_update(stack.bot, old_callback)
+    await restarted.feed_update(stack.bot, late_callback)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(BotFSMState))).state is None
+
+    new_callback = callback_update(stack.bot, telegram_id, recipient_id, 6, message_id=30)
+    await restarted.feed_update(stack.bot, new_callback)
+    new_details = update(stack.bot, telegram_id, "SYNTHETIC-PAYOUT-DETAILS-3507", 3507)
+    await restarted.feed_update(stack.bot, new_details.model_copy(update={"update_id": 7}))
+    async with stack.factory() as session:
+        recipient = await session.get(PayoutRecipient, recipient_id)
+        assert recipient.status == RecipientStatus.payment_received.value
+        assert recipient.payment_profile_snapshot["raw_payment_details"] == "SYNTHETIC-PAYOUT-DETAILS-3507"
 
 
 @pytest.mark.postgres

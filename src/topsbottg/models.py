@@ -341,6 +341,18 @@ class BotFSMState(Base):
     )
     payment_message_floor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    last_payment_update_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_payment_update_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BotPaymentCallback(Base):
+    __tablename__ = "bot_payment_callbacks"
+
+    storage_key: Mapped[str] = mapped_column(
+        ForeignKey("bot_fsm_states.storage_key", ondelete="CASCADE"), primary_key=True
+    )
+    callback_query_id: Mapped[str] = mapped_column(Text, primary_key=True)
+
 
 class BotSensitiveMessage(Base):
     __tablename__ = "bot_sensitive_messages"
