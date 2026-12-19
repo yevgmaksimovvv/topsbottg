@@ -6,6 +6,7 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { installResponseCheckpoints, waitForResponseCheckpoint } from "./response-checkpoint.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend");
 const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
@@ -42,10 +43,11 @@ async function browserFixture(role, run) {
       directoryFailures: 0,
       searchFailures: 0,
       candidateRequests: [],
-      delayedCandidateName: null,
+      delayedCandidate: null,
     };
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
+    await installResponseCheckpoints(page);
     await page.addInitScript((role) => {
       const callbacks = {};
       const backHandlers = new Set();
@@ -78,6 +80,7 @@ async function browserFixture(role, run) {
       const method = req.method();
       state.requests.push(`${method} ${path}`);
       let data = null, code = 200;
+      let headers;
       if (path === "/api/admin/events" && method === "GET") {
         return route.fulfill({
           status: 200, contentType: "text/event-stream", body: ": connected\\n\\n",
@@ -104,8 +107,12 @@ async function browserFixture(role, run) {
         role === "owner" ? data = state.invitations : code = 403;
       else if (path === "/api/admin/admin-candidates" && method === "GET") {
         state.candidateRequests.push(req.url());
-        if (state.delayedCandidateName === search.get("search"))
-          await new Promise((done) => setTimeout(done, 750));
+        if (state.delayedCandidate?.name === search.get("search")) {
+          const pending = state.delayedCandidate;
+          state.delayedCandidate = null;
+          await pending.response;
+          headers = { "x-test-checkpoint": "stale-candidate" };
+        }
         if (role !== "owner") code = 403;
         else if (state.searchFailures > 0) {
           state.searchFailures--;
@@ -158,6 +165,7 @@ async function browserFixture(role, run) {
       if (code === 204) return route.fulfill({ status: code, body: "" });
       return route.fulfill({
         status: code,
+        headers,
         contentType: "application/json",
         body: JSON.stringify(data ?? { detail: code === 503 ? "Service unavailable" : "Forbidden" }),
       });
@@ -321,23 +329,45 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
 test("live search discards stale responses and clears results", async () => {
   await browserFixture("owner", async ({ page, state }) => {
     await page.locator("#admins-open").click();
-    state.delayedCandidateName = "Анна";
+    const held = Promise.withResolvers();
+    state.delayedCandidate = { name: "Анна", response: held.promise };
     const input = page.locator("#admins-search-input");
-    await input.fill("Анна");
-    await page.waitForFunction(() =>
-      document.querySelector("#admins-search-error")?.textContent.includes("Ищем"));
-    await input.fill("Евгений");
-    await page.locator("#admins-candidate").getByText("Уже владелец").waitFor();
-    await page.waitForTimeout(850);
+    const started = page.waitForRequest((request) => {
+      const { pathname, searchParams } = new URL(request.url());
+      return pathname === "/api/admin/admin-candidates" && searchParams.get("search") === "Анна";
+    });
+    try {
+      await input.fill("Анна");
+      await started;
+      await page.locator("#admins-search-error").getByText(/Ищем/).waitFor();
+      await input.fill("Евгений");
+      await page.locator("#admins-candidate").getByText("Уже владелец").waitFor();
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "stale-candidate");
     assert.equal(await page.locator("#admins-candidate").getByText("Анна Петрова").count(), 0);
     assert.equal(await page.locator("#admins-candidate .admins-candidate-card").count(), 1);
 
     await input.fill("");
     assert.equal(await page.locator("#admins-candidate .admins-candidate-card").count(), 0);
-    const count = state.candidateRequests.length;
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.__candidateSearches = [];
+      window.fetch = (url, options) => {
+        const { pathname, searchParams } = new URL(url, location.href);
+        if (pathname === "/api/admin/admin-candidates") {
+          window.__candidateSearches.push(searchParams.get("search"));
+        }
+        return fetch(url, options);
+      };
+    });
+    await page.clock.install();
     await input.fill("А");
-    await page.waitForTimeout(400);
-    assert.equal(state.candidateRequests.length, count, "One-letter names must not start requests");
+    // Run past the search debounce on the browser's clock to check no request was scheduled.
+    await page.clock.runFor(400);
+    assert.deepEqual(await page.evaluate(() => window.__candidateSearches), [],
+      "One-letter names must not start requests");
   });
 });
 
