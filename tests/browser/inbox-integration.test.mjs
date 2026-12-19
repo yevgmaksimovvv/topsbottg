@@ -55,7 +55,7 @@ async function withBackend(run) {
     uploadByKey: new Map(),
     media: new Map(),
     mediaFaults: new Map(),
-    revokeOnMediaGet: new Set(),
+    revokeOnMediaGet: new Map(),
     failUpload: false,
     requests: [],
     failSend: false,
@@ -192,11 +192,12 @@ async function withBackend(run) {
       if (path === "/api/admin/events-token") return json(route, { expires_in: 60 });
       const mediaMatch = /^\/api\/admin\/chat-messages\/(\d+)\/attachment$/.exec(path);
       if (mediaMatch && method === "GET") {
-        if (db.revokeOnMediaGet.delete(actor)) {
+        const id = Number(mediaMatch[1]);
+        if (db.revokeOnMediaGet.get(actor) === id) {
+          db.revokeOnMediaGet.delete(actor);
           db.granted.delete(actor);
           return json(route, { detail: "admin only" }, 403);
         }
-        const id = Number(mediaMatch[1]);
         const fault = db.mediaFaults.get(id);
         if (fault) return json(route, { detail: fault === 502 ? "attachment unavailable" :
           fault === 415 ? "unsupported attachment type" : "attachment too large" }, fault);
@@ -1436,7 +1437,8 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     });
     db.media.set(203, { type: "image/jpeg", content: image });
     db.media.set(204, { type: "application/octet-stream", content: Buffer.from("%PDF-1.7\nTest page\n%%EOF\n") });
-    db.media.set(205, { type: "audio/ogg", content: Buffer.from("T2dnUwACAAAAAAAAAAB8rLP3AAAAAFkXjjQBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAHyss/cBAAAAgVS/aQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MAAEC/AAAAAAAAfKyz9wIAAAA5vckwEQ8ODg4ODg4ODg4ODg4ODg4OGAL5jsjhz5S+lx76gm6wGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAACAfgEAAAAAAHyss/cDAAAAHw7+BxEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAADAPQIAAAAAAHyss/cEAAAAjhbikhEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAAR4kQIAAAAAAHyss/cFAAAAucVC7wgODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENI=", "base64") });
+    const voice = await readFile(new URL("../fixtures/short-silence.ogg", import.meta.url));
+    db.media.set(205, { type: "audio/ogg", content: voice });
 
     const { page, errors } = await createPage(123, 390);
     await page.locator("#inbox-open").click();
@@ -1608,9 +1610,9 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     await retryVoice.waitFor();
     assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Формат файла не поддерживается/);
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
-    db.mediaFaults.set(205, 413);
+    db.mediaFaults.set(205, 502);
     await page.keyboard.press("Space");
-    await voiceMessage.getByText("Файл превышает допустимый размер.").waitFor();
+    await voiceMessage.getByText(/Backend временно недоступен/).waitFor();
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
     await page.keyboard.press("Enter");
@@ -1618,16 +1620,39 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await audio.evaluate((node) => document.activeElement === node && node.paused), true);
 
     const other = await createPage(555, 390);
-    await other.page.locator("#inbox-open").click();
-    await other.page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await other.page.locator('[data-inbox-download="204"]').waitFor();
-    db.revokeOnMediaGet.add(555);
+    const photoPath = "/api/admin/chat-messages/203/attachment";
+    const documentPath = "/api/admin/chat-messages/204/attachment";
+    // Let background media reach the mock after revocation is armed for the document.
+    let releasePhoto;
+    const photoGate = new Promise((resolve) => { releasePhoto = resolve; });
+    await other.page.route(`**${photoPath}`, async (route) => {
+      await photoGate;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await other.page.locator("#inbox-open").click();
+      const photoRequested = other.page.waitForRequest((request) => new URL(request.url()).pathname === photoPath);
+      await other.page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await other.page.locator('[data-inbox-download="204"]').waitFor();
+      await other.page.locator('[data-inbox-message="203"]')
+        .evaluate((node) => node.scrollIntoView({ block: "center" }));
+      await photoRequested;
+      db.revokeOnMediaGet.set(555, 204);
+      const photoResponse = other.page.waitForResponse((response) => new URL(response.url()).pathname === photoPath);
+      releasePhoto();
+      assert.equal((await photoResponse).status(), 200, "Background photo must keep access until document download");
+    } finally {
+      releasePhoto();
+    }
+    const documentResponse = other.page.waitForResponse((response) =>
+      new URL(response.url()).pathname === documentPath && response.request().method() === "GET");
     // A 403 closes inbox immediately; bypass Playwright actionability retries on detached DOM.
     await other.page.locator('[data-inbox-download="204"]').dispatchEvent("click");
+    assert.equal((await documentResponse).status(), 403);
     await other.page.locator("#inbox-dialog").waitFor({ state: "hidden" });
     assert.equal(await other.page.locator("#inbox-open").isVisible(), false);
-    assert.ok(db.requests.some((request) => request.path ===
-      "/api/admin/chat-messages/204/attachment" && request.actor === 555));
+    assert.ok(db.requests.some((request) =>
+      request.path === documentPath && request.method === "GET" && request.actor === 555));
     assert.deepEqual(errors, []);
     assert.deepEqual(other.errors, []);
   });
@@ -1775,6 +1800,27 @@ test("Attachment control shows keyboard focus and opens the file chooser", async
   });
 });
 
+test("A legacy document above 20 MB keeps its name and loses the download action", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    for (const [id, size] of [[203, 20_000_000], [204, 20_000_001]]) {
+      db.messages.push({
+        ...incoming(id),
+        kind: "document",
+        text: null,
+        attachment: { kind: "document", filename: id + ".pdf", size, available: true },
+      });
+    }
+    const { page, errors } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-download="203"]').waitFor();
+    await page.locator('[data-inbox-message="204"] .inbox-media-unavailable')
+      .getByText(/204\.pdf.*20\s000\s001 Б.*Недоступно по размеру/).waitFor();
+    assert.equal(await page.locator('[data-inbox-download="204"]').count(), 0);
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("Multipart upload preserves caption, file and key across 202 loss, rejects 413/415", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123, 390);
@@ -1852,10 +1898,10 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
 
     await page.locator("#inbox-file").setInputFiles({
       name: "oversize.pdf", mimeType: "application/pdf",
-      buffer: Buffer.alloc(20 * 1024 * 1024 + 1),
+      buffer: Buffer.alloc(20_000_001),
     });
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-file-status").getByText(/превышает 20 МиБ/).waitFor();
+    await page.locator("#inbox-file-status").getByText(/превышает 20 МБ/).waitFor();
     assert.equal(db.uploadByKey.size, 3);
     await page.locator("#inbox-remove-file").click();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), false);
@@ -2517,5 +2563,110 @@ test("External download cleans the fragment and exchanges once, then saves safe 
     await page.getByText(/Не удалось получить документ/).waitFor();
     assert.equal(await save.isVisible(), false);
     assert.equal(await page.getByText("Unexpected HTML").count(), 0);
+  });
+});
+
+test("Permanent size failure leaves no voice retry before or after refreshed metadata", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const id = 205;
+    const message = {
+      ...incoming(id), kind: "voice", text: null,
+      attachment: { kind: "voice", filename: "", size: null, duration: 2, available: true },
+    };
+    db.messages.push(message);
+    db.mediaFaults.set(id, 413);
+    const { page } = await createPage(123, 320);
+    const open = async () => {
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    };
+    await open();
+    const voice = page.locator(`[data-inbox-message="${id}"]`);
+    await voice.getByRole("button", { name: /Голосовое сообщение/ }).press("Enter");
+    await voice.getByText("Файл превышает допустимый размер.").waitFor();
+    assert.equal(await voice.locator(".inbox-attachment button").count(), 0);
+    assert.equal(await voice.evaluate((message) => message.matches(":focus-visible")), true);
+
+    message.attachment.available = false;
+    await page.reload();
+    await open();
+    await voice.locator(".inbox-media-unavailable").getByText(/Недоступно/).waitFor();
+    assert.equal(await voice.locator(".inbox-attachment button").count(), 0);
+    assert.equal(db.requests.filter((request) => request.path.endsWith(`/${id}/attachment`)).length, 1);
+  });
+});
+
+for (const kind of ["voice retry", "photo", "document", "document ticket", "editor"]) {
+  test(`Oversize ${kind} preserves focus when media becomes unavailable`, async () => {
+    await withBackend(async ({ db, createPage }) => {
+      const id = 205;
+      const mediaKind = kind.startsWith("document") ? "document" : kind === "photo" ? "photo" : "voice";
+      db.messages.push({
+        ...incoming(id), kind: mediaKind, text: null,
+        attachment: { kind: mediaKind, filename: "synthetic.pdf", size: null, duration: 2, available: true },
+      });
+      const { page } = await createPage(123, 320);
+      let releaseRead;
+      const holdRead = new Promise((resolve) => { releaseRead = resolve; });
+      const fault = { status: 413, json: { detail: "attachment too large" } };
+      if (kind === "document ticket") {
+        await page.evaluate(() => { Telegram.WebApp.openLink = () => {}; });
+        await page.route(`**/chat-messages/${id}/download-ticket`, (route) => route.fulfill(fault));
+      } else if (kind === "editor" || kind === "photo") {
+        await page.route(`**/chat-messages/${id}/attachment`, async (route) => {
+          await holdRead;
+          await route.fulfill(fault);
+        });
+      } else {
+        db.mediaFaults.set(id, kind === "voice retry" ? 502 : 413);
+      }
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      const article = page.locator(`[data-inbox-message="${id}"]`);
+      const editor = page.locator("#inbox-text");
+      await article.locator(".inbox-attachment button").press("Enter");
+      if (kind === "voice retry") {
+        const retry = article.getByRole("button", { name: "Повторить", exact: true });
+        await retry.waitFor();
+        assert.equal(await retry.evaluate((button) => button === document.activeElement), true);
+        db.mediaFaults.set(id, 413);
+        await page.keyboard.press("Enter");
+      } else if (kind === "editor") {
+        await editor.fill("Продолжаю писать");
+        releaseRead();
+      } else if (kind === "photo") {
+        assert.equal(await article.locator(".inbox-attachment button")
+          .evaluate((button) => button === document.activeElement), true);
+        releaseRead();
+      }
+      await article.getByText("Файл превышает допустимый размер.").waitFor();
+      assert.equal(await article.locator(".inbox-attachment button").count(), 0);
+      if (kind === "editor") {
+        assert.equal(await editor.evaluate((field) => field === document.activeElement), true);
+        assert.equal(await editor.inputValue(), "Продолжаю писать");
+      } else {
+        assert.equal(await article.evaluate((message) => message.matches(":focus-visible")), true);
+        assert.equal(await article.evaluate((message) => getComputedStyle(message).outlineWidth), "2px");
+        if (kind === "voice retry") {
+          await mkdir(screenshots, { recursive: true });
+          await page.screenshot({ path: resolve(screenshots, "voice-keyboard-permanent.png") });
+        }
+      }
+    });
+  });
+}
+
+test("An oversized document ticket gives a permanent failure without a retry prompt", async () => {
+  await withBackend(async ({ browser, createPage }) => {
+    const { page: miniApp } = await createPage();
+    const page = await browser.newPage();
+    await page.route("**/api/admin/document-download", (route) => route.fulfill({
+      status: 413, json: { detail: "attachment too large" },
+    }));
+    await page.goto(new URL("download.html#" + "M".repeat(43), miniApp.url()).href);
+    const status = page.locator("#download-status");
+    await status.getByText("Документ превышает допустимый размер.").waitFor();
+    assert.doesNotMatch(await status.innerText(), /откройте документ снова/i);
+    assert.equal(await page.locator("#download-save").isVisible(), false);
   });
 });

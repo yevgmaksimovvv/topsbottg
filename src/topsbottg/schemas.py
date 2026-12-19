@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
+from topsbottg.models import PayoutDeliveryFailure
 
 
 class AdminInvitationCreateIn(BaseModel):
@@ -57,6 +58,8 @@ class PaymentProfileRevealOut(BaseModel):
 
 class PayoutCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    require_idempotency: bool = Field(default=False, strict=True)
 
     period_start_day: int
     period_start_month: int
@@ -147,6 +150,8 @@ class RecipientOut(BaseModel):
     sent_at: datetime | None = None
     failed_at: datetime | None = None
     failure_reason: str | None = None
+    failure_code: PayoutDeliveryFailure | None = None
+    retry_not_before: datetime | None = None
     replied_at: datetime | None = None
     paid_at: datetime | None = None
     paid_by_admin_id: int | None = None

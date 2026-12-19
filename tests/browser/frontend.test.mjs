@@ -33,6 +33,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
       payment_profile_snapshot: {
         raw_payment_details: originalDetails,
       },
+      payment_snapshot_version: 1,
     },
     {
       id: 502,
@@ -440,6 +441,215 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
 }
 
 
+test("Mini App retries draft creation with the same body and key after losing the response", async () => {
+  await withPayoutFixture(async ({ page, payouts }) => {
+    const attempts = [];
+    const drafts = new Map();
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const key = request.headers()["idempotency-key"];
+      attempts.push({ key, body: request.postData() });
+      if (!drafts.has(key)) {
+        const payout = { id: 41 + drafts.size, status: "draft", ...request.postDataJSON() };
+        drafts.set(key, payout);
+        payouts.unshift(payout);
+      }
+      if (attempts.length === 1) return route.abort("connectionreset");
+      return route.fulfill({ json: drafts.get(key) });
+    });
+    const create = page.locator('[data-action="create-payout"]');
+    const before = page.locator("#message-before");
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await before.fill("Тестовая выплата за период ");
+    await create.dblclick({ delay: 140 });
+    await page.getByText("Сервер не подтвердил результат.", { exact: false }).waitFor();
+    assert.equal(attempts.length, 1);
+    assert.equal(await create.innerText(), "Повторить запрос");
+    assert.equal(await create.evaluate((button) => document.activeElement === button), true);
+    assert.equal(await before.evaluate((node) => node.readOnly), true);
+    await before.evaluate((node) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "Другой текст");
+      node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+    });
+    assert.equal(await before.inputValue(), "Тестовая выплата за период ");
+
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('[data-mobile-view="composer"]').click();
+    await create.dblclick({ delay: 140 });
+    await page.locator("#create-success").getByText(/Выплата #41 создана/).waitFor();
+    assert.equal(await page.locator("#create-success").evaluate((node) => document.activeElement === node), true);
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(attempts.length, 2);
+    assert.equal(JSON.parse(attempts[0].body).require_idempotency, true);
+    assert.match(attempts[0].key, /^[0-9a-f]{32}$/);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal(drafts.size, 1);
+
+    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).click();
+    assert.equal(attempts.length, 2);
+    await create.dblclick({ delay: 140 });
+    await page.locator("#create-success").getByText(/Выплата #42 создана/).waitFor();
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(attempts.length, 3);
+    assert.notEqual(attempts[2].key, attempts[0].key);
+    assert.equal(attempts[2].body, attempts[0].body);
+    assert.equal(drafts.size, 2);
+  });
+});
+
+test("Mini App confirms replacing an unresolved creation attempt and clears it on revoked access", async () => {
+  await withPayoutFixture(async ({ page }) => {
+    const attempts = [];
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      attempts.push({ key: request.headers()["idempotency-key"], body: request.postDataJSON() });
+      if (attempts.length < 3) return route.fulfill({ status: 503, json: { detail: "Synthetic outage" } });
+      return route.fulfill({ status: 403, json: { detail: "admin only" } });
+    });
+
+    const create = page.locator('[data-action="create-payout"]');
+    const next = page.getByRole("button", { name: "Начать новую выплату" });
+    const dialog = page.getByRole("dialog", { name: "Начать новую выплату?" });
+    const before = page.locator("#message-before");
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await before.fill("Исходный тестовый текст ");
+    await create.click();
+    await next.click();
+    await dialog.getByRole("button", { name: "Отмена" }).click();
+    await next.waitFor();
+    await page.waitForFunction(() => document.activeElement?.dataset.action === "new-payout-intent");
+    assert.equal(await create.innerText(), "Повторить запрос");
+    await next.click();
+    // An earlier native close can arrive after this confirmation has reopened.
+    await dialog.dispatchEvent("close");
+    await dialog.getByRole("button", { name: "Начать новую", exact: true }).click();
+    await next.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.id === "period-start");
+    assert.equal(attempts.length, 1);
+
+    await before.fill("Новый тестовый текст ");
+    await create.click();
+    await next.waitFor();
+    assert.notEqual(attempts[1].key, attempts[0].key);
+    assert.equal(attempts[1].body.message_before_period, "Новый тестовый текст ");
+    await create.click();
+    await page.locator("#auth-banner").waitFor();
+    assert.deepEqual(attempts[2], attempts[1]);
+    assert.equal(await before.inputValue(), "");
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(await next.isVisible(), false);
+  });
+});
+
+test("Mini App keeps the original create intent when the API rejects the compatibility flag", async () => {
+  await withPayoutFixture(async ({ page }) => {
+    const attempts = [];
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const body = request.postDataJSON();
+      attempts.push({ key: request.headers()["idempotency-key"], body });
+      if (attempts.length === 2) return route.abort("connectionreset");
+      assert.equal(body.require_idempotency, true);
+      return route.fulfill({ status: 422, json: {
+        detail: [{ type: "extra_forbidden", loc: ["body", "require_idempotency"] }],
+      } });
+    });
+    const create = page.locator('[data-action="create-payout"]');
+    const history = page.getByRole("button", { name: "Проверить историю выплат" });
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await create.click();
+    await history.waitFor();
+    const disconnect = page.waitForEvent("requestfailed", (request) =>
+      request.method() === "POST" && request.url().endsWith("/api/admin/payouts"),
+    );
+    await create.click();
+    await disconnect;
+    await history.waitFor();
+    await create.click();
+    await history.waitFor();
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.deepEqual(attempts[2], attempts[0]);
+    await history.press("Enter");
+    await page.locator('[data-screen="payouts"]').waitFor();
+    assert.equal(await page.locator('[data-mobile-view="payouts"]').evaluate((node) => document.activeElement === node), true);
+    await page.locator('[data-mobile-view="composer"]').click();
+    await history.waitFor();
+    assert.equal(await page.locator("#period-start").evaluate((field) => field.readOnly), true);
+  });
+});
+
+test("Mini App keeps user-moved focus and suppresses repeated Enter during creation", async () => {
+  await withPayoutFixture(async ({ page, delayNextRequest, requestLog, openPayoutUsers }) => {
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    const create = page.locator('[data-action="create-payout"]');
+    const attempts = () => requestLog.filter(({ path, method }) =>
+      path === "/api/admin/payouts" && method === "POST").length;
+    await create.focus();
+    await page.keyboard.down("Enter");
+    await page.locator("#create-success").waitFor();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    assert.equal(attempts(), 1);
+    assert.equal(await page.locator("#create-success").evaluate((node) => document.activeElement === node), true);
+
+    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).press("Enter");
+    assert.equal(await page.locator("#period-start").evaluate((node) => document.activeElement === node), true);
+    const delayed = delayNextRequest("/api/admin/payouts");
+    try {
+      await create.focus();
+      await page.keyboard.down("Enter");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("aria-disabled") === "true");
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await page.keyboard.press("Shift+Tab");
+      const preview = page.locator('[data-action="toggle-preview"]');
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      delayed.release();
+      await page.locator("#create-success").waitFor();
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      assert.equal(attempts(), 2);
+    } finally {
+      delayed.release();
+    }
+
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="composer"]').click();
+    const selection = page.locator('#create-success [data-action="go-selection"]');
+    const delayedSelection = delayNextRequest("/api/admin/payouts/41");
+    const selectionRequested = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/payouts/41",
+    );
+    try {
+      await selection.press("Enter");
+      await selectionRequested;
+      const preview = page.locator('[data-action="toggle-preview"]');
+      await page.keyboard.press("Shift+Tab");
+      await preview.focus();
+      delayedSelection.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.selectedPayoutDetail?.payout?.id === 41 && !state.loading.recipients;
+      });
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      assert.equal(await page.locator('[data-screen="composer"]').isVisible(), true);
+      await selection.press("Enter");
+      const usersTab = page.locator('[data-mobile-view="users"]');
+      assert.equal(await usersTab.evaluate((node) => document.activeElement === node), true);
+    } finally {
+      delayedSelection.release();
+    }
+  });
+});
+
 test("Mini App editor and creation", async () => {
   await withPayoutFixture(async ({ page, requestLog }) => {
     await page.setViewportSize({ width: 390, height: 844 });
@@ -561,13 +771,14 @@ test("Mini App editor and creation", async () => {
           path === "/api/admin/payouts/39/recipients") &&
         method === "GET",
     ).length;
-    await page.locator('[data-action="go-selection"]').click();
+    await page.locator('[data-action="go-selection"]').press("Enter");
     await page.waitForFunction(
       () =>
         document.querySelector(".nav-button.active")?.dataset.mobileView ===
         "users",
     );
 
+    assert.equal(await page.locator('[data-mobile-view="users"]').evaluate((node) => document.activeElement === node), true);
     assert.equal(
       await page
         .locator('#create-success [data-action="go-selection"]')
@@ -897,6 +1108,29 @@ test("Mini App responsive lists and recipient details", async () => {
     assert.equal(await clipboard(), "+79110073893");
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
 
+    const verifySnapshot = page.getByRole("button", { name: "Сверить реквизиты" });
+    const checkMessage = page.locator("#snapshot-check-501");
+    await verifySnapshot.click();
+    await checkMessage.getByText("Версия совпала на момент сверки.", { exact: false }).waitFor();
+
+    const unavailableSnapshot = delayNextRequest("/api/admin/payouts/38/recipients");
+    unavailableSnapshot.release({ status: 503, detail: "Recipient refresh unavailable" });
+    await verifySnapshot.click();
+    await checkMessage.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
+
+    const replacementDetails = "Банк Пример · +79000000011";
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+      recipient.id === 501 ? {
+        ...recipient,
+        payment_snapshot_version: 2,
+        payment_profile_snapshot: { raw_payment_details: replacementDetails },
+      } : recipient,
+    ));
+    await verifySnapshot.click();
+    await checkMessage.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
+    assert.equal(await cardDetails.textContent(), replacementDetails);
+    assert.equal(await clipboard(), "+79110073893");
+
     const notifySnapshotChange = () => {
       assert.ok(eventStream() && !eventStream().destroyed, "SSE fixture is connected");
       eventStream().write('event: payout_recipients_changed\ndata: {"payout_id":38}\n\n');
@@ -920,7 +1154,7 @@ test("Mini App responsive lists and recipient details", async () => {
       await copyPhone.click();
       await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
       assert.equal(await clipboard(), "+79110073893");
-      assert.equal(await cardDetails.textContent(), originalDetails);
+      assert.equal(await cardDetails.textContent(), replacementDetails);
     } finally {
       pendingSnapshot.release();
     }
@@ -1131,7 +1365,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.locator('[data-action="mark-paid"]').click();
     assert.equal(
       await page.locator("#dialog-title").innerText(),
-      "Подтвердить выплату?",
+      "Отметить выполненный перевод?",
     );
     assert.match(
       await page.locator("#dialog-content").innerText(),
@@ -1743,6 +1977,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(() => document.querySelector('[data-recipient-row="501"] .field-error')?.textContent.includes("Реквизиты изменились"));
     assert.equal(await page.locator('[data-recipient-row="501"] .badge').innerText(), "Готов к оплате");
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Updated details/);
+    assert.match(await page.locator('[data-recipient-row="501"] .field-error').innerText(), /Сверьте уже выполненный перевод.*Не переводите повторно/);
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Реквизиты обновлены/);
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
     assert.equal(markPaidCalls(), 5);
