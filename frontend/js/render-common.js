@@ -23,6 +23,8 @@ export function renderPayoutsInto(id = "payouts-list") {
         : list.length
           ? ""
           : "Выплат пока нет.";
+  const active = document.activeElement;
+  const focusedButton = root.contains(active) ? active : null;
   root.innerHTML = list
     .map(
       (p) =>
@@ -31,19 +33,77 @@ export function renderPayoutsInto(id = "payouts-list") {
     .join("") + (state.payoutsHasMore
       ? '<button type="button" class="button button-quiet" data-action="load-more-payouts">Загрузить ещё выплаты</button>'
       : "");
+  if (focusedButton) {
+    const selector = focusedButton.dataset.payoutId
+      ? `[data-payout-id="${Number(focusedButton.dataset.payoutId)}"]`
+      : '[data-action="load-more-payouts"]';
+    const target = root.querySelector(selector) || document.querySelector('[data-mobile-view="payouts"]');
+    target?.focus({ preventScroll: true });
+  }
 }
 export function renderPayouts() {
   renderPayoutsInto();
 }
+export function historyPayoutAction(status) {
+  switch (status) {
+    case "draft":
+      return {
+        label: "Скрыть черновик",
+        effect: "Черновик будет скрыт из истории. Открыть его снова и продолжить подготовку не получится.",
+      };
+    case "sent":
+    case "partially_failed":
+      return {
+        label: "Отменить и скрыть",
+        cancelLabel: "Назад",
+        effect: "Выплата будет отменена и скрыта из истории. Продолжить её или дорассылать сообщения не получится.",
+      };
+    case "completed":
+    case "cancelled":
+      return {
+        label: "Скрыть из истории",
+        effect: "Выплата будет скрыта из истории. Её статус останется прежним.",
+      };
+    default:
+      return null;
+  }
+}
+
 export function renderCurrentPayout() {
   const p = state.selectedPayoutDetail?.payout;
   const label = p ? `\u0422\u0435\u043a\u0443\u0449\u0430\u044f: #${state.selectedPayoutId} \u00b7 ${payoutPeriodLabel(p)} \u00b7 ${nameFor(PAYOUT_WORKFLOW_LABELS, p.workflow_state)} \u00b7 ${payoutProgress(p)}` : "";
   const history = $("history-current-context");
   if (history) {
-    history.classList.toggle("hidden", !p || !state.selectedPayoutId);
-    history.innerHTML = p && state.selectedPayoutId
-      ? `<span>${escapeHtml(label)}</span><div class="history-payout-actions"><button type="button" class="button button-quiet" data-action="clear-payout">Снять выбор</button><button type="button" class="button button-quiet" data-action="delete-payout" ${p.status === "sending" ? 'disabled title="Дождитесь завершения рассылки"' : ""}>Удалить выплату</button></div>`
-      : "";
+    if (!p || !state.selectedPayoutId) {
+      const hadFocus = history.contains(document.activeElement);
+      history.classList.add("hidden");
+      history.replaceChildren();
+      delete history.dataset.payoutContext;
+      if (hadFocus) document.querySelector('[data-mobile-view="payouts"]')?.focus();
+    } else {
+      history.classList.remove("hidden");
+      const contextKey = `${Number(p.id)}:${p.status}`;
+      if (history.dataset.payoutContext !== contextKey) {
+        const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);
+        const action = historyPayoutAction(p.status);
+        history.dataset.payoutContext = contextKey;
+        history.innerHTML = `
+          <span></span>
+          <div class="history-payout-actions">
+            <button type="button" class="button button-quiet" data-action="clear-payout">Снять выбор</button>
+            <details class="history-payout-menu" data-payout-history-menu="${Number(p.id)}">
+              <summary class="button button-quiet" aria-label="Ещё действия">Ещё</summary>
+              <div class="history-payout-menu-content">
+                ${action
+                  ? `<button type="button" class="button button-quiet" data-action="delete-payout">${action.label}</button>`
+                  : "<span>Дождитесь завершения рассылки.</span>"}
+              </div>
+            </details>
+          </div>`;
+        if (menuHadFocus) history.querySelector("summary").focus();
+      }
+      history.firstElementChild.textContent = label;
+    }
   }
   for (const id of ["selection-payout-context", "recipients-context"]) {
     const el = $(id);
