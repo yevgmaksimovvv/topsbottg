@@ -224,6 +224,18 @@ async def test_add_recipients_rejected_after_payout_sent(client, session_factory
         assert await session.scalar(select(PayoutRecipient.id).where(PayoutRecipient.payout_id == payout_id)) is None
 
 
+def test_hide_payout_openapi_requires_expected_status(app):
+    document = app.openapi()
+    parameters = document["paths"]["/api/admin/payouts/{payout_id}"]["delete"]["parameters"]
+    expected_status = next(parameter for parameter in parameters if parameter["name"] == "expected_status")
+    assert expected_status["in"] == "query"
+    assert expected_status["required"] is True
+    assert expected_status["schema"]["$ref"] == "#/components/schemas/PayoutStatus"
+    status_schema = document["components"]["schemas"]["PayoutStatus"]
+    assert status_schema["type"] == "string"
+    assert set(status_schema["enum"]) == {status.value for status in PayoutStatus}
+
+
 @pytest.mark.parametrize(
     ("reviewed", "current", "result", "conflict"),
     [
