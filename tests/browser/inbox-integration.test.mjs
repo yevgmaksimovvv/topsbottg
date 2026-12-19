@@ -732,22 +732,40 @@ test("More than 50 unread messages require continuous actual viewing; other admi
     assert.equal(unreadFor(123, 11), 120,
       "Loading a page is not equivalent to viewing its messages");
 
+    const readPath = "/api/admin/conversations/11/read";
     const firstRead = a.waitForResponse((response) =>
-      new URL(response.url()).pathname === "/api/admin/conversations/11/read" && response.ok());
+      new URL(response.url()).pathname === readPath && response.ok());
     await a.locator("#inbox-history [data-inbox-message='1']").scrollIntoViewIfNeeded();
     await a.waitForFunction(() => document.querySelector("#inbox-history").scrollTop < 60);
-    await firstRead;
-    assert.ok(unreadFor(123, 11) > 0, "Reading only the first page must leave later messages unread");
+    const { unread_count: partialUnread, last_read_message_id: partialMarker } = await (await firstRead).json();
+    assert.ok(partialUnread > 0 && partialUnread < 120,
+      "Reading only the first page must leave later messages unread");
+    await a.locator(`.inbox-unread-divider + [data-inbox-message="${partialMarker + 1}"]`)
+      .waitFor({ state: "attached" });
     assert.equal(unreadFor(555, 11), 120);
 
+    await a.clock.install();
+    await a.evaluate((path) => {
+      const fetch = window.fetch;
+      window.__jumpReadAttempts = [];
+      window.fetch = (url, options) => {
+        if (url === path && options?.method === "POST") {
+          window.__jumpReadAttempts.push(JSON.parse(options.body).last_read_message_id);
+        }
+        return fetch(url, options);
+      };
+    }, readPath);
     await a.locator("#inbox-history [data-inbox-message='120']").scrollIntoViewIfNeeded();
     await a.waitForFunction(() => {
       const history = document.querySelector("#inbox-history");
       return history.scrollHeight - history.clientHeight - history.scrollTop < 20;
     });
     await a.locator("#inbox-history").dispatchEvent("scroll");
-    assert.ok(unreadFor(123, 11) > 0,
+    // Observe client calls through a virtual second of deferred scroll work before viewing the middle.
+    await a.clock.runFor(1000);
+    assert.deepEqual(await a.evaluate(() => window.__jumpReadAttempts), [],
       "Jumping to the newest message cannot skip the unviewed middle");
+    assert.equal(unreadFor(123, 11), partialUnread);
     assert.equal(unreadFor(555, 11), 120);
 
     await a.evaluate(async () => {
