@@ -498,10 +498,10 @@ function bindEvents() {
           const retryCount = recipient.delivery_retry_count;
           const selectionRevision = state.payoutSelectionRevision;
           showConfirmation({
-            title: "Повторить доставку выплаты?",
+            title: "Повторить отправку уведомления в Telegram?",
             content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}\nПолучатель: ${recipient.full_name || "Пользователь"} · #${recipient.user_id}`,
-            confirmLabel: "Повторить отправку",
-            pendingMessage: "Проверяем доставку…",
+            confirmLabel: "Повторить отправку уведомления",
+            pendingMessage: "Проверяем отправку уведомления…",
             focusFallback: `[data-expand-recipient="${id}"]`,
             onConfirm: () => retryRecipient(payoutId, id, retryCount, selectionRevision),
           });

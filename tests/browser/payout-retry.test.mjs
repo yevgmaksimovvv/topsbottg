@@ -88,7 +88,7 @@ for (const width of [320, 390, 768, 1280]) {
         await targetRow.scrollIntoViewIfNeeded();
         await capture(baseline ? "before" : "after");
         if (baseline) return;
-        const retry = targetRow.getByRole("button", { name: "Повторить отправку" });
+        const retry = targetRow.getByRole("button", { name: "Повторить отправку уведомления", exact: true });
         assert.equal(await page.locator('[data-action="retry-recipient"]').count(), 1);
         assert.match(await page.locator('[data-recipient-row="502"]').innerText(), /Проверьте Telegram/);
         assert.match(await page.locator('[data-recipient-row="503"]').innerText(), /Повтор возможен/);
@@ -97,6 +97,22 @@ for (const width of [320, 390, 768, 1280]) {
         await retry.click();
         const dialog = page.getByRole("dialog");
         await dialog.waitFor();
+        await dialog.getByRole("heading", {
+          name: "Повторить отправку уведомления в Telegram?",
+          exact: true,
+        }).waitFor();
+        const confirm = dialog.getByRole("button", { name: "Повторить отправку уведомления", exact: true });
+        await confirm.waitFor();
+        const buttonsFit = await dialog.evaluate((node) => {
+          const bounds = node.getBoundingClientRect();
+          return node.scrollWidth <= node.clientWidth && [...node.querySelectorAll(".dialog-actions button")]
+            .every((button) => {
+              const box = button.getBoundingClientRect();
+              return box.left >= bounds.left && box.right <= bounds.right &&
+                button.scrollWidth <= button.clientWidth;
+            });
+        });
+        assert.equal(buttonsFit, true);
         assert.match(await dialog.innerText(), /Анна Тестовая · #51/);
         assert.match(await dialog.innerText(), /Выплата #72 · 01.03–14.03/);
         await capture("confirm");
@@ -117,7 +133,6 @@ for (const width of [320, 390, 768, 1280]) {
         } else {
           await retry.click();
         }
-        const confirm = dialog.getByRole("button", { name: "Повторить отправку" });
         try {
           await confirm.evaluate((button) => { button.click(); button.click(); });
           await started.promise;
@@ -138,7 +153,7 @@ for (const width of [320, 390, 768, 1280]) {
           await capture("reconciled");
           if (width === 390 && theme === "dark") {
             const waitingRow = page.locator('[data-recipient-row="503"]');
-            const retryAfterPause = waitingRow.getByRole("button", { name: "Повторить отправку" });
+            const retryAfterPause = waitingRow.getByRole("button", { name: "Повторить отправку уведомления", exact: true });
             assert.equal(await retryAfterPause.count(), 0);
             await page.clock.fastForward(61_000);
             await retryAfterPause.waitFor();

@@ -135,7 +135,7 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
       ${deliveryDetails(recipient, payoutIsFinal)}${paidNote}${noSnapshot}
       ${Number.isSafeInteger(recipient.delivery_retry_count) && (recipient.status === "failed" || recipient.delivery_retry_count > 0) ? `<p>Повторов доставки: ${recipient.delivery_retry_count}</p>` : ""}
       <div class="recipient-actions">
-        ${retryAvailable ? `<button type="button" class="button button-quiet" data-action="retry-recipient" data-recipient-id="${id}" ${state.loading.retryRecipient || state.loading.recipients || state.recipientsLoadError ? "disabled" : ""}>Повторить отправку</button>` : ""}
+        ${retryAvailable ? `<button type="button" class="button button-quiet" data-action="retry-recipient" data-recipient-id="${id}" ${state.loading.retryRecipient || state.loading.recipients || state.recipientsLoadError ? "disabled" : ""}>Повторить отправку уведомления</button>` : ""}
         ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}" aria-disabled="${state.loading.copyRecipientPhone}">Копировать телефон</button>` : ""}
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
       </div>
