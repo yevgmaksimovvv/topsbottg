@@ -65,11 +65,14 @@ export function renderCurrentPayout() {
   const label = p ? `\u0422\u0435\u043a\u0443\u0449\u0430\u044f: #${state.selectedPayoutId} \u00b7 ${payoutPeriodLabel(p)} \u00b7 ${nameFor(PAYOUT_WORKFLOW_LABELS, p.workflow_state)} \u00b7 ${payoutProgress(p)}` : "";
   const history = $("history-current-context");
   if (history) {
-    history.classList.toggle("hidden", !p || !state.selectedPayoutId);
     if (!p || !state.selectedPayoutId) {
+      const hadFocus = history.contains(document.activeElement);
+      history.classList.add("hidden");
       history.replaceChildren();
       delete history.dataset.payoutContext;
+      if (hadFocus) document.querySelector('[data-mobile-view="payouts"]')?.focus();
     } else {
+      history.classList.remove("hidden");
       const contextKey = `${Number(p.id)}:${p.status}`;
       if (history.dataset.payoutContext !== contextKey) {
         const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);

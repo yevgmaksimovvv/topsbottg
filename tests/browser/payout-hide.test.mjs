@@ -45,7 +45,10 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
         deletes.push(searchParams.get("expected_status"));
         return respond(route);
       }
-      if (pathname === "/api/admin/payouts/72" && holdDetails) await holdDetails;
+      if (pathname === "/api/admin/payouts/72") {
+        if (holdDetails) await holdDetails;
+        if (hidden) return route.fulfill({ status: 404, json: { detail: "payout not found" } });
+      }
       const responses = {
         "/api/admin/me": { telegram_user_id: 123, role: "owner", is_admin: true },
         "/api/admin/events-token": { expires_in: 300 },
@@ -92,6 +95,7 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
     };
     await scenario({
       page, row, more, dialog, back, close, confirm, open, delayDelete, deletes, currentPayout,
+      markHidden: () => { hidden = true; },
       holdPayoutDetails: () => {
         const { promise, resolve } = Promise.withResolvers();
         holdDetails = promise;
@@ -237,5 +241,53 @@ test("status conflict unlocks the dialog during SSE refresh and requires a fresh
     await (await retried)(204);
     await row.waitFor({ state: "hidden" });
     assert.deepEqual(deletes, ["sent", "completed"]);
+  });
+});
+
+for (const moveFocus of [false, true]) {
+  const target = moveFocus ? "the editor" : "the history tab";
+  test(`late 404 after a lost DELETE response leaves focus on ${target}`, async () => {
+    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails }) => {
+      await open();
+      const started = delayDelete();
+      await confirm.click();
+      const releaseDelete = await started;
+      const releaseDetails = holdPayoutDetails();
+      const detailRequested = page.waitForRequest((request) =>
+        new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
+      try {
+        markHidden();
+        await releaseDelete();
+        await detailRequested;
+        await dialog.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
+        if (moveFocus) {
+          await page.locator('[data-mobile-view="composer"]').click();
+          await page.locator("#message-before").focus();
+        }
+      } finally {
+        releaseDetails();
+      }
+      await more.waitFor({ state: "detached" });
+      await row.waitFor({ state: "detached" });
+      const expected = moveFocus ? "#message-before" : '[data-mobile-view="payouts"]';
+      assert.equal(await page.locator(expected).evaluate((element) => element === document.activeElement), true);
+      assert.deepEqual(deletes, ["sent"]);
+      await mkdir(evidence, { recursive: true });
+      await page.screenshot({ path: resolve(evidence, `payout-hide-late-404-${moveFocus ? "editor" : "history"}.png`) });
+    });
+  });
+}
+
+test("clearing the selected payout returns focus to history", async () => {
+  await withHistory({}, async ({ page, row, more, deletes }) => {
+    await more.waitFor();
+    const clear = page.getByRole("button", { name: "Снять выбор", exact: true });
+    await clear.focus();
+    await clear.press("Enter");
+    await more.waitFor({ state: "detached" });
+    assert.equal(await page.locator('[data-mobile-view="payouts"]').evaluate((element) => element === document.activeElement), true);
+    assert.equal(await row.isVisible(), true);
+    assert.deepEqual(deletes, []);
   });
 });
