@@ -674,15 +674,19 @@ export function handleAdminEvent(type, payload = {}) {
   }
 }
 
+function showAdminEventsWarning() {
+  // Leave the active message on its own timer. A later retry can report an ongoing outage.
+  if (adminEventsWarningShown || state.notification) return;
+  adminEventsWarningShown = true;
+  setToast("Realtime обновление временно недоступно.", "warning");
+  renderApp();
+}
+
 function handleAdminEventsError(source, openedAt) {
   if (source !== adminEventsSource) return;
   if (openedAt && Date.now() - openedAt > 15000) adminEventsReconnectAttempts = 0;
   stopAdminEvents({ resetRecovery: false });
-  if (!adminEventsWarningShown) {
-    adminEventsWarningShown = true;
-    setToast("Realtime обновление временно недоступно.", "warning");
-    renderApp();
-  }
+  showAdminEventsWarning();
   scheduleAdminEventsRetry();
 }
 
@@ -747,11 +751,7 @@ export async function startAdminEvents(retryTokenRefresh = false) {
         return null;
       }
       stopAdminEvents({ resetRecovery: false });
-      if (retryTokenRefresh && !adminEventsWarningShown) {
-        adminEventsWarningShown = true;
-        setToast("Realtime обновление временно недоступно.", "warning");
-        renderApp();
-      }
+      if (retryTokenRefresh) showAdminEventsWarning();
       scheduleAdminEventsRetry();
       return null;
     } finally {

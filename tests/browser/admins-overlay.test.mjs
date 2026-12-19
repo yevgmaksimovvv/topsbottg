@@ -12,7 +12,7 @@ const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend
 const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 
-async function browserFixture(role, run) {
+async function browserFixture(role, run, { controlledEvents = false } = {}) {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
     const file = resolve(root, path.replace(/^\/miniapp\/?/, "") || "index.html");
@@ -49,7 +49,19 @@ async function browserFixture(role, run) {
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await installResponseCheckpoints(page);
-    await page.addInitScript((role) => {
+    await page.addInitScript((controlledEvents) => {
+      if (controlledEvents) {
+        window.__adminEventSources = [];
+        window.EventSource = class extends EventTarget {
+          static CLOSED = 2;
+          readyState = 1;
+          constructor() {
+            super();
+            window.__adminEventSources.push(this);
+          }
+          close() { this.readyState = EventSource.CLOSED; }
+        };
+      }
       const callbacks = {};
       const backHandlers = new Set();
       window.Telegram = {
@@ -72,7 +84,7 @@ async function browserFixture(role, run) {
           },
         },
       };
-    }, role);
+    }, controlledEvents);
     await page.route("https://telegram.org/**", (route) => route.abort());
     await page.route("**/api/**", async (route) => {
       const req = route.request();
@@ -565,3 +577,57 @@ for (const endpoint of ["admin-directory", "admin-invitations", "admin-candidate
     });
   });
 }
+
+test("SSE failures leave the permissions warning visible until its normal dismissal", async () => {
+  await browserFixture("owner", async ({ page }) => {
+    await page.waitForFunction(() => window.__adminEventSources.at(-1)?.onerror);
+    await page.evaluate(() => window.__adminEventSources[0].dispatchEvent(new Event("open")));
+    await page.clock.install();
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route(/\/api\/admin\/admin-candidates(?:\?|$)/, async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({ status: 403, json: { detail: "owner only" } });
+    });
+    try {
+      await page.locator("#admins-open").click();
+      await page.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+      await page.locator("#admins-search-input").fill("Анна");
+      await started.promise;
+      await page.locator("#admins-close").click();
+    } finally {
+      held.resolve();
+    }
+    const toast = page.locator("#toast");
+    const denied = /Управление правами недоступно/;
+    await toast.getByText(denied).waitFor();
+    assert.equal(await page.locator("#admins-members .admins-member").count(), 0);
+
+    await page.route("**/api/admin/events-token", (route) => route.fulfill({
+      status: 503,
+      json: {},
+      headers: { "x-test-checkpoint": "failed-events-token" },
+    }), { times: 1 });
+    await page.evaluate(() => window.__adminEventSources[0].onerror());
+    assert.match(await toast.innerText(), denied, "Stream failure must preserve the access warning");
+
+    await page.clock.runFor(500);
+    await waitForResponseCheckpoint(page, "failed-events-token");
+    assert.match(await toast.innerText(), denied, "Token retry failure must preserve the access warning");
+
+    await page.clock.runFor(5000);
+    await toast.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.__adminEventSources[1]?.onerror);
+    await page.evaluate(() => window.__adminEventSources[1].onerror());
+    await toast.getByText(/Realtime обновление временно недоступно/).waitFor();
+
+    await page.route(/\/api\/admin\/payouts$/, (route) =>
+      route.fulfill({ status: 403, json: { detail: "admin only" } }), { times: 1 });
+    await page.evaluate(async () => {
+      const { api } = await import("/miniapp/js/api.js");
+      await api("/admin/payouts").catch(() => {});
+    });
+    await toast.getByText(/Недостаточно прав администратора/).waitFor();
+  }, { controlledEvents: true });
+});
