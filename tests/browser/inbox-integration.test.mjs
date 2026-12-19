@@ -2834,6 +2834,9 @@ test("Photo close has its own two-color keyboard focus indicator", async () => {
       return [node.matches(":focus-visible"), style.outline, style.boxShadow];
     });
     assert.deepEqual(indicator, [true, "rgb(255, 255, 255) solid 2px", "rgb(0, 0, 0) 0px 0px 0px 4px"]);
+    const bounds = await close.boundingBox();
+    const modal = await page.locator("#inbox-photo-viewer").boundingBox();
+    assert.ok(bounds.y + bounds.height + 4 <= modal.y + modal.height, "The ring must fit even around a 1px photo");
     await mkdir(screenshots, { recursive: true });
     await page.screenshot({ path: resolve(screenshots, "inbox-photo-close-focus-390.png") });
     await page.keyboard.press("Enter");

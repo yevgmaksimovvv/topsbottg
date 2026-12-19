@@ -1848,6 +1848,7 @@ textarea::placeholder {
   margin: auto;
   padding: 12px;
   width: min(96vw, 960px);
+  min-height: 60px;
   max-height: 94dvh;
   border: 0;
   border-radius: 12px;
