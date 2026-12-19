@@ -20,6 +20,7 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
     const deletes = [];
     let hidden = false;
     const currentPayout = { ...payout };
+    const otherPayout = { ...payout, id: 73, period_label: "15.03–31.03" };
     let holdDetails;
     let respond;
     page.on("pageerror", (error) => errors.push(error.message));
@@ -55,7 +56,7 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
         "/api/admin/study-groups": [],
         "/api/admin/users": { items: [], offset: 0, has_more: false },
         "/api/admin/conversations/summary": { unread_count: 0 },
-        "/api/admin/payouts": hidden ? [] : [currentPayout],
+        "/api/admin/payouts": hidden ? [otherPayout] : [currentPayout, otherPayout],
         "/api/admin/payouts/72": { payout: currentPayout, recipients: [] },
       };
       assert.ok(Object.hasOwn(responses, pathname), `Unexpected API route: ${pathname}`);
@@ -94,7 +95,7 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
       return entered.promise;
     };
     await scenario({
-      page, row, more, dialog, back, close, confirm, open, delayDelete, deletes, currentPayout,
+      page, row, more, dialog, back, close, confirm, open, delayDelete, deletes, currentPayout, otherPayout,
       markHidden: () => { hidden = true; },
       holdPayoutDetails: () => {
         const { promise, resolve } = Promise.withResolvers();
@@ -289,5 +290,46 @@ test("clearing the selected payout returns focus to history", async () => {
     assert.equal(await page.locator('[data-mobile-view="payouts"]').evaluate((element) => element === document.activeElement), true);
     assert.equal(await row.isVisible(), true);
     assert.deepEqual(deletes, []);
+  });
+});
+
+test("Tab focus on a neighboring payout survives background renders and a late 404", async () => {
+  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails, otherPayout }) => {
+    await open();
+    const started = delayDelete();
+    await confirm.click();
+    const releaseDelete = await started;
+    const releaseDetails = holdPayoutDetails();
+    const detailRequested = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
+    const neighbor = page.locator('button[data-payout-id="73"]');
+    const assertNeighborFocused = async () => {
+      assert.equal(await neighbor.evaluate((node) => node === document.activeElement), true);
+    };
+    const refreshNeighbor = async (period) => {
+      otherPayout.period_label = period;
+      await page.evaluate(() => {
+        window.testEvents.dispatchEvent(new MessageEvent("payouts_changed", { data: "{}" }));
+      });
+      await neighbor.getByText(`#73 · ${period}`, { exact: true }).waitFor();
+      await assertNeighborFocused();
+    };
+    try {
+      markHidden();
+      await releaseDelete();
+      await detailRequested;
+      await dialog.waitFor({ state: "hidden" });
+      await row.waitFor({ state: "detached" });
+      await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
+      await page.keyboard.press("Tab");
+      await assertNeighborFocused();
+      await refreshNeighbor("16.03–31.03");
+    } finally {
+      releaseDetails();
+    }
+    await more.waitFor({ state: "detached" });
+    await assertNeighborFocused();
+    await refreshNeighbor("17.03–31.03");
+    assert.deepEqual(deletes, ["sent"]);
   });
 });

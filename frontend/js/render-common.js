@@ -23,6 +23,8 @@ export function renderPayoutsInto(id = "payouts-list") {
         : list.length
           ? ""
           : "Выплат пока нет.";
+  const active = document.activeElement;
+  const focusedButton = root.contains(active) ? active : null;
   root.innerHTML = list
     .map(
       (p) =>
@@ -31,6 +33,13 @@ export function renderPayoutsInto(id = "payouts-list") {
     .join("") + (state.payoutsHasMore
       ? '<button type="button" class="button button-quiet" data-action="load-more-payouts">Загрузить ещё выплаты</button>'
       : "");
+  if (focusedButton) {
+    const selector = focusedButton.dataset.payoutId
+      ? `[data-payout-id="${Number(focusedButton.dataset.payoutId)}"]`
+      : '[data-action="load-more-payouts"]';
+    const target = root.querySelector(selector) || document.querySelector('[data-mobile-view="payouts"]');
+    target?.focus({ preventScroll: true });
+  }
 }
 export function renderPayouts() {
   renderPayoutsInto();
