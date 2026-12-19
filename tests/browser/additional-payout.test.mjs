@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { extname, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 
 const root = fileURLToPath(new URL("../../frontend", import.meta.url));
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
@@ -12,6 +12,11 @@ const payout = (id, status) => ({
   id, status, workflow_state: status, period_label: "01.03–14.03",
 });
 const user = (id) => ({ id, full_name: `Участник ${id}`, telegram_id: 80000 + id });
+const longGroup = { id: 8, code: "Учебная группа с очень длинным названием для проверки ширины поля" };
+const selectionUsers = Array.from({ length: 122 }, (_, index) => ({
+  ...user(index + 1),
+  study_group: longGroup,
+}));
 const recipient = (id, status) => ({
   id: 100 + id, user_id: id, full_name: user(id).full_name, status,
   payment_snapshot_version: status === "payment_received" ? 3 : 0,
@@ -30,7 +35,7 @@ function barrier() {
   };
 }
 
-async function withApp(theme, scenario) {
+async function withApp(theme, scenario, { layout = false } = {}) {
   const fixtures = new Map([
     [71, {
       payout: payout(71, "partially_failed"),
@@ -38,6 +43,14 @@ async function withApp(theme, scenario) {
     }],
     [72, { payout: payout(72, "sent"), recipients: [] }],
   ]);
+  if (layout) {
+    Object.assign(fixtures.get(71).payout, {
+      workflow_state: "delivery_errors",
+      paid_recipient_count: 1,
+      recipient_count: 3,
+    });
+    fixtures.set(73, { payout: payout(73, "draft"), recipients: [] });
+  }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const file = resolve(root, url.pathname.replace(/^\/miniapp\/?/, "") || "index.html");
@@ -49,10 +62,15 @@ async function withApp(theme, scenario) {
       res.writeHead(404).end();
     }
   });
-  const browser = await chromium.launch();
+  const engine = layout && process.env.BROWSER_SELECTION_ENGINE === "webkit" ? webkit : chromium;
+  const browser = await engine.launch();
   try {
     await new Promise((done) => server.listen(0, "127.0.0.1", done));
-    const page = await browser.newPage({ viewport: { width: 320, height: 740 } });
+    const page = await browser.newPage({
+      viewport: { width: 320, height: 740 },
+      isMobile: layout,
+      hasTouch: layout,
+    });
     page.setDefaultTimeout(5000);
     const errors = [];
     const unexpected = [];
@@ -61,9 +79,13 @@ async function withApp(theme, scenario) {
     let nextSend;
     let nextDetail;
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.addInitScript((colorScheme) => {
+    await page.addInitScript(({ colorScheme, layout }) => {
       window.Telegram = {
-        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {}, onEvent() {} },
+        WebApp: {
+          initData: "test-admin", colorScheme, themeParams: {},
+          safeAreaInset: { bottom: layout ? 24 : 0 },
+          ready() {}, expand() {}, onEvent() {},
+        },
       };
       window.EventSource = class extends EventTarget {
         static CLOSED = 2;
@@ -71,14 +93,14 @@ async function withApp(theme, scenario) {
         constructor() { super(); window.testEvents = this; }
         close() { this.readyState = 2; }
       };
-    }, theme);
+    }, { colorScheme: theme, layout });
     await page.route("https://telegram.org/**", (route) => route.abort());
     await page.route("**/api/**", async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
       const method = route.request().method();
       const json = (body, status = 200) => route.fulfill({ json: body, status });
       const base = [
-        ["/api/admin/study-groups", []],
+        ["/api/admin/study-groups", layout ? [longGroup] : []],
         ["/api/admin/me", { telegram_user_id: 123, role: "owner", is_admin: true }],
         ["/api/admin/events-token", { expires_in: 300 }],
         ["/api/admin/conversations/summary", { unread_count: 0 }],
@@ -87,6 +109,19 @@ async function withApp(theme, scenario) {
       if (pathname === "/api/admin/users") {
         const offset = Number(searchParams.get("offset") || 0);
         const search = searchParams.get("search");
+        if (layout) {
+          const limit = Number(searchParams.get("limit") || 50);
+          const groupId = searchParams.get("study_group_id");
+          const filtered = selectionUsers.filter((entry) =>
+            (!search || entry.full_name.includes(search)) &&
+            (!groupId || String(entry.study_group.id) === groupId),
+          );
+          return json({
+            items: filtered.slice(offset, offset + limit),
+            offset,
+            has_more: offset + limit < filtered.length,
+          });
+        }
         const items = search ? [user(1), user(2), user(3), user(4), user(5), user(6)].filter(
           (entry) => entry.full_name.includes(search),
         ) : offset ? [user(3), user(4), user(5), user(6)] : [user(1), user(2)];
@@ -164,6 +199,222 @@ const checkbox = (page, id) => page.locator(`input[data-user-id="${id}"]`);
 const sendButton = (page) => page.locator('[data-action="send-payout"]');
 const confirm = (page) => page.locator("#dialog-confirm");
 
+async function selectionGeometry(page, width) {
+  const layout = await page.evaluate(() => {
+    const bounds = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
+    const field = (selector) => {
+      const style = getComputedStyle(document.querySelector(selector));
+      return ["borderTop", "borderRadius", "backgroundColor", "paddingInlineStart", "fontSize", "lineHeight"]
+        .map((key) => style[key]);
+    };
+    const text = (selector) => {
+      const element = document.querySelector(selector);
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return Array.from(range.getClientRects(), (rect) => rect.toJSON());
+    };
+    return {
+      documentWidth: document.documentElement.scrollWidth,
+      search: bounds(".search-field"),
+      group: bounds("#users-group-filter"),
+      searchStyle: field(".search-field"),
+      groupStyle: field("#users-group-filter"),
+      nav: bounds(".bottom-nav"),
+      bar: bounds("#selection-bar"),
+      count: bounds("#selected-count"),
+      clear: bounds('[data-action="clear-selection"]'),
+      send: bounds('[data-action="send-payout"]'),
+      countText: text("#selected-count"),
+      clearText: text('[data-action="clear-selection"]'),
+      sendText: text('[data-action="send-payout"]'),
+    };
+  });
+  assert.ok(layout.documentWidth <= width, `horizontal overflow at ${width}px`);
+  assert.equal(layout.search.height, 46, `search field at ${width}px`);
+  assert.equal(layout.group.height, 46, `group filter at ${width}px`);
+  assert.equal(layout.search.left, layout.group.left);
+  assert.equal(layout.search.right, layout.group.right);
+  assert.deepEqual(layout.searchStyle, layout.groupStyle);
+  if (width < 760) assert.ok(layout.bar.bottom <= layout.nav.top);
+  for (const [box, lines] of [
+    [layout.count, layout.countText],
+    [layout.clear, layout.clearText],
+    [layout.send, layout.sendText],
+  ]) {
+    assert.ok(box.left >= layout.bar.left && box.right <= layout.bar.right);
+    assert.ok(box.top >= layout.bar.top && box.bottom <= layout.bar.bottom);
+    assert.equal(lines.length, 1, `wrapped selection text at ${width}px`);
+    const [line] = lines;
+    assert.ok(line.left >= box.left && line.right <= box.right, `clipped selection text at ${width}px`);
+    assert.ok(line.top >= box.top && line.bottom <= box.bottom, `clipped selection text at ${width}px`);
+  }
+  assert.ok(layout.clear.height >= 44 && layout.send.height >= 44);
+  for (const [left, right] of [
+    [layout.count, layout.clear], [layout.count, layout.send], [layout.clear, layout.send],
+  ]) {
+    assert.ok(left.right <= right.left || left.bottom <= right.top, `overlapping actions at ${width}px`);
+  }
+  return layout;
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`selection layout comparison in ${theme}`, async () => {
+    await withApp(theme, async ({ page, choose }) => {
+      const search = page.getByRole("textbox", { name: "Поиск по ФИО" });
+      const group = page.getByRole("combobox", { name: "Учебная группа" });
+      const bar = page.locator("#selection-bar");
+      const count = page.locator("#selected-count");
+      const clear = bar.getByRole("button", { name: "Снять выбор" });
+      const cancel = page.locator("#confirm-dialog").getByRole("button", { name: "Отмена" });
+      const initialLayouts = new Map();
+      for (const [mode, id, label] of [["initial", 73, "Разослать"], ["additional", 71, "Дорассылать"]]) {
+        await page.setViewportSize({ width: 320, height: 740 });
+        await choose(id);
+        assert.equal(await bar.isHidden(), true);
+        assert.equal(await count.textContent(), "0 получателей");
+        await search.fill("Участник 122");
+        await page.waitForFunction(() => document.querySelectorAll("[data-user-row]").length === 1);
+        await checkbox(page, 122).check();
+        assert.equal(await count.textContent(), "1 получатель");
+        assert.equal(await bar.getByRole("button", {
+          name: label, description: "1 получатель", exact: true,
+        }).count(), 1);
+        await page.evaluate(() => {
+          document.activeElement.blur();
+          window.scrollTo(0, 0);
+        });
+        const dir = process.env.BROWSER_EVIDENCE_DIR;
+        if (dir) {
+          await mkdir(dir, { recursive: true });
+          await page.screenshot({ path: resolve(dir, `selection-${mode}-320-${theme}.png`) });
+        }
+
+        await group.selectOption(String(longGroup.id));
+        assert.equal(await group.locator("option:checked").textContent(), longGroup.code);
+        if (dir && mode === "additional") {
+          await page.screenshot({ path: resolve(dir, `selection-long-group-320-${theme}.png`) });
+        }
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 740 });
+          const layout = await selectionGeometry(page, width);
+          const geometry = [layout.bar, layout.count, layout.clear, layout.send];
+          if (mode === "initial") initialLayouts.set(`1-${width}`, geometry);
+          else assert.deepEqual(geometry, initialLayouts.get(`1-${width}`), `mode shift at ${width}px`);
+          if (width >= 390) {
+            assert.ok(layout.count.bottom > layout.clear.top, `one line expected at ${width}px`);
+          }
+        }
+        await page.setViewportSize({ width: 320, height: 740 });
+        await clear.click();
+        assert.equal(await bar.isHidden(), true);
+        assert.equal(await count.textContent(), "0 получателей");
+        assert.equal(await checkbox(page, 122).isChecked(), false);
+        await group.selectOption("");
+        await search.fill("");
+        await checkbox(page, 6).waitFor();
+        while (await page.getByRole("button", { name: "Загрузить ещё" }).isVisible()) {
+          const more = page.waitForResponse((response) =>
+            new URL(response.url()).pathname === "/api/admin/users" &&
+            Number(new URL(response.url()).searchParams.get("offset")) > 0,
+          );
+          await page.getByRole("button", { name: "Загрузить ещё" }).click();
+          await more;
+          await page.waitForFunction(() => !document.querySelector("#users-more-state").textContent.includes("Загружаем"));
+        }
+        await checkbox(page, 122).waitFor();
+
+        let selected = 0;
+        for (const [amount, nominative, dative] of [
+          [1, "получатель", "получателю"], [2, "получателя", "получателям"],
+          [5, "получателей", "получателям"], [21, "получатель", "получателю"],
+          [119, "получателей", "получателям"],
+        ]) {
+          await page.locator("input[data-user-id]:enabled").evaluateAll((inputs, { start, end }) => {
+            inputs.slice(start, end).forEach((input) => input.click());
+          }, { start: selected, end: amount });
+          selected = amount;
+          assert.equal(await count.textContent(), `${amount} ${nominative}`);
+          assert.equal(await sendButton(page).textContent(), label);
+          if (mode === "additional") {
+            await sendButton(page).click();
+            assert.equal(await page.locator("#dialog-content").innerText(), `Выплата: #71\nПериод: 01.03–14.03\nНовых получателей: ${amount}`);
+            assert.equal(await confirm(page).innerText(), `Дорассылать ${amount} ${dative}`);
+            await cancel.click();
+          }
+        }
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 740 });
+          const layout = await selectionGeometry(page, width);
+          const geometry = [layout.bar, layout.count, layout.clear, layout.send];
+          if (mode === "initial") initialLayouts.set(`119-${width}`, geometry);
+          else assert.deepEqual(geometry, initialLayouts.get(`119-${width}`), `mode shift at ${width}px`);
+          if (dir && width === 390) {
+            await page.evaluate(() => scrollTo(0, 0));
+            await page.screenshot({ path: resolve(dir, `selection-${mode}-119-390-${theme}.png`) });
+            if (mode === "additional") {
+              await sendButton(page).click();
+              await page.screenshot({ path: resolve(dir, `selection-confirm-119-390-${theme}.png`) });
+              await cancel.click();
+            }
+          }
+        }
+        await page.setViewportSize({ width: 320, height: 740 });
+        const enlarged = await page.addStyleTag({ content: "#selection-bar strong, #selection-bar button { font-size: 22px; }" });
+        const stacked = await selectionGeometry(page, 320);
+        assert.ok(stacked.send.top >= stacked.clear.bottom);
+        assert.equal(stacked.send.left, stacked.clear.left);
+        assert.equal(stacked.bar.right - stacked.send.right, stacked.send.left - stacked.bar.left);
+        await enlarged.evaluate((style) => style.remove());
+
+        await page.evaluate(() => scrollTo(0, 0));
+        await page.waitForFunction(() => scrollY <= 1);
+        await search.evaluate((input) => input.focus({ preventScroll: true }));
+        await page.evaluate(() => {
+          // A focused search with a smaller visual viewport simulates the on-screen keyboard.
+          Object.defineProperty(visualViewport, "height", { configurable: true, value: innerHeight - 300 });
+          visualViewport.dispatchEvent(new Event("resize"));
+          Object.defineProperty(visualViewport, "offsetTop", { configurable: true, value: 12 });
+          visualViewport.dispatchEvent(new Event("scroll"));
+        });
+        await page.waitForFunction(() => {
+          const bar = document.querySelector("#selection-bar");
+          const screen = document.querySelector('[data-screen="users"]');
+          return Number.parseFloat(getComputedStyle(screen).paddingBottom) === bar.offsetHeight + 288;
+        });
+        await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+        await page.waitForFunction(() => {
+          const scrolling = document.scrollingElement;
+          return scrolling.scrollHeight - scrolling.clientHeight - scrolling.scrollTop <= 1;
+        });
+        const keyboard = await page.evaluate(() => ({
+          navBottom: document.querySelector(".bottom-nav").getBoundingClientRect().bottom,
+          navHeight: document.querySelector(".bottom-nav").getBoundingClientRect().height,
+          barTop: document.querySelector("#selection-bar").getBoundingClientRect().top,
+          finalRowTop: document.querySelector('[data-user-row="122"]').getBoundingClientRect().top,
+          finalRowBottom: document.querySelector('[data-user-row="122"]').getBoundingClientRect().bottom,
+          visualTop: visualViewport.offsetTop,
+          visualBottom: visualViewport.height + visualViewport.offsetTop,
+        }));
+        assert.equal(keyboard.navBottom, keyboard.visualBottom);
+        assert.equal(keyboard.navHeight, 88);
+        assert.ok(
+          keyboard.finalRowTop >= keyboard.visualTop && keyboard.finalRowBottom <= keyboard.barTop,
+          JSON.stringify(keyboard),
+        );
+        await search.blur();
+        await page.evaluate(() => {
+          delete visualViewport.height;
+          delete visualViewport.offsetTop;
+          visualViewport.dispatchEvent(new Event("resize"));
+          scrollTo(0, 0);
+        });
+        await clear.click();
+        assert.equal(await bar.isHidden(), true);
+      }
+    }, { layout: true });
+  });
+}
+
 for (const theme of ["light", "dark"]) {
   test(`additional payout keeps its period, prior payments and full membership at 320px in ${theme}`, async () => {
     await withApp(theme, async ({ page, tab, choose, emit, fixtures, sent, paid, sendOverride }) => {
@@ -183,21 +434,7 @@ for (const theme of ["light", "dark"]) {
       await checkbox(page, 5).waitFor();
       await checkbox(page, 2).check();
       await checkbox(page, 5).check();
-      assert.equal(await sendButton(page).innerText(), "Дорассылать 2 получателям");
-      const geometry = await page.locator("#selection-bar").evaluate((bar) => {
-        const send = bar.querySelector('[data-action="send-payout"]').getBoundingClientRect();
-        const text = document.createRange();
-        text.selectNodeContents(bar.querySelector("#selected-count"));
-        const lines = [...text.getClientRects()];
-        return {
-          lines: lines.length,
-          overlaps: lines.filter((line) => line.right > send.left && line.left < send.right &&
-            line.bottom > send.top && line.top < send.bottom).map((line) => line.toJSON()),
-          send: send.toJSON(),
-        };
-      });
-      assert.ok(geometry.lines > 0);
-      assert.deepEqual(geometry.overlaps, [], `Selection count must not overlap the send button: ${JSON.stringify(geometry)}`);
+      assert.equal(await sendButton(page).innerText(), "Дорассылать");
       if (process.env.BROWSER_EVIDENCE_DIR) {
         const dir = process.env.BROWSER_EVIDENCE_DIR;
         await mkdir(dir, { recursive: true });
@@ -206,6 +443,7 @@ for (const theme of ["light", "dark"]) {
       await sendButton(page).click();
       await page.getByText("Подтвердить дорассылку", { exact: true }).waitFor();
       assert.match(await page.locator("dialog[open]").innerText(), /#71[\s\S]*01.03–14.03[\s\S]*Новых получателей: 2/);
+      assert.equal(await confirm(page).innerText(), "Дорассылать 2 получателям");
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       if (process.env.BROWSER_EVIDENCE_DIR) {
         const dir = process.env.BROWSER_EVIDENCE_DIR;
@@ -372,7 +610,7 @@ test("failed draft selection restores the latest saved selection and waits for m
     assert.equal(await checkbox(page, 2).isDisabled(), true);
     assert.equal(await checkbox(page, 5).isChecked(), true);
     assert.equal(await checkbox(page, 5).isEnabled(), true);
-    assert.equal(await sendButton(page).innerText(), "Дорассылать 1 получателю");
+    assert.equal(await sendButton(page).innerText(), "Дорассылать");
     assert.deepEqual(sent, []);
   });
 });

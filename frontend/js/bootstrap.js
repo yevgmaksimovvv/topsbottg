@@ -11,7 +11,7 @@ import {
 import {
   canUseApi,
   clearNotification,
-  additionalSendLabel,
+  additionalSendConfirmLabel,
   canSendPayout,
   payoutMemberIds,
   payoutSendMode,
@@ -315,7 +315,7 @@ function bindEvents() {
             title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
             content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
             hideClose: true,
-            confirmLabel: additional ? additionalSendLabel(count) : `Разослать ${count} пользователям`,
+            confirmLabel: additional ? additionalSendConfirmLabel(count) : `Разослать ${count} пользователям`,
             onConfirm: () => {
               if (!canSendPayout() || payoutSendMode() !== mode || state.payoutSelectionRevision !== revision) {
                 if (canUseApi()) {
@@ -440,6 +440,12 @@ export async function bootstrap() {
   bindInbox();
   bindEvents();
   bindAdminControls();
+  const selectionBar = document.getElementById("selection-bar");
+  const usersScreen = document.querySelector('[data-screen="users"]');
+  // Keep the last result reachable above the fixed bar at any wrapped height.
+  new ResizeObserver(() => {
+    usersScreen.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
+  }).observe(selectionBar, { box: "border-box" });
   renderApp();
   bindTelegramViewportEvents(syncViewportVariables);
   window.addEventListener("pagehide", stopAdminEvents);

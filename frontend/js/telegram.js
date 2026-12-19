@@ -111,6 +111,7 @@ export function bindTelegramViewportEvents(onChange = syncViewportVariables) {
   }
   window.addEventListener("resize", sync, { passive: true });
   window.visualViewport?.addEventListener("resize", sync, { passive: true });
+  window.visualViewport?.addEventListener("scroll", sync, { passive: true });
 }
 
 export function renderAuthState() {
