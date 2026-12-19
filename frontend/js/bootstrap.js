@@ -1,6 +1,7 @@
 import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
+import { renderActionState } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -13,6 +14,7 @@ import {
   clearNotification,
   additionalSendConfirmLabel,
   canSendPayout,
+  isPayoutPreviewLoading,
   payoutMemberIds,
   payoutSendMode,
   savePayoutSelection,
@@ -40,9 +42,8 @@ import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { parsePeriodInput } from "./utils.js";
+import { parsePeriodInput, plural } from "./utils.js";
 
-let lastFocusedElement = null;
 let goSelectionInFlight = false;
 const periodComposing = new WeakSet();
 
@@ -115,47 +116,64 @@ function showConfirmation({
   title,
   content,
   warning = "",
+  recipients = null,
+  confirmDisabled = false,
   hideClose = false,
   confirmLabel,
   focusFallback = "",
+  focusOrigin = document.activeElement,
   onConfirm,
 }) {
   const dialog = document.getElementById("confirm-dialog");
   if (dialog.open) return;
-  lastFocusedElement = document.activeElement;
   dialog.querySelector("#dialog-title").textContent = title;
   dialog.querySelector("#dialog-content").textContent = content;
+  const recipientList = dialog.querySelector("#dialog-recipients");
+  recipientList.replaceChildren();
+  recipientList.classList.toggle("hidden", !recipients?.length);
+  for (const recipient of recipients || []) {
+    const row = document.createElement("li");
+    const name = recipient.full_name || "Пользователь";
+    const note = [recipient.saved ? "в черновике" : "", recipient.registered ? "" : "без регистрации"]
+      .filter(Boolean).join(", ");
+    row.textContent = `${name} · #${recipient.user_id}${note ? ` · ${note}` : ""}`;
+    recipientList.append(row);
+  }
   const warningNode = dialog.querySelector("#dialog-warning");
   warningNode.textContent = warning;
   warningNode.classList.toggle("hidden", !warning);
   const confirmButton = dialog.querySelector("#dialog-confirm");
   confirmButton.textContent = confirmLabel;
-  confirmButton.disabled = false;
+  confirmButton.disabled = confirmDisabled;
   const closeButton = dialog.querySelector(".dialog-close");
   if (closeButton) closeButton.classList.toggle("hidden", hideClose);
   dialog.querySelectorAll("[data-dialog-cancel]").forEach((button) => {
     button.onclick = () => dialog.close("cancel");
   });
-  confirmButton.onclick = async () => {
+  const handleConfirm = async () => {
     if (state.dialogBusy) return;
     state.dialogBusy = true;
     confirmButton.disabled = true;
     try {
-      await onConfirm();
-      if (dialog.open) dialog.close("confirm");
+      const reopen = await onConfirm();
+      if (dialog.open && confirmButton.onclick === handleConfirm) {
+        if (typeof reopen === "function") dialog.addEventListener("close", reopen, { once: true });
+        dialog.close("confirm");
+      }
     } finally {
       state.dialogBusy = false;
-      confirmButton.disabled = false;
+      if (confirmButton.onclick === handleConfirm) confirmButton.disabled = confirmDisabled;
     }
   };
+  confirmButton.onclick = handleConfirm;
   dialog.addEventListener(
     "close",
     () => {
       if (
-        lastFocusedElement?.isConnected &&
-        !lastFocusedElement.closest(".hidden, [hidden]")
+        focusOrigin?.isConnected &&
+        !focusOrigin.closest(".hidden, [hidden]")
       )
-        lastFocusedElement.focus();
+        focusOrigin.focus();
       else if (focusFallback && document.querySelector(focusFallback))
         document.querySelector(focusFallback).focus();
       else
@@ -165,6 +183,8 @@ function showConfirmation({
     },
     { once: true },
   );
+  // Native Escape restores the element focused immediately before showModal().
+  if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
   dialog.showModal();
   dialog.querySelector(".dialog-actions [data-dialog-cancel]").focus();
 }
@@ -304,32 +324,94 @@ function bindEvents() {
           }
           return;
         case "send-payout": {
-          if (!canSendPayout()) return;
+          if (!canSendPayout() || isPayoutPreviewLoading()) return;
           const payout = state.selectedPayoutDetail.payout;
           const mode = payoutSendMode();
           const additional = mode === "additional";
           const revision = state.payoutSelectionRevision;
           const recipientIds = [...state.selectedUsers];
-          const count = recipientIds.length;
-          showConfirmation({
-            title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
-            content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
-            hideClose: true,
-            confirmLabel: additional ? additionalSendConfirmLabel(count) : `Разослать ${count} пользователям`,
-            onConfirm: () => {
-              if (!canSendPayout() || payoutSendMode() !== mode || state.payoutSelectionRevision !== revision) {
-                if (canUseApi()) {
-                  setToast("Выплата или выбор изменились. Подтвердите отправку заново.", "warning");
-                  renderApp();
-                }
-                return;
+          const initData = state.initData;
+          const view = state.activeMobileView;
+          const isSameSelection = () => state.payoutSelectionRevision === revision &&
+            Number(state.selectedPayoutId) === Number(payout.id) &&
+            state.initData === initData && state.activeMobileView === view;
+          const present = (preview = null, changed = false) => {
+            if (!isSameSelection()) return;
+            if (additional ? payoutSendMode() !== mode : state.selectedPayoutDetail?.payout?.status !== "draft") {
+              if (changed) {
+                setToast("Выплата изменилась. Откройте актуальный список получателей.", "warning");
+                renderApp();
               }
-              return sendPayout(recipientIds);
-            },
-          });
+              return;
+            }
+            const count = preview?.recipient_count ?? recipientIds.length;
+            const blocked = preview?.recipients.some((recipient) => !recipient.registered);
+            const warning = blocked
+              ? "Проверьте регистрацию отмеченных получателей перед отправкой."
+              : !count
+                ? "Добавьте хотя бы одного получателя."
+                : changed
+                  ? "Состав изменился. Проверьте обновлённый список."
+                  : "";
+            showConfirmation({
+              title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
+              content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
+              recipients: preview?.recipients,
+              focusOrigin: action,
+              warning,
+              hideClose: true,
+              confirmDisabled: Boolean(blocked || !count),
+              confirmLabel: additional
+                ? additionalSendConfirmLabel(count)
+                : `Разослать ${count} ${plural(count, "пользователю", "пользователям", "пользователям")}`,
+              onConfirm: async () => {
+                if (!isSameSelection() || !canSendPayout() || payoutSendMode() !== mode) {
+                  if (canUseApi()) {
+                    setToast("Выплата или выбор изменились. Подтвердите отправку заново.", "warning");
+                    renderApp();
+                  }
+                  return;
+                }
+                const updated = await sendPayout(recipientIds, preview?.recipients.map((recipient) => recipient.user_id));
+                if (updated) return () => present(updated, true);
+              },
+            });
+          };
+          if (additional) {
+            present();
+            return;
+          }
+          state.pendingPayoutPreview?.controller.abort();
+          const request = { revision, initData, view, controller: new AbortController() };
+          state.pendingPayoutPreview = request;
+          renderActionState();
+          let preview;
+          try {
+            const snapshot = await api(`/admin/payouts/${payout.id}/send-preview`, {
+              method: "POST",
+              body: JSON.stringify({ user_ids: recipientIds }),
+              signal: request.controller.signal,
+            });
+            if (!Array.isArray(snapshot?.recipients) || snapshot.recipient_count !== snapshot.recipients.length) {
+              throw new Error("Сервер вернул неполный список получателей.");
+            }
+            if (state.pendingPayoutPreview === request) preview = snapshot;
+          } catch (error) {
+            if (state.pendingPayoutPreview === request && isSameSelection()) {
+              setToast(`Не удалось сверить получателей: ${error.message}`, "error");
+              renderApp();
+            }
+          } finally {
+            if (state.pendingPayoutPreview === request) {
+              state.pendingPayoutPreview = null;
+              renderActionState();
+            }
+          }
+          if (preview) present(preview);
           return;
         }
         case "clear-selection":
+          if (!state.selectedUsers.size) return;
           state.selectedUsers.clear();
           savePayoutSelection();
           renderUsers();
@@ -391,8 +473,8 @@ function bindEvents() {
     if (!checkbox) return;
     const id = Number(checkbox.dataset.userId);
     const mode = payoutSendMode();
-    if (!mode || state.loading.sendPayout || (mode === "additional" && payoutMemberIds().has(id))) {
-      checkbox.checked = state.selectedUsers.has(id);
+    if (!mode || state.loading.sendPayout || payoutMemberIds().has(id)) {
+      renderUsers();
       return;
     }
     checkbox.checked
