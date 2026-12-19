@@ -87,7 +87,8 @@ textarea {
 button {
   cursor: pointer;
 }
-button:disabled {
+button:disabled,
+[data-copy-recipient][aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 1;
   color: var(--muted);

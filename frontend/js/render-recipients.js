@@ -40,10 +40,10 @@ function visibleRecipients() {
 }
 
 function snapshotCheckMessage(check, version, operationError) {
-  if (check?.failed || state.recipientsLoadError)
-    return "Не удалось сверить реквизиты с сервером. Актуальность не подтверждена.";
   if (check?.copiedVersion != null && check.copiedVersion !== version)
     return "Реквизиты изменились после копирования. Скопированный номер мог устареть.";
+  if (check?.failed || state.recipientsLoadError)
+    return "Не удалось сверить реквизиты с сервером. Актуальность не подтверждена.";
   if (check?.checkedVersion != null) {
     if (check.checkedVersion !== version || check.comparedVersion !== version)
       return "Реквизиты изменились. Сверьте обновлённые данные.";
@@ -91,7 +91,7 @@ function renderRow(recipient, payoutStatus) {
       ${details ? `<pre>${escapeHtml(details)}</pre>` : ""}
       ${failure}${paidNote}${noSnapshot}
       <div class="recipient-actions">
-        ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать телефон</button>` : ""}
+        ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}" aria-disabled="${state.loading.copyRecipientPhone}">Копировать телефон</button>` : ""}
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
       </div>
       ${canCheckSnapshot ? `<p id="snapshot-check-${id}" role="status">${state.loading.recipients ? "Загрузка реквизитов…" : escapeHtml(checkMessage)}</p>` : ""}
@@ -177,6 +177,7 @@ export function renderRecipientsInto() {
       refreshRequired: state.recipientRefreshRequired[id],
       snapshotCheck: expanded && state.recipientSnapshotChecks.get(Number(id)),
       snapshotLoading: expanded && state.loading.recipients,
+      copyLoading: expanded && state.loading.copyRecipientPhone,
       snapshotLoadError: expanded && state.recipientsLoadError,
       markPaidLoading:
         state.loading.markPaid && state.loadingRecipientId === Number(id),

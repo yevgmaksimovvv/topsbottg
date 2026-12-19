@@ -829,3 +829,117 @@ for (const stage of ["preview", "send"]) {
     }, { initial: true, layout: true });
   });
 }
+
+const snapshotPhone = (row, phone, version) => {
+  row.payment_profile_snapshot = { raw_payment_details: `Телефон: ${phone}` };
+  row.payment_snapshot_version = version;
+};
+
+test("a payout refresh denied during SSE clears an open payment confirmation", async () => {
+  await withApp("light", async ({ page, choose, tab, emit, fixtures, detailOverride, paid }) => {
+    const phone = "+79000000101";
+    snapshotPhone(fixtures.get(71).recipients[1], phone, 3);
+    await choose(71);
+    await tab("recipients");
+    await page.locator('[data-expand-recipient="103"]').click();
+    await page.getByRole("button", { name: "Отметить выплаченным" }).click();
+    const dialog = page.locator("#confirm-dialog");
+    assert.ok((await dialog.innerText()).includes(phone));
+    assert.equal(await confirm(page).evaluate((button) => typeof button.onclick), "function");
+
+    detailOverride((route) => route.fulfill({ status: 403, json: {} }));
+    await emit(71);
+    await page.getByRole("alert").getByText("Недостаточно прав администратора.").waitFor();
+    await dialog.waitFor({ state: "hidden" });
+    assert.ok(!(await page.locator("body").textContent()).includes(phone));
+    assert.deepEqual(await dialog.evaluate((node) => ({
+      payload: ["title", "content", "warning", "recipients"].map((id) =>
+        node.querySelector(`#dialog-${id}`).textContent,
+      ),
+      retainedHandlers: [...node.querySelectorAll("#dialog-confirm, [data-dialog-cancel]")]
+        .some((button) => button.onclick !== null),
+    })), { payload: ["", "", "", ""], retainedHandlers: false });
+    await confirm(page).dispatchEvent("click");
+    assert.deepEqual(paid, []);
+  });
+});
+
+test("phone copying serializes clipboard writes and reports only the current card and version", async () => {
+  await withApp("light", async ({ page, choose, tab, emit, fixtures }) => {
+    const phoneA = "+79000000101";
+    const phoneB = "+79000000102";
+    const phoneC = "+79000000103";
+    snapshotPhone(fixtures.get(71).recipients[1], phoneA, 3);
+    const recipientB = recipient(5, "payment_received");
+    snapshotPhone(recipientB, phoneB, 3);
+    fixtures.get(72).recipients.push(recipientB);
+    await page.evaluate(() => {
+      window.clipboardWrites = [];
+      window.clipboardValue = "";
+      window.holdClipboard = true;
+      navigator.clipboard.writeText = async (value) => {
+        window.clipboardWrites.push(value);
+        if (window.holdClipboard) await new Promise((resolve) => { window.completeCopy = resolve; });
+        window.clipboardValue = value;
+      };
+    });
+    const copyA = page.locator('[data-copy-recipient="103"]');
+    const copyB = page.locator('[data-copy-recipient="105"]');
+    await choose(71);
+    await tab("recipients");
+    await page.locator('[data-expand-recipient="103"]').click();
+    await copyA.click();
+    await page.waitForFunction(() => window.clipboardWrites.length === 1);
+
+    await choose(72);
+    await tab("recipients");
+    await page.locator('[data-expand-recipient="105"]').click();
+    await copyB.dispatchEvent("click");
+    assert.deepEqual(await page.evaluate(() => window.clipboardWrites), [phoneA]);
+    assert.equal(await copyB.isDisabled(), true);
+    await page.evaluate(() => window.completeCopy());
+    await page.locator('[data-copy-recipient="105"][aria-disabled="false"]').waitFor();
+    assert.doesNotMatch(await page.locator("#toast").textContent(), /Номер телефона скопирован/);
+    await copyB.click();
+    await page.waitForFunction(() => window.clipboardWrites.length === 2);
+
+    snapshotPhone(recipientB, phoneC, 4);
+    await emit(72);
+    await page.locator('[data-recipient-details="105"] pre').getByText(phoneC, { exact: false }).waitFor();
+    await page.evaluate(() => { window.holdClipboard = false; window.completeCopy(); });
+    await page.locator("#snapshot-check-105").getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
+    assert.doesNotMatch(await page.locator("#toast").textContent(), /Номер телефона скопирован/);
+    await copyB.click();
+    await page.locator("#toast").getByText("Номер телефона скопирован", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.clipboardWrites, window.clipboardValue]), [
+      [phoneA, phoneB, phoneC], phoneC,
+    ]);
+  });
+});
+
+test("a background refresh exposes changed copied details after a failed manual check", async () => {
+  await withApp("light", async ({ page, choose, tab, emit, fixtures, detailOverride }) => {
+    const phoneA = "+79000000101";
+    const phoneB = "+79000000102";
+    const row = fixtures.get(71).recipients[1];
+    snapshotPhone(row, phoneA, 3);
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = async (value) => { window.clipboardValue = value; };
+    });
+    await choose(71);
+    await tab("recipients");
+    await page.locator('[data-expand-recipient="103"]').click();
+    await page.locator('[data-copy-recipient="103"]').click();
+    await page.locator("#toast").getByText("Номер телефона скопирован", { exact: true }).waitFor();
+    detailOverride((route) => route.abort("internetdisconnected"));
+    await page.getByRole("button", { name: "Сверить реквизиты" }).click();
+    const message = page.locator("#snapshot-check-103");
+    await message.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
+
+    snapshotPhone(row, phoneB, 4);
+    await emit(71);
+    await page.locator('[data-recipient-details="103"] pre').getByText(phoneB, { exact: false }).waitFor();
+    await message.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.clipboardValue), phoneA);
+  });
+});

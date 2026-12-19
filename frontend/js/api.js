@@ -1,3 +1,4 @@
+import { clearConfirmation } from "./confirmation-dialog.js";
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
   state,
@@ -425,6 +426,7 @@ export async function reconcileAdditionalPayout(id, initData) {
 
 function clearPayoutAccess(message) {
   state.initData = "";
+  clearConfirmation();
   state.adminRole = null;
   ++state.usersRequestId;
   ++state.payoutsRequestId;
