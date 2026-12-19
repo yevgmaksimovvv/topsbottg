@@ -267,7 +267,7 @@ function renderGroups() {
 function renderConversations() {
   const list = el("inbox-conversations");
   if (!list) return;
-  const focused = document.activeElement?.dataset.inboxConversation;
+  const focusedId = document.activeElement?.dataset.inboxConversation;
   const anchor = rememberListPosition();
   list.innerHTML = inbox.conversations.map((item) => {
     const user = item.user || {};
@@ -283,8 +283,15 @@ function renderConversations() {
       (unread ? '<span class="inbox-count" aria-label="Непрочитанных: ' + unread + '">' + (unread > 99 ? "99+" : unread) + '</span>' : "") +
       '</span></button>';
   }).join("");
-  list.querySelector('[data-inbox-conversation="' + focused + '"]')?.focus({ preventScroll: true });
   restoreListPosition(anchor);
+  if (focusedId) {
+    const row = list.querySelector('[data-inbox-conversation="' + focusedId + '"]');
+    const viewport = list.getBoundingClientRect();
+    const bounds = row?.getBoundingClientRect();
+    // Transfer to the list itself when retaining focus would leave Enter acting on a hidden row.
+    const target = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : list;
+    target.focus({ preventScroll: true });
+  }
 }
 
 function rememberListPosition() {
@@ -1456,6 +1463,19 @@ export function bindInbox() {
     if (inbox.listRetry) void loadConversations(inbox.listRetry.mode, inbox.listRetry.depth);
   });
   el("inbox-older")?.addEventListener("click", () => void loadMessages({ older: true }));
+  el("inbox-conversations")?.addEventListener("keydown", (event) => {
+    const list = event.currentTarget;
+    if (event.target !== list || event.key !== "Tab" || event.shiftKey) return;
+    const viewport = list.getBoundingClientRect();
+    const row = [...list.children].find((item) => {
+      const bounds = item.getBoundingClientRect();
+      return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
+    });
+    if (row) {
+      event.preventDefault();
+      row.focus({ preventScroll: true });
+    }
+  });
   el("inbox-conversations")?.addEventListener("click", (event) => {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;

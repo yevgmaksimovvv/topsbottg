@@ -550,6 +550,49 @@ test("Conversation refresh preserves depth and anchor, batching bursts received 
   });
 });
 
+test("Conversation refresh returns offscreen keyboard focus to the list without activating another row", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123, 320);
+    const api = await pagedInbox(page);
+    const list = page.locator("#inbox-conversations");
+    const anchor = list.locator('[data-inbox-conversation="115"]');
+    const anchorOffset = () => anchor.evaluate((row) =>
+      row.getBoundingClientRect().top - row.parentElement.getBoundingClientRect().top);
+
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-more").click();
+    await expectConversationRows(page, 54);
+    await anchor.evaluate((row) => {
+      const list = row.parentElement;
+      list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top + 8;
+    });
+    await list.locator('[data-inbox-conversation="118"]').focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.inboxConversation), "119");
+    const before = await anchorOffset();
+
+    const [moved] = api.rows.splice(api.rows.findIndex((item) => item.id === 119), 1);
+    moved.last_message = "Обновление у клавиатурного фокуса";
+    api.rows.unshift(moved);
+    await emitInboxBurst(page);
+    await list.getByText(moved.last_message).waitFor();
+    await expectConversationRows(page, 54);
+    assert.ok(Math.abs((await anchorOffset()) - before) <= 1);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "inbox-conversations");
+    assert.equal(await list.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#inbox-history-screen").isVisible(), false);
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: resolve(screenshots, "inbox-focus-after-reordering-320.png") });
+
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.inboxConversation), "116");
+    assert.ok(Math.abs((await anchorOffset()) - before) <= 1);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#inbox-conversation-name").textContent(), "Тестовый диалог 18");
+  });
+});
+
 test("Conversation list recovers an expired cursor and preserves the previous snapshot on page failure", async () => {
   await withBackend(async ({ createPage }) => {
     const { page } = await createPage(123, 390);
