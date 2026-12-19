@@ -696,9 +696,13 @@ test("failed draft selection restores the latest saved selection and waits for m
     await draftRequest.entered;
     const current = fixtures.get(71);
     current.recipients.push(recipient(2, "payment_required"));
+    await page.evaluate(async () => {
+      window.testPayoutState = (await import("/miniapp/js/store.js")).state;
+    });
     await emit(71);
-    await page.waitForFunction(async () => {
-      const { state } = await import("/miniapp/js/store.js");
+    // Keep the predicate synchronous so polling checks the condition, rather than the promise.
+    await page.waitForFunction(() => {
+      const state = window.testPayoutState;
       const saved = state.selectedUsersByPayout.get(71);
       return state.selectedPayoutId === 73 && saved?.size === 1 && saved.has(5);
     });
@@ -718,8 +722,8 @@ test("failed draft selection restores the latest saved selection and waits for m
     try {
       await page.getByText(/Не удалось загрузить выплату #73/).waitFor();
       await tab("users");
-      const pending = await page.evaluate(async () => {
-        const { state } = await import("/miniapp/js/store.js");
+      const pending = await page.evaluate(() => {
+        const state = window.testPayoutState;
         const list = document.querySelector("#users-list");
         const note = document.querySelector("#users-lock-note");
         const send = document.querySelector('[data-action="send-payout"]');
