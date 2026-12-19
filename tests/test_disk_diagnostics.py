@@ -177,3 +177,38 @@ def test_invalid_baseline_is_reported_without_affecting_current_metrics(stand, m
     assert report["baseline_elapsed_seconds"] is None
     assert report["categories"]["backups"]["bytes"] > 0
     assert report["signals"] == [{"level": "unknown", "reason": "baseline_unavailable"}]
+
+
+def test_invalid_release_marker_and_unfinished_marker_keep_metrics(stand, monkeypatch, capsys):
+    (stand.root / ".deployed-sha").write_text("synthetic-private-invalid-revision")
+    (stand.root / ".deploy-in-progress").symlink_to("synthetic-private-missing-transition")
+    code, report = cli(stand, monkeypatch, capsys)
+    assert code == 2
+    assert report["deployment"]["current_release"] is None
+    assert report["deployment"]["deployment_in_progress"]
+    assert report["deployment"]["active_slot"] == "web-blue"
+    assert report["categories"]["chat_staging"]["bytes"] == 2_500_000
+    assert report["signals"] == [
+        {"level": "unknown", "reason": "release_marker_invalid", "marker": "current_release"},
+        {"level": "unknown", "reason": "deployment_in_progress"},
+    ]
+
+
+def test_symlink_to_valid_previous_revision_is_invalid(stand, monkeypatch, capsys):
+    marker = stand.root / ".previous-deployed-sha"
+    marker.unlink()
+    marker.symlink_to(".deployed-sha")
+    code, report = cli(stand, monkeypatch, capsys)
+    assert code == 2
+    assert report["deployment"]["previous_release"] is None
+    assert report["signals"] == [
+        {"level": "unknown", "reason": "release_marker_invalid", "marker": "previous_release"},
+    ]
+
+
+def test_first_release_can_lack_previous_revision(stand, monkeypatch, capsys):
+    (stand.root / ".previous-deployed-sha").unlink()
+    code, report = cli(stand, monkeypatch, capsys)
+    assert code == 0
+    assert report["deployment"]["previous_release"] is None
+    assert report["signals"] == []

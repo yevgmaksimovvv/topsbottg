@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from decimal import Decimal
 from pathlib import Path
+from stat import S_ISREG
 
 MIB = 1024**2
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -112,6 +113,37 @@ def project_inventory(project):
     return containers
 
 
+def release_marker(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unavailable"
+    if not S_ISREG(mode):
+        return None, "invalid"
+    try:
+        with path.open("rb") as marker:
+            revision = marker.read(4096).rstrip(b"\n").decode("ascii")
+            if marker.read(1):
+                return None, "invalid"
+    except OSError:
+        return None, "unavailable"
+    except UnicodeError:
+        return None, "invalid"
+    return (revision, "ok") if SHA.fullmatch(revision) else (None, "invalid")
+
+
+def deployment_pending(root):
+    try:
+        (root / ".deploy-in-progress").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
 def deployment_inventory(containers, root, release_root):
     slots = {name: [] for name in ("app", "edge", *SLOTS)}
     refs = set()
@@ -147,16 +179,13 @@ def deployment_inventory(containers, root, release_root):
     state = {
         "checkout_referenced": checkout_referenced,
         "release_root_referenced": release_root_referenced,
-        "deployment_in_progress": (root / ".deploy-in-progress").exists(),
+        "deployment_in_progress": deployment_pending(root),
+        "release_marker_status": {},
         "referenced_release_worktrees": sorted(refs),
         "other_attached_volume_count": len(other_volumes.difference(*volumes.values())),
     }
     for key, marker in (("current_release", ".deployed-sha"), ("previous_release", ".previous-deployed-sha")):
-        try:
-            revision = (root / marker).read_text().strip()
-        except FileNotFoundError:
-            revision = ""
-        state[key] = revision if SHA.fullmatch(revision) else None
+        state[key], state["release_marker_status"][key] = release_marker(root / marker)
 
     for name in SLOTS:
         matches = slots[name]
@@ -292,8 +321,14 @@ def evaluate(current, baseline, min_free_bytes, min_free_percent, min_growth_byt
         signal("unknown", "filesystem_unavailable", scopes=[name])
     if not inventory or inventory["active_slot"] is None:
         signal("unknown", "active_slot_unavailable")
-    if inventory and inventory["deployment_in_progress"]:
-        signal("unknown", "deployment_in_progress")
+    if inventory:
+        for marker, marker_status in inventory["release_marker_status"].items():
+            if marker_status != "ok" and (marker != "previous_release" or marker_status != "missing"):
+                signal("unknown", f"release_marker_{marker_status}", marker=marker)
+        if inventory["deployment_in_progress"] is True:
+            signal("unknown", "deployment_in_progress")
+        elif inventory["deployment_in_progress"] is None:
+            signal("unknown", "deployment_marker_unavailable")
     if shared is None or shared["images_with_unknown_shared_size"]:
         signal("unknown", "image_sharing_unavailable")
 
