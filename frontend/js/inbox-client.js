@@ -56,6 +56,11 @@ export function createInboxApiClient(request) {
         signal, responseType: "blob",
       });
     },
+    documentDownloadTicket(message_id, { signal } = {}) {
+      return request("/admin/chat-messages/" + encodeURIComponent(message_id) + "/download-ticket", {
+        method: "POST", redirect: "error", cache: "no-store", signal,
+      });
+    },
     campaignPreview({ user_ids = [], study_group_ids = [] }, { signal } = {}) {
       return request("/admin/message-campaigns/preview", {
         method: "POST",

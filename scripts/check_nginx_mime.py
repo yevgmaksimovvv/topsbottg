@@ -90,6 +90,17 @@ def main() -> None:
         imports = IMPORT_RE.findall(module_source) + SIDE_EFFECT_IMPORT_RE.findall(module_source)
         queue.extend(urljoin(module_url, specifier) for specifier in imports)
 
+    download_url = urljoin(page_url, "download.html")
+    download_html = fetch(download_url, {"text/html"})
+    scripts = re.findall(r"<script\b[^>]*>", download_html, re.IGNORECASE)
+    sources = [SOURCE_RE.search(tag) for tag in scripts]
+    if len(sources) != 1 or sources[0] is None or sources[0].group(1) != "./js/download.js":
+        raise SystemExit("Expected only the local document download script on download.html")
+    if "telegram.org" in download_html or "download-status" not in download_html:
+        raise SystemExit("Unexpected content on download.html")
+    fetch(urljoin(download_url, sources[0].group(1)), JAVASCRIPT_MIME_TYPES)
+    fetch(urljoin(download_url, "download.css"), {"text/css"})
+
     for status, identity in ((401, None), (403, "forbidden"), (200, "test-admin")):
         fetch(f"{BASE_URL}/api/admin/me", {"application/json"}, status=status, identity=identity)
     fetch(f"{BASE_URL}/api/admin/events", {"text/event-stream"}, "no-cache", sse=True)

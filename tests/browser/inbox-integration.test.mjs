@@ -1690,3 +1690,287 @@ test("A late campaign creation response cannot navigate away from the new inbox 
     assert.deepEqual(errors, []);
   });
 });
+
+test("Telegram opens documents with an authenticated ticket and retries after a lost gesture", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const ticket = "T".repeat(43);
+    db.messages.push({
+      ...incoming(204), kind: "document", text: null,
+      attachment: { kind: "document", filename: "План.pdf", size: 12, available: true },
+    });
+    const { page, errors } = await createPage();
+    const ticketPath = "/api/admin/chat-messages/204/download-ticket";
+    const calls = [];
+    let response = { status: 200, json: { ticket, expires_in: 60 } };
+    let waitForTicket = null;
+    await page.route("**" + ticketPath, async (route) => {
+      const request = route.request();
+      calls.push({
+        method: request.method(), identity: request.headers()["x-telegram-init-data"],
+        path: request.url().slice(new URL(request.url()).origin.length), body: request.postData(),
+      });
+      if (waitForTicket) await waitForTicket;
+      await route.fulfill(response);
+    });
+    await page.evaluate(() => {
+      window.openedDocuments = [];
+      window.activeGesture = true;
+      Object.defineProperty(navigator, "userActivation", { value: {
+        get isActive() { return window.activeGesture; },
+      } });
+      Telegram.WebApp.openLink = (url) => window.openedDocuments.push(url);
+    });
+
+    await page.locator("#inbox-open").click();
+    const enter = () => page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await enter();
+    const doc = page.locator('[data-inbox-download="204"]');
+    await doc.evaluate((button) => { button.click(); button.click(); });
+    await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    assert.deepEqual(calls, [{ method: "POST", identity: "admin:123", path: ticketPath, body: null }]);
+    assert.deepEqual(await page.evaluate(() => window.openedDocuments), [
+      new URL("download.html#" + ticket, page.url()).href,
+    ]);
+    assert.ok(!(await page.content()).includes(ticket));
+    assert.equal(db.requests.some((request) => request.path === "/api/admin/chat-messages/204/attachment"), false);
+
+    await page.locator("#inbox-back").click();
+    await enter();
+    await page.evaluate(() => {
+      const now = performance.now.bind(performance);
+      window.documentClockOffset = 0;
+      performance.now = () => now() + window.documentClockOffset;
+    });
+    let releaseInitialTicket;
+    waitForTicket = new Promise((resolve) => { releaseInitialTicket = resolve; });
+    try {
+      await doc.press("Enter");
+      await page.getByText("Готовим ссылку…").waitFor();
+      db.messages.find((message) => message.id === 204).caption = "Изменение из SSE";
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      await page.locator("#inbox-history").getByText("Изменение из SSE").waitFor();
+      assert.equal(await doc.evaluate((el) => el === document.activeElement), true);
+      await page.evaluate(() => { window.documentClockOffset += 1100; });
+    } finally {
+      releaseInitialTicket();
+      waitForTicket = null;
+    }
+    const open = page.getByRole("button", { name: /Открыть в браузере · План.pdf/ });
+    await open.waitFor();
+    assert.equal(await open.evaluate((el) => el === document.activeElement), true);
+    assert.equal(await page.evaluate(() => navigator.userActivation.isActive), true);
+    assert.equal(await page.evaluate(() => window.openedDocuments.length), 1);
+    assert.ok(!(await page.content()).includes(ticket));
+    await open.press("Enter");
+    await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    assert.equal(await page.evaluate(() => window.openedDocuments.length), 2);
+    assert.equal(calls.length, 2);
+
+    await page.locator("#inbox-back").click();
+    await enter();
+    await page.evaluate(() => { window.activeGesture = false; });
+    await doc.click();
+    await open.waitFor();
+    await page.evaluate(() => {
+      const now = Date.now();
+      Date.now = () => now + 61_000;
+    });
+    await open.click();
+    await page.getByText("Срок ссылки истёк. Запросите новую ссылку.").waitFor();
+    assert.equal(await page.evaluate(() => window.openedDocuments.length), 2);
+
+    response = { status: 503, json: { detail: ticket } };
+    await page.getByRole("button", { name: "Повторить" }).click();
+    await page.getByText("Не удалось получить ссылку на документ.").waitFor();
+    assert.ok(!(await page.content()).includes(ticket));
+    response = { status: 200, json: { ticket, expires_in: 60 } };
+    let releaseTicket;
+    waitForTicket = new Promise((resolve) => { releaseTicket = resolve; });
+    const requested = page.waitForRequest("**" + ticketPath);
+    await page.getByRole("button", { name: "Повторить" }).click();
+    await requested;
+    const aborted = page.waitForEvent("requestfailed", (request) => request.url().endsWith(ticketPath));
+    await page.locator("#inbox-back").click();
+    try {
+      assert.match((await aborted).failure().errorText, /ABORTED/);
+    } finally {
+      releaseTicket();
+      waitForTicket = null;
+    }
+    await enter();
+    assert.equal(await open.count(), 0);
+
+    response = { status: 403, json: { detail: "access revoked" } };
+    await doc.click();
+    await page.locator("#inbox-dialog").waitFor({ state: "hidden" });
+    await page.locator("#inbox-open").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => window.openedDocuments.length), 2);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("Overlapping document requests reserve automatic handoff for the newest click", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push(...[204, 205].map((id) => ({
+      ...incoming(id), kind: "document", text: null,
+      attachment: { kind: "document", filename: id + ".pdf", size: 12, available: true },
+    })));
+    const { page } = await createPage();
+    const firstTicket = "A".repeat(43);
+    const secondTicket = "B".repeat(43);
+    let releaseFirst;
+    const firstResponse = new Promise((resolve) => { releaseFirst = resolve; });
+    const firstPath = "**/api/admin/chat-messages/204/download-ticket";
+    const secondPath = "**/api/admin/chat-messages/205/download-ticket";
+    const fulfill = (route, ticket) => route.fulfill({ json: { ticket, expires_in: 60 } });
+    await page.route(firstPath, async (route) => {
+      await firstResponse;
+      await fulfill(route, firstTicket);
+    });
+    let secondRequests = 0;
+    await page.route(secondPath, (route) => {
+      secondRequests++;
+      return fulfill(route, secondTicket);
+    });
+    await page.evaluate(() => {
+      window.openedDocuments = [];
+      performance.now = () => 5000;
+      Object.defineProperty(navigator, "userActivation", { value: { isActive: true } });
+      Telegram.WebApp.openLink = (url) => window.openedDocuments.push(new URL(url).hash.slice(1));
+    });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    try {
+      const firstRequested = page.waitForRequest(firstPath);
+      await page.getByRole("button", { name: /204\.pdf/ }).click();
+      await firstRequested;
+      await page.getByRole("button", { name: /205\.pdf/ }).click();
+      await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    } finally {
+      releaseFirst();
+    }
+    const firstOpen = page.getByRole("button", { name: /Открыть в браузере · 204\.pdf/ });
+    await firstOpen.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.openedDocuments), [secondTicket]);
+    const documentRequests = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith("/download-ticket")) documentRequests.push(request.url());
+    });
+    await firstOpen.press("Enter");
+    await page.getByText("Не открылось? Нажмите ещё раз.").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.openedDocuments), [secondTicket, firstTicket]);
+    assert.deepEqual(documentRequests, []);
+    assert.equal(secondRequests, 1);
+  });
+});
+
+test("External download cleans the fragment and exchanges once, then saves safe names from memory", async () => {
+  await withBackend(async ({ browser, createPage }) => {
+    const { page: miniApp } = await createPage();
+    const ticket = "M".repeat(43);
+    const origin = new URL(miniApp.url()).origin;
+    const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+    page.setDefaultTimeout(10000);
+    await page.context().addCookies([{ url: origin, name: "session", value: "private" }]);
+    const requests = [];
+    const traffic = [];
+    page.on("request", (request) => traffic.push(request.url()));
+    const exchange = "/api/admin/document-download";
+    const file = Buffer.from("Synthetic document bytes");
+    const disposition = (name) => "attachment; filename*=UTF-8''" + encodeURIComponent(name);
+    let response = {
+      status: 200,
+      headers: { "Content-Type": "application/octet-stream", "Content-Disposition": disposition("Отчёт №1.pdf") },
+      body: file,
+    };
+    await page.route("**" + exchange, async (route) => {
+      const request = route.request();
+      requests.push({ method: request.method(), headers: await request.allHeaders(), url: request.url() });
+      assert.equal(await page.evaluate(() => location.hash), "");
+      await route.fulfill(response);
+    });
+    const downloadUrl = origin + "/miniapp/download.html";
+    const visit = async () => {
+      const saved = page.waitForEvent("download");
+      await page.goto(downloadUrl + "#" + ticket);
+      return saved;
+    };
+
+    const downloaded = await visit();
+    assert.equal(downloaded.suggestedFilename(), "Отчёт №1.pdf");
+    assert.deepEqual(await readFile(await downloaded.path()), file);
+    const save = page.getByRole("button", { name: "Сохранить файл" });
+    const manuallySaved = page.waitForEvent("download");
+    await save.press("Enter");
+    assert.equal((await manuallySaved).suggestedFilename(), "Отчёт №1.pdf");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, "POST");
+    assert.equal(requests[0].url, origin + exchange);
+    assert.equal(requests[0].headers["x-download-ticket"], ticket);
+    for (const header of ["cookie", "referer", "x-telegram-init-data"]) {
+      assert.equal(requests[0].headers[header], undefined);
+    }
+    assert.ok(traffic.every((url) => url.startsWith(origin + "/") && !url.includes(ticket)));
+    assert.ok(!(await page.content()).includes(ticket));
+    assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+
+    await mkdir(screenshots, { recursive: true });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.screenshot({ path: resolve(screenshots, "document-download-" + colorScheme + ".png") });
+    }
+
+    await page.goto("about:blank");
+    await page.goBack();
+    await page.locator("#download-status").getByText(/Откройте документ снова/).waitFor();
+    assert.equal(page.url(), downloadUrl);
+    assert.equal(await save.isVisible(), false);
+    assert.equal(requests.length, 1);
+
+    await page.goto("about:blank");
+    for (const [filename, expected] of [
+      ["..\\общий/Документ.docx", "Документ.docx"], ["report.pdf.exe", "report.pdf.exe.bin"],
+      [".hidden.pdf", "document.bin"], ["без расширения", "без расширения.bin"],
+    ]) {
+      response.headers["Content-Disposition"] = disposition(filename);
+      await page.goto(downloadUrl + "#" + ticket);
+      await page.getByText(expected, { exact: true }).waitFor();
+      await page.goto("about:blank");
+    }
+    response = { status: 403, json: { detail: ticket } };
+    await page.goto(downloadUrl + "#" + ticket);
+    await page.getByText(/Срок ссылки истёк или она уже использована/).waitFor();
+    assert.equal(await save.isVisible(), false);
+    assert.ok(!(await page.content()).includes(ticket));
+    const afterDenied = requests.length;
+    await page.reload();
+    await page.getByText(/Ссылка недействительна/).waitFor();
+    assert.equal(requests.length, afterDenied);
+
+    await page.goto("about:blank");
+    await page.goto(downloadUrl + "#invalid");
+    assert.equal(page.url(), downloadUrl);
+    assert.equal(requests.length, afterDenied);
+    await page.route(origin + "/embed-test", (route) => route.fulfill({
+      contentType: "text/html",
+      body: '<iframe src="' + downloadUrl + '#' + ticket + '"></iframe>',
+    }));
+    await page.goto(origin + "/embed-test");
+    const frame = page.frameLocator("iframe");
+    await frame.getByText(/Ссылка недействительна/).waitFor();
+    assert.equal(await frame.locator("body").evaluate(() => location.hash), "");
+    assert.equal(requests.length, afterDenied);
+
+    response = { status: 302, headers: { Location: origin + "/must-not-follow" }, body: "" };
+    await page.goto(downloadUrl + "#" + ticket);
+    await page.getByText(/Не удалось получить документ/).waitFor();
+    assert.ok(!traffic.includes(origin + "/must-not-follow"));
+    response = { status: 200, contentType: "text/html", body: "<h2>Unexpected HTML</h2>" };
+    await page.goto("about:blank");
+    await page.goto(downloadUrl + "#" + ticket);
+    await page.getByText(/Не удалось получить документ/).waitFor();
+    assert.equal(await save.isVisible(), false);
+    assert.equal(await page.getByText("Unexpected HTML").count(), 0);
+  });
+});

@@ -92,6 +92,11 @@ class SendAdditionalPayoutIn(BaseModel):
         return values
 
 
+class DocumentDownloadTicketOut(BaseModel):
+    ticket: str
+    expires_in: int
+
+
 class AdminEventsTokenOut(BaseModel):
     expires_in: int
 

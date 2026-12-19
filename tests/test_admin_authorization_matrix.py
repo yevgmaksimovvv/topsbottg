@@ -25,6 +25,7 @@ ADMIN_ROUTES = [
     ("GET", "/api/admin/conversations/summary", None),
     ("GET", "/api/admin/conversations/10/messages", None),
     ("GET", "/api/admin/chat-messages/10/attachment", None),
+    ("POST", "/api/admin/chat-messages/10/download-ticket", None),
     ("POST", "/api/admin/conversations/10/messages", {"text": "Привет"}),
     ("POST", "/api/admin/conversations/10/attachments", None),
     ("POST", "/api/admin/conversations/10/read", {"last_read_message_id": 1}),
@@ -72,8 +73,9 @@ def test_admin_route_inventory_is_complete(app):
         (method, _route_template(path))
         for method, path, _body in ADMIN_ROUTES
     }
-    # SSE access uses short-lived one-time tokens and has its own tests.
-    assert declared - {("GET", "/api/admin/events")} == covered
+    # These routes use single-use credentials and have dedicated authorization tests.
+    ticket_routes = {("GET", "/api/admin/events"), ("POST", "/api/admin/document-download")}
+    assert declared == covered | ticket_routes
 
 
 def _route_template(path: str) -> str:

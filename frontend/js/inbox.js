@@ -56,6 +56,8 @@ const inbox = {
   mediaSizes: new Map(),
   mediaRequests: new Map(),
   mediaErrors: new Map(),
+  documentDownloads: new Map(),
+  lastDocumentDownloadId: null,
   mediaObserver: null,
   viewerPendingId: null,
 };
@@ -147,7 +149,18 @@ function trimMediaCache() {
   if (changed) syncMedia();
 }
 
+function clearDocumentDownloads() {
+  for (const download of inbox.documentDownloads.values()) {
+    download.controller?.abort();
+    clearTimeout(download.timer);
+    download.ticket = null;
+  }
+  inbox.documentDownloads.clear();
+  inbox.lastDocumentDownloadId = null;
+}
+
 function clearMedia() {
+  clearDocumentDownloads();
   inbox.mediaObserver?.disconnect();
   inbox.mediaObserver = null;
   for (const controller of inbox.mediaRequests.values()) controller.abort();
@@ -392,6 +405,7 @@ function showNewDialog() {
 
 function showList() {
   leaveCampaignScreens();
+  clearDocumentDownloads();
   ++inbox.historyRequest;
   ++inbox.newRequest;
   ++inbox.openRequest;
@@ -454,6 +468,7 @@ function mediaMarkup(message) {
   const meta = size ? " · " + size : "";
   const unavailable = !attachment.available || !Number.isSafeInteger(id) || id <= 0;
   const error = inbox.mediaErrors.get(id);
+  const download = inbox.documentDownloads.get(id);
   let content;
   if (kind === "photo" && !unavailable) {
     content = '<button type="button" class="inbox-photo-button" data-inbox-view-photo="' + id +
@@ -469,8 +484,11 @@ function mediaMarkup(message) {
         '">▶ Голосовое сообщение' + text(attachment.duration ? " · " + attachment.duration + " с" : "") +
         text(meta) + '</button>';
   } else if (!unavailable) {
-    content = '<button type="button" class="inbox-media-link" data-inbox-download="' + id +
-      '">↓ ' + text(name) + text(meta) + '</button>';
+    const action = download?.ticket ? "Открыть в браузере · " : "↓ ";
+    content = '<button type="button" class="inbox-media-link" data-inbox-download="' + id + '"' +
+      (download?.controller || download?.cooldown ? ' aria-disabled="true"' : "") +
+      (download?.controller ? ' aria-busy="true"' : "") + '>' +
+      action + text(name) + text(meta) + '</button>';
   } else {
     content = '<span class="inbox-media-unavailable">' + text(name) + text(meta) +
       (message.delivery_status === "queued" || message.delivery_status === "sending"
@@ -478,8 +496,12 @@ function mediaMarkup(message) {
   }
   return '<div class="inbox-attachment">' + content +
     (error ? '<div class="inbox-media-error" role="status">' + text(error) +
-      '<button type="button" data-inbox-reload-media="' + id + '">Повторить</button></div>' : "") +
-    '</div>';
+      (download?.ticket ? "" :
+        '<button type="button" data-inbox-reload-media="' + id + '">Повторить</button>') + '</div>' : "") +
+    (download?.controller ?
+      '<div class="inbox-document-status" role="status">Готовим ссылку…</div>' :
+      inbox.lastDocumentDownloadId === id && download?.opened ?
+        '<div class="inbox-document-status" role="status">Не открылось? Нажмите ещё раз.</div>' : "") + '</div>';
 }
 
 function syncMedia() {
@@ -510,6 +532,97 @@ function syncMedia() {
     inbox.mediaObserver = observer;
     for (const photo of pending) observer.observe(photo);
   }
+}
+
+async function downloadDocument(message, focusFrom) {
+  const webApp = telegramWebApp();
+  if (typeof webApp?.openLink !== "function") return loadMedia(message, { download: true });
+  const id = Number(message.id);
+  const client = inbox.client;
+  const conversationId = inbox.current?.id;
+  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
+      !client || !isOpen() || conversationId !== message.conversation_id) return;
+  const update = () => {
+    const active = document.activeElement;
+    if (active?.dataset.inboxDownload === String(id)) focusFrom = active;
+    renderHistory({ preserveScroll: true, focusFrom });
+  };
+  const pending = inbox.documentDownloads.get(id);
+  if (pending?.controller || pending?.cooldown) return;
+  inbox.lastDocumentDownloadId = id;
+  if (pending?.ticket) {
+    openDocumentInBrowser(id, pending, webApp, update);
+    return;
+  }
+
+  const clickedAt = performance.now();
+  const controller = new AbortController();
+  const expiresAt = Date.now() + 60_000;
+  const download = { controller, ticket: null, expiresAt, timer: null };
+  inbox.documentDownloads.set(id, download);
+  inbox.mediaErrors.delete(id);
+  update();
+  const isCurrent = () => inbox.documentDownloads.get(id) === download &&
+    inbox.client === client && inbox.current?.id === conversationId && isOpen();
+  try {
+    const { ticket, expires_in } = await client.documentDownloadTicket(id, { signal: controller.signal }) || {};
+    if (!isCurrent()) return;
+    if (typeof ticket !== "string" || ticket.length !== 43 || !/^[A-Za-z0-9_-]+$/.test(ticket) || expires_in !== 60) {
+      throw new Error("Сервер не выдал ссылку на документ.");
+    }
+    download.controller = null;
+    download.ticket = ticket;
+    download.timer = window.setTimeout(() => expireDocumentDownload(id, download, update), expiresAt - Date.now());
+    // Telegram accepts one handoff per gesture and ignores gestures older than one second.
+    if (inbox.lastDocumentDownloadId === id && navigator.userActivation?.isActive &&
+        performance.now() - clickedAt < 900) {
+      openDocumentInBrowser(id, download, webApp, update);
+    } else {
+      update();
+    }
+  } catch (error) {
+    if (!isCurrent() || isAbort(error) || handleRequestError(error)) return;
+    inbox.documentDownloads.delete(id);
+    inbox.mediaErrors.set(id, error?.status === 404 ? "Файл больше недоступен." :
+      "Не удалось получить ссылку на документ.");
+    update();
+  }
+}
+
+function expireDocumentDownload(id, download, update) {
+  clearTimeout(download.timer);
+  download.ticket = null;
+  inbox.documentDownloads.delete(id);
+  inbox.mediaErrors.set(id, "Срок ссылки истёк. Запросите новую ссылку.");
+  update();
+}
+
+function openDocumentInBrowser(id, download, webApp, update) {
+  if (Date.now() >= download.expiresAt) {
+    expireDocumentDownload(id, download, update);
+    return;
+  }
+  const url = new URL("../download.html", import.meta.url);
+  try {
+    if (url.origin !== location.origin) throw new Error();
+    url.hash = download.ticket;
+    if (webApp.openLink(url.href) === false) throw new Error();
+  } catch {
+    // The native client can reject a handoff after the original gesture has ended.
+    inbox.mediaErrors.set(id, "Не удалось открыть браузер. Нажмите «Открыть в браузере».");
+    update();
+    return;
+  }
+  download.ticket = null;
+  download.opened = download.cooldown = true;
+  clearTimeout(download.timer);
+  inbox.mediaErrors.delete(id);
+  // A fast response can arrive between clicks of a double click.
+  download.timer = window.setTimeout(() => {
+    download.cooldown = false;
+    update();
+  }, 1000);
+  update();
 }
 
 async function loadMedia(message, { download = false, focusFrom = null } = {}) {
@@ -627,8 +740,14 @@ function reconcileHistory(list, markup, focusFrom) {
       for (const img of comparable.querySelectorAll("[data-inbox-photo]")) img.removeAttribute("src");
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
-    if (node !== previous && focusFrom && previous?.contains(focusFrom)) {
-      focusTo = newAudio || proposed.querySelector("[data-inbox-reload-media]");
+    if (node !== previous && previous) {
+      if (oldMedia?.contains(active) && active.hasAttribute("data-inbox-download")) {
+        focusFrom = active;
+        focusTo = proposed.querySelector("[data-inbox-download]");
+      } else if (focusFrom && previous.contains(focusFrom)) {
+        focusTo = proposed.querySelector("[data-inbox-download]") ||
+          newAudio || proposed.querySelector("[data-inbox-reload-media]");
+      }
     }
     prepared.push(node);
   }
@@ -1145,6 +1264,11 @@ export function configureInboxClient(client) {
 export function bindInbox() {
   if (bound) return;
   bound = true;
+  window.addEventListener("pagehide", () => {
+    if (!inbox.documentDownloads.size) return;
+    clearDocumentDownloads();
+    if (isOpen()) renderHistory({ preserveScroll: true });
+  });
   el("inbox-open")?.addEventListener("click", openInbox);
   bindCampaignControls();
   el("inbox-campaign-new")?.addEventListener("click", () =>
@@ -1217,11 +1341,13 @@ export function bindInbox() {
         download?.dataset.inboxDownload || reload?.dataset.inboxReloadMedia);
       const message = inbox.messages.find((item) => Number(item.id) === messageId);
       if (message) {
-        if (download) void loadMedia(message, { download: true });
+        if (message.kind === "document" && (download || reload)) {
+          void downloadDocument(message, mediaTarget);
+        } else if (download) void loadMedia(message, { download: true });
         else if (voice || reload) {
           const focusFrom = message.kind === "voice" && event.detail === 0 &&
             document.activeElement === mediaTarget ? mediaTarget : null;
-          void loadMedia(message, { download: Boolean(reload) && message.kind === "document", focusFrom });
+          void loadMedia(message, { focusFrom });
         } else if (photo) {
           inbox.viewerPendingId = messageId;
           const show = (url) => {

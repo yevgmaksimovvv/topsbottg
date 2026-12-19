@@ -1687,6 +1687,12 @@ textarea::placeholder {
   height: 44px;
 }
 .inbox-attachment audio:focus-visible { outline: 2px solid var(--accent); }
+.inbox-document-status {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .inbox-media-error {
   display: flex;
   flex-wrap: wrap;
