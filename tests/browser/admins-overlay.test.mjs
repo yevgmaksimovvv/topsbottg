@@ -507,3 +507,30 @@ test("permission writes distinguish validation, conflict and lost response", asy
     assert.equal(state.members.length, 2);
   });
 });
+
+test("Permission denial clears cached rows after closing the dialog during a write", async () => {
+  await browserFixture("owner", async ({ page }) => {
+    const opener = page.locator("#admins-open");
+    const directory = page.locator("#admins-members");
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/admin-grants/555", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({ status: 403, json: { detail: "owner only" } });
+    });
+    try {
+      await opener.click();
+      await directory.getByRole("button", { name: "Отозвать", exact: true }).click();
+      await directory.getByRole("button", { name: "Да, отозвать" }).click();
+      await started.promise;
+      await page.locator("#admins-close").click();
+      await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+    } finally {
+      held.resolve();
+    }
+    await opener.waitFor({ state: "hidden" });
+    assert.equal(await directory.locator(".admins-member").count(), 0);
+    await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+  });
+});

@@ -1078,6 +1078,15 @@ async function deliverPending(pending) {
   const isCurrent = () => client === inbox.client && inbox.openRequest === generation &&
     inbox.current?.id === id && isOpen();
   const needsCheck = pending.delivery_status === "unconfirmed";
+  const pendingRow = () => el("inbox-messages")
+    .querySelector(`[data-inbox-message="${CSS.escape(pending.id)}"]`);
+  if (needsCheck && pendingRow()?.contains(document.activeElement)) {
+    pendingRow().focus({ preventScroll: true });
+  }
+  const restoreCheckFocus = () => {
+    const row = pendingRow();
+    if (row === document.activeElement) row.querySelector("[data-inbox-retry]")?.focus({ preventScroll: true });
+  };
   const send = el("inbox-send");
   inbox.sending = true;
   send.disabled = true;
@@ -1091,6 +1100,7 @@ async function deliverPending(pending) {
         pending.delivery_status = "unconfirmed";
         status("inbox-compose-status", "Не удалось сверить историю. Проверьте соединение и повторите сверку.");
         renderHistory();
+        restoreCheckFocus();
         return;
       }
     }
@@ -1126,6 +1136,7 @@ async function deliverPending(pending) {
         ? "Сервер не подтвердил отправку. Сверьте историю через кнопку под этим сообщением."
         : error.message);
       renderHistory();
+      if (uncertain) restoreCheckFocus();
     }
   } finally {
     if (client === inbox.client) {

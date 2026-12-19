@@ -311,6 +311,7 @@ async function searchCandidate(append = false) {
 async function mutateAdmin(action) {
   if (!canChangeRights()) return;
   const generation = dialogGeneration;
+  const initData = state.initData;
   busy = true;
   operationError = "";
   renderDirectory();
@@ -319,7 +320,7 @@ async function mutateAdmin(action) {
     await action();
     written = true;
   } catch (error) {
-    if (!isCurrentDialog(generation) || handleAccessError(error)) return;
+    if (state.initData !== initData || handleAccessError(error) || !isCurrentDialog(generation)) return;
     operationError = error.message;
     if (isUnconfirmedWrite(error) || error.status === 409 || error.status === 404) {
       directoryState = "stale";

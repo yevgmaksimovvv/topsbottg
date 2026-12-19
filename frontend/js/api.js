@@ -275,6 +275,8 @@ async function loadStudyGroups() {
 async function loadPayouts({ silent = false, loadMore = false, resetHistory = false } = {}) {
   if (!canUseApi()) return;
   const initData = state.initData;
+  const createIntent = state.payoutCreateIntent?.uncertain &&
+    !state.payoutCreateIntent.historyChecked ? state.payoutCreateIntent : null;
   if (!resetHistory && payoutsRecovery) {
     if (!loadMore) return deferPayoutsRefresh(silent);
     // Defer cursor pagination until recovery has installed the new first page.
@@ -308,6 +310,10 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
         ? state.payouts.filter((item) => !ids.has(Number(item.id)) &&
           Number(item.id) < Number(payouts.at(-1)?.id)) : [])];
       if (!keepOlder) state.payoutsHasMore = payouts.length === limit;
+    }
+    if (!loadMore && createIntent && state.payoutCreateIntent === createIntent) {
+      createIntent.historyChecked = true;
+      renderActionState();
     }
     renderPayouts();
   } catch (error) {
@@ -851,6 +857,7 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
         body: JSON.stringify({ expected_snapshot_version: expectedSnapshotVersion }),
       },
     );
+    if (state.initData !== initData) return;
     if (isCurrentPayout()) {
       delete state.recipientOperationError[id];
       setToastAndRender(`Оплата получателя в выплате #${payoutId} отмечена.`);
@@ -869,16 +876,19 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
       const message = "Сервер не подтвердил отметку оплаты. Сверьте статус получателя и уже выполненный перевод. Не переводите повторно.";
       if (isSelectedPayout()) {
         state.recipientRefreshRequired[id] = true;
-        state.recipientOperationError[id] = message;
         state.expandedRecipients.add(id);
-        const refreshed = await refreshSelectedPayout({ silent: true });
-        if (state.initData !== initData || !isSelectedPayout()) return;
+        const verification = refreshSelectedPayout({ silent: true });
+        const verificationId = state.selectedPayoutRequestId;
+        const refreshed = await verification;
+        if (state.initData !== initData || !isSelectedPayout() ||
+            state.selectedPayoutRequestId !== verificationId) return;
         const paid = refreshed && state.recipients.some((item) =>
           Number(item.id) === id && item.status === "paid");
         if (paid) {
           delete state.recipientOperationError[id];
           setToastAndRender("Статус обновлён. Получатель отмечен выплаченным.");
         } else {
+          state.recipientOperationError[id] = message;
           setErrorAndRender(message);
         }
       } else {
@@ -895,8 +905,11 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
         state.recipientRefreshRequired[id] = true;
         state.recipientOperationError[id] = message;
         renderApp();
-        const refreshed = await refreshSelectedPayout();
-        if (!refreshed && isSelectedPayout()) {
+        const verification = refreshSelectedPayout();
+        const verificationId = state.selectedPayoutRequestId;
+        const refreshed = await verification;
+        if (!refreshed && state.initData === initData && isSelectedPayout() &&
+            state.selectedPayoutRequestId === verificationId) {
           state.recipientOperationError[id] = `${message} Не удалось обновить выплату. Повторите загрузку данных.`;
           renderApp();
         }
@@ -908,8 +921,11 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
         state.expandedRecipients.add(id);
         state.recipientOperationError[id] = transferConflict;
         renderApp();
-        const refreshed = await refreshSelectedPayout();
-        if (!refreshed && isSelectedPayout()) {
+        const verification = refreshSelectedPayout();
+        const verificationId = state.selectedPayoutRequestId;
+        const refreshed = await verification;
+        if (!refreshed && state.initData === initData && isSelectedPayout() &&
+            state.selectedPayoutRequestId === verificationId) {
           state.recipientRefreshRequired[id] = true;
           state.recipientOperationError[id] = `${transferConflict} Не удалось загрузить актуальные реквизиты. Обновите выплату.`;
           renderApp();

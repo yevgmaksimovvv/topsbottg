@@ -336,7 +336,7 @@ function bindEvents() {
             return;
           }
           const intent = state.payoutCreateIntent;
-          if (!intent) return;
+          if (!intent || (intent.uncertain && !intent.historyChecked)) return;
           showConfirmation({
             title: "Начать новую выплату?",
             content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",

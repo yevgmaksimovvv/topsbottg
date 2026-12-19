@@ -64,6 +64,7 @@ export async function createPayout() {
     };
   }
   const intent = state.payoutCreateIntent;
+  if (intent.uncertain && !intent.historyChecked) return;
   const initData = state.initData;
   const startingPayoutId = Number(state.selectedPayoutId || 0);
   const startingRequestId = state.selectedPayoutRequestId;
@@ -133,6 +134,7 @@ export async function createPayout() {
       intent.rejected = true;
     } else if (isUnconfirmedWrite(e) || intent.uncertain) {
       intent.uncertain = true;
+      intent.historyChecked = false;
       await loadPayouts({ silent: true });
     } else {
       state.payoutCreateIntent = null;
@@ -147,7 +149,9 @@ export async function createPayout() {
     if (canRestoreFocus) {
       const destination = state.payoutCreateCompleted
         ? $("create-success")
-        : document.querySelector('[data-action="create-payout"]');
+        : intent.uncertain && !intent.historyChecked
+          ? $("create-check-history")
+          : document.querySelector('[data-action="create-payout"]');
       destination.focus();
     }
   }

@@ -548,6 +548,19 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-history").getByText("Повтор с тем же ключом").waitFor();
     await page.locator("#inbox-history").getByText("Результат неизвестен").waitFor();
+    const reconcile = page.getByRole("button", { name: "Сверить и повторить" });
+    await page.route("**/api/admin/conversations/11/messages?*", (route) =>
+      route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await reconcile.press("Enter");
+    await page.locator("#inbox-compose-status").getByText(/Не удалось сверить историю/).waitFor();
+    await reconcile.waitFor();
+    assert.equal(await reconcile.evaluate((node) => node === document.activeElement), true);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, "failed-chat-check-keyboard.png") });
+    }
+    assert.equal(db.requests.filter((req) => req.method === "POST" &&
+      req.path === "/api/admin/conversations/11/messages").length, 1);
     const check = page.waitForRequest((req) => req.method() === "GET" &&
       new URL(req.url()).pathname === "/api/admin/conversations/11/messages");
     await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
