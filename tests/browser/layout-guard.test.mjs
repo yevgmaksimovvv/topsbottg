@@ -24,14 +24,14 @@ for (const width of [320, 390, 768]) {
             <span>Текущая: #125 · 01.11 – 15.11 · Ожидает подтверждения · Выплачено: 8 из 12</span>
             <div class="history-payout-actions">
               <button class="button button-quiet" data-action="clear-payout">Снять выбор</button>
-              <button class="button button-quiet" data-action="delete-payout">Удалить выплату</button>
+              <details class="history-payout-menu"><summary class="button button-quiet">Ещё</summary></details>
             </div>
           </div></section></main></body></html>`;
         await page.setContent(html);
         await page.addStyleTag({ content: await readFile(resolve(root, "frontend/styles.css"), "utf8") });
         const result = await page.evaluate(() => {
           const first = document.querySelector('[data-action="clear-payout"]').getBoundingClientRect();
-          const second = document.querySelector('[data-action="delete-payout"]').getBoundingClientRect();
+          const second = document.querySelector('.history-payout-menu summary').getBoundingClientRect();
           const box = document.querySelector("#history-current-context").getBoundingClientRect();
           const textFit = (selector) => {
             const button = document.querySelector(selector);
@@ -57,7 +57,7 @@ for (const width of [320, 390, 768]) {
           };
           return {
             clearText: textFit('[data-action="clear-payout"]'),
-            deleteText: textFit('[data-action="delete-payout"]'),
+            moreText: textFit('.history-payout-menu summary'),
             docWidth: document.documentElement.scrollWidth,
             viewport: innerWidth,
             first: { left: first.left, right: first.right, top: first.top, width: first.width },
@@ -70,7 +70,7 @@ for (const width of [320, 390, 768]) {
         assert.ok(Math.abs(result.first.top - result.second.top) <= 1, `Buttons should share a row: ${JSON.stringify(result)}`);
         assert.ok(result.first.right + 3 <= result.second.left, `Overlapping buttons: ${JSON.stringify(result)}`);
         assert.ok(result.first.left >= result.box.left && result.second.right <= result.box.right, `Actions outside context: ${JSON.stringify(result)}`);
-        for (const button of [result.clearText, result.deleteText]) {
+        for (const button of [result.clearText, result.moreText]) {
           assert.ok(button.lines >= 1 && button.lines <= 2,
             `Unexpected button label layout: ${JSON.stringify(result)}`);
           assert.equal(button.overflow, false,

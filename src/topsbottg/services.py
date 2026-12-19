@@ -46,6 +46,7 @@ from topsbottg.models import (
     PaymentProfile,
     PaymentReply,
     Payout,
+    PayoutDeliveryFailure,
     PayoutReadyNotification,
     PayoutRecipient,
     PayoutStatus,
@@ -254,6 +255,14 @@ class SnapshotVersionConflict(ValueError):
 
 class PayoutClosedConflict(ValueError):
     """Payment may not be recorded for a closed or cancelled payout."""
+
+
+class PayoutDeliveryRetryConflict(ValueError):
+    """The recorded delivery outcome prohibits retry."""
+
+
+class PayoutHideConflict(ValueError):
+    """The payout cannot be hidden with the reviewed status."""
 
 
 class AdditionalPayoutConflict(ValueError):
@@ -1335,6 +1344,7 @@ async def retry_failed_recipient(
             raise ValueError("Повторная отправка для закрытой выплаты недоступна.")
         locked_recipient = await session.scalar(
             select(PayoutRecipient)
+            .options(selectinload(PayoutRecipient.user), selectinload(PayoutRecipient.payment_replies))
             .where(PayoutRecipient.id == recipient.id)
             .with_for_update()
             .execution_options(populate_existing=True)
@@ -1342,11 +1352,22 @@ async def retry_failed_recipient(
         if locked_recipient is None or locked_recipient.status != RecipientStatus.failed.value:
             raise ValueError("recipient can only be retried from failed")
         recipient = locked_recipient
+        failure = recipient.delivery_failure
+        if failure is PayoutDeliveryFailure.rate_limited:
+            retry_not_before = recipient.delivery_retry_not_before
+            if retry_not_before is None or retry_not_before > utcnow():
+                raise PayoutDeliveryRetryConflict("Telegram временно ограничил отправку. Повтор пока недоступен.")
+        elif failure is not PayoutDeliveryFailure.local_error:
+            if failure is PayoutDeliveryFailure.rejected:
+                raise PayoutDeliveryRetryConflict("Telegram окончательно отклонил сообщение.")
+            raise PayoutDeliveryRetryConflict("Исход отправки неизвестен. Проверьте Telegram.")
         if payout.status == PayoutStatus.partially_failed.value:
             payout.status = PayoutStatus.sending.value
         recipient.status = RecipientStatus.pending.value
         recipient.failed_at = None
         recipient.failure_reason = None
+        recipient.failure_code = None
+        recipient.retry_not_before = None
         await session.flush()
         await log_audit(
             session,
@@ -1748,7 +1769,9 @@ async def recover_stale_sending(session: AsyncSession, *, stale_after_minutes: i
                 .values(
                     status=RecipientStatus.failed.value,
                     failed_at=utcnow(),
-                    failure_reason="Исход отправки неизвестен после сбоя. Проверьте Telegram перед повтором.",
+                    failure_reason=PayoutDeliveryFailure.outcome_unknown.message,
+                    failure_code=PayoutDeliveryFailure.outcome_unknown.value,
+                    retry_not_before=None,
                 )
             )
             count = int(getattr(result, "rowcount", 0) or 0)
@@ -1855,7 +1878,9 @@ async def finalize_payout_after_worker(session: AsyncSession, payout: Payout) ->
     return payout
 
 
-async def delete_payout(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> None:
+async def delete_payout(
+    session: AsyncSession, payout: Payout, *, actor_telegram_id: int, expected_status: PayoutStatus
+) -> None:
     locked_payout = await session.scalar(
         select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
     )
@@ -1863,7 +1888,9 @@ async def delete_payout(session: AsyncSession, payout: Payout, *, actor_telegram
         raise ValueError("payout not found")
     payout = locked_payout
     if payout.status == PayoutStatus.sending.value:
-        raise PayoutClosedConflict("payout_sending")
+        raise PayoutHideConflict("payout_sending")
+    if payout.status != expected_status:
+        raise PayoutHideConflict("payout_status_changed")
     previous = payout.status
     if payout.status not in {PayoutStatus.draft.value, PayoutStatus.completed.value}:
         payout.status = PayoutStatus.cancelled.value
