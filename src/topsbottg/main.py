@@ -10,7 +10,7 @@ import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.methods import GetUpdates
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from topsbottg.admin_events import PostgresAdminEvents
@@ -20,13 +20,14 @@ from topsbottg.config import Settings, get_settings
 from topsbottg.db import make_engine, make_session_factory
 from topsbottg.fsm_storage import DatabaseFSMStorage
 from topsbottg.logging_utils import log_event
-from topsbottg.worker import run_worker
+from topsbottg.worker import WorkerProgress, run_worker, worker_heartbeat_status
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 ROLE_LOCK_CHECK_INTERVAL = 3
 ROLE_LOCK_CHECK_TIMEOUT = 3
+POLLING_HEARTBEAT_MAX_AGE = 60
 # Let the former owner detect a broken connection and cancel its long poll.
 POLLING_HANDOVER_SECONDS = ROLE_LOCK_CHECK_INTERVAL + ROLE_LOCK_CHECK_TIMEOUT + 0.25
 
@@ -247,10 +248,12 @@ def create_runtime(settings: Settings) -> FastAPI:
                     )
                     app.state.bot_task.add_done_callback(restart_if_background_task_stops)
                 if worker:
+                    app.state.worker_progress = WorkerProgress()
                     app.state.worker_task = asyncio.create_task(
                         run_worker(
                             bot, session_factory, settings, stop_event,
                             heartbeat=lambda stamp: setattr(app.state, "worker_heartbeat", stamp),
+                            progress=app.state.worker_progress,
                         ),
                         name="delivery-worker",
                     )
@@ -275,6 +278,30 @@ def create_runtime(settings: Settings) -> FastAPI:
                 if worker_task is not None:
                     await asyncio.gather(worker_task, return_exceptions=True)
 
+    def background_status(name: str) -> str:
+        task = getattr(app.state, "bot_task" if name == "polling" else "worker_task", None)
+        if app.state.stop_event.is_set():
+            return "stopping"
+        if task is None or task.done():
+            return "task_stopped"
+        stamp = getattr(app.state, f"{name}_heartbeat", None)
+        now = asyncio.get_running_loop().time()
+        if name == "worker":
+            return worker_heartbeat_status(stamp, now, app.state.worker_progress)
+        if stamp is None:
+            return "heartbeat_missing"
+        if now - stamp > POLLING_HEARTBEAT_MAX_AGE:
+            return "heartbeat_stale"
+        return "ok"
+
+    async def background_health(request: Request) -> JSONResponse:
+        if request.client is None or request.client.host != "127.0.0.1":
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return JSONResponse({
+            name: background_status(name)
+            for name, enabled in (("polling", polling), ("worker", worker)) if enabled
+        })
+
     async def split_healthz() -> JSONResponse:
         try:
             async with asyncio.timeout(5):
@@ -285,12 +312,7 @@ def create_runtime(settings: Settings) -> FastAPI:
         if role == "web":
             checks["events"] = broadcaster is not None and broadcaster.ready.is_set()
         else:
-            task = getattr(app.state, "bot_task" if polling else "worker_task", None)
-            stamp = getattr(app.state, "polling_heartbeat" if polling else "worker_heartbeat", float("-inf"))
-            checks[role] = (
-                task is not None and not task.done()
-                and asyncio.get_running_loop().time() - stamp <= (60 if polling else 30)
-            )
+            checks[role] = background_status(role) == "ok"
         ready = all(checks.values()) and not app.state.stop_event.is_set()
         return JSONResponse(
             {"status": "ok" if ready else "error", "checks": {
@@ -303,6 +325,8 @@ def create_runtime(settings: Settings) -> FastAPI:
         app = create_app(settings, session_factory, broadcaster=broadcaster, lifespan=lifespan)
     else:
         app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    if polling or worker:
+        app.add_api_route("/_internal/background-health", background_health, methods=["GET"], include_in_schema=False)
     if role != "combined":
         if web:
             # The web role does not depend on the Bot API health probe.
