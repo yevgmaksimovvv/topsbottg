@@ -2670,3 +2670,118 @@ test("An oversized document ticket gives a permanent failure without a retry pro
     assert.equal(await page.locator("#download-save").isVisible(), false);
   });
 });
+
+test("Named inbox areas are reachable by keyboard and the last message stays visible as the viewport shrinks", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push(...Array.from({ length: 18 }, (_, index) => incoming(203 + index)));
+    db.users.push(...Array.from({ length: 10 }, (_, index) => ({
+      id: 20 + index, full_name: "Тестовый адресат " + (20 + index),
+    })));
+    const { page, errors } = await createPage();
+    const opener = page.getByRole("button", { name: "Сообщения", exact: true });
+    const row = page.locator('[data-inbox-conversation="11"]');
+    await opener.press("Enter");
+    await row.press("Enter");
+    const history = page.getByRole("region", { name: "Сообщения диалога" });
+    const last = history.locator('[data-inbox-message="220"]');
+    await last.waitFor();
+    assert.equal(await page.locator(":focus").getAttribute("id"), "inbox-conversation-name");
+    await page.keyboard.press("Tab");
+    assert.equal(await history.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await history.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      await history.press("End");
+      await page.waitForFunction(() => {
+        const node = document.querySelector("#inbox-history");
+        return node.scrollHeight - node.clientHeight - node.scrollTop <= 2;
+      });
+      await page.locator("#inbox-text").focus();
+      const setHeight = (height) => page.evaluate((height) => {
+        const webApp = window.Telegram.WebApp;
+        webApp.viewportHeight = height;
+        for (const callback of webApp.__callbacks.viewportChanged) callback();
+      }, height);
+      await setHeight(430);
+      await page.waitForFunction(() => {
+        const history = document.querySelector("#inbox-history").getBoundingClientRect();
+        const last = document.querySelector('[data-inbox-message="220"]').getBoundingClientRect();
+        const composer = document.querySelector("#inbox-composer").getBoundingClientRect();
+        return last.top >= history.top && last.bottom <= history.bottom + 1 &&
+          history.bottom <= composer.top && composer.bottom <= 431;
+      });
+      await setHeight(844);
+    }
+
+    await page.keyboard.press("Escape");
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    await opener.press("Enter");
+    await page.locator("#inbox-campaign-new").press("Enter");
+    const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
+    await choices.getByRole("checkbox").first().waitFor();
+    await page.locator("#campaign-user-filter").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await choices.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await choices.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+    const options = choices.getByRole("checkbox");
+    const optionCount = await options.count();
+    for (let index = 0; index < optionCount; index++) await page.keyboard.press("Tab");
+    const finalChoice = options.last();
+    assert.equal(await finalChoice.evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await finalChoice.isChecked(), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("Telegram themeChanged keeps attachment text and action fills readable for custom colors", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(203),
+      kind: "document",
+      attachment: {
+        kind: "document", filename: "пример.txt", size: 12, mime_type: "text/plain", available: true,
+      },
+    });
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator('[data-inbox-conversation="11"]').click();
+    await page.getByRole("button", { name: /пример\.txt/ }).waitFor();
+
+    const cases = [
+      { dark: false, bg: "#fff1ea", surface: "#ffece3", field: "#ffeedf", accent: "#ead3ca" },
+      { dark: true, bg: "#292033", surface: "#342840", field: "#30253c", accent: "#613967" },
+      { dark: false, bg: "#fff1ea", surface: "#100f1a", field: "#ffeedf", accent: "#ead3ca" },
+    ];
+    for (const { dark, bg, surface, field, accent } of cases) {
+      const pairs = await page.evaluate(({ dark, bg, surface, field, accent }) => {
+        const app = window.Telegram.WebApp;
+        app.colorScheme = dark ? "dark" : "light";
+        app.themeParams = {
+          bg_color: bg, secondary_bg_color: surface, section_bg_color: field,
+          text_color: field, hint_color: bg, button_color: accent, button_text_color: accent,
+        };
+        for (const callback of app.__callbacks.themeChanged) callback();
+        return ["[data-inbox-download]", ".inbox-message-body", "#inbox-send"].map((selector) => {
+          const element = document.querySelector(selector);
+          const fill = element.closest(selector === ".inbox-message-body" ? ".inbox-message" : selector);
+          return [getComputedStyle(element).color, getComputedStyle(fill).backgroundColor];
+        });
+      }, { dark, bg, surface, field, accent });
+      const luminance = (css) => css.match(/\d+/g).reduce((sum, channel, index) => {
+        const value = Number(channel) / 255;
+        const linear = value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        return sum + linear * [0.2126, 0.7152, 0.0722][index];
+      }, 0);
+      for (const [ink, fill] of pairs) {
+        const levels = [luminance(ink), luminance(fill)].sort((a, b) => a - b);
+        assert.ok((levels[1] + 0.05) / (levels[0] + 0.05) >= 4.5, ink + " over " + fill);
+      }
+      const selectedAccent = accent.slice(1).match(/../g).map((hex) => parseInt(hex, 16));
+      assert.equal(pairs[2][1], "rgb(" + selectedAccent.join(", ") + ")");
+    }
+  });
+});

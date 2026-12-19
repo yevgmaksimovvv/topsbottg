@@ -1106,7 +1106,7 @@ function reconcileFocusedHistory() {
   void loadSummary();
 }
 
-async function openConversation(conversation) {
+async function openConversation(conversation, fromKeyboard = false) {
   rememberListPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
@@ -1147,11 +1147,12 @@ async function openConversation(conversation) {
   el("inbox-text").value = "";
   resizeComposer();
   renderHistory();
-  el("inbox-text").focus();
+  if (fromKeyboard) name.focus();
+  else el("inbox-text").focus();
   await loadMessages();
 }
 
-async function openForUser(userId, user) {
+async function openForUser(userId, user, fromKeyboard) {
   if (!inbox.client || inbox.openingUser) return;
   inbox.openingUser = true;
   const generation = ++inbox.openRequest;
@@ -1165,7 +1166,7 @@ async function openForUser(userId, user) {
     const existing = inbox.conversations.find((item) => Number(item.id) === Number(result.conversation_id));
     await openConversation(existing || { id: result.conversation_id,
       user: { id: userId, full_name: user?.full_name, study_group_name: user?.study_group?.code },
-      unread_count: 0 });
+      unread_count: 0 }, fromKeyboard);
   } catch (error) {
     if (!isAbort(error) && generation === inbox.openRequest && client === inbox.client &&
         !handleRequestError(error))
@@ -1397,6 +1398,15 @@ function cleanup() {
   clearMedia();
 }
 
+export function syncInboxViewport(updateViewport) {
+  const history = el("inbox-history");
+  const height = history?.clientHeight;
+  const wasAtBottom = height && history.scrollHeight - history.scrollTop - height <= 2;
+  updateViewport();
+  // Keep the last message visible when the keyboard shrinks the history.
+  if (wasAtBottom && history.clientHeight < height) history.scrollTop = history.scrollHeight;
+}
+
 export function configureInboxClient(client) {
   if (client !== null && (!client || ["summary", "conversations", "users", "open", "messages", "send", "upload", "download", "read"].some((method) => typeof client[method] !== "function")))
     throw new TypeError("Inbox client does not implement contract #24");
@@ -1466,7 +1476,7 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-new-user]");
     if (!row) return;
     const user = inbox.newUsers.find((item) => Number(item.id) === Number(row.dataset.inboxNewUser));
-    if (user) void openForUser(user.id, user);
+    if (user) void openForUser(user.id, user, event.detail === 0);
   });
   dialog()?.addEventListener("cancel", (event) => {
     if (backFromCampaignReview()) event.preventDefault();
@@ -1502,7 +1512,7 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;
     const item = inbox.conversations.find((conversation) => conversation.id === Number(row.dataset.inboxConversation));
-    if (item) void openConversation(item);
+    if (item) void openConversation(item, event.detail === 0);
   });
   el("inbox-history")?.addEventListener("click", (event) => {
     const reply = event.target.closest("[data-inbox-reply]");
