@@ -812,6 +812,10 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       (delivery ? '<span class="inbox-delivery' + (delivery === "failed" ? ' inbox-failed' : "") +
         '">' + text(statusText[delivery] || delivery) + '</span>' : "") +
       '</span>' +
+      (outgoing && message.delivery_outcome_uncertain
+        ? '<span class="inbox-delivery-warning">' + (delivery === "sent"
+          ? "Возможен дубль: исход одной из попыток неизвестен."
+          : "Исход одной из попыток неизвестен. Возможна доставка.") + "</span>" : "") +
       '<span class="inbox-message-actions">' +
       '<button type="button" data-inbox-reply="' + text(message.id) +
         '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +

@@ -450,7 +450,9 @@ async function confirmCampaign() {
 function campaignCounts(item) {
   return "В очереди: " + item.queued_count + " · Отправляется: " +
     item.sending_count + " · Доставлено: " + item.sent_count +
-    " · Ошибок: " + item.failed_count;
+    " · Ошибок: " + item.failed_count +
+    (item.delivery_outcome_uncertain_count
+      ? " · Неизвестный исход: " + item.delivery_outcome_uncertain_count : "");
 }
 
 function renderHistory() {
@@ -522,6 +524,9 @@ function renderDetail() {
     '</strong><small>' + html(recipient.study_group_name || "Без группы") +
     '</small></span><span>' + html(statuses[recipient.status] || recipient.status) +
     (recipient.error_code ? '<small class="campaign-error">' + html(recipient.error_code) + "</small>" : "") +
+    (recipient.delivery_outcome_uncertain
+      ? '<small class="campaign-delivery-warning">' + (recipient.status === "sent"
+        ? "Возможен дубль" : "Исход попытки неизвестен") + "</small>" : "") +
     (recipient.retry_count ? '<small>Повторов: ' + Number(recipient.retry_count) + "</small>" : "") +
     "</span></div>").join("");
   setHidden("campaign-retry-button", !detail.failed_count);

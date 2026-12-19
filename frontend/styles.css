@@ -1559,6 +1559,14 @@ textarea::placeholder {
   font-size: 10px;
   white-space: nowrap;
 }
+.inbox-delivery-warning {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
 .inbox-failed { color: var(--danger); }
 .inbox-message-actions {
   position: absolute;
@@ -1601,6 +1609,12 @@ textarea::placeholder {
   color: var(--danger);
 }
 .inbox-message.has-failure .inbox-message-actions { opacity: 1; }
+.inbox-message.has-failure .inbox-delivery-warning + .inbox-message-actions {
+  position: static;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 5px;
+}
 .inbox-unread-divider {
   align-self: center;
   margin: 8px 0;
@@ -2062,6 +2076,7 @@ textarea::placeholder {
 .campaign-recipient { justify-content: space-between; font-size: 12px; }
 .campaign-recipient > span:last-child { text-align: right; }
 .campaign-recipient .campaign-error { color: var(--danger); }
+.campaign-recipient .campaign-delivery-warning { color: var(--text); font-weight: 600; }
 .campaign-empty { padding: 12px; color: var(--muted); font-size: 13px; }
 @media (max-width: 420px) {
   .campaign-content { padding: 12px; }

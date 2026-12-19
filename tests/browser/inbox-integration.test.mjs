@@ -123,6 +123,9 @@ async function withBackend(run) {
       created_at: item.created_at, admin_telegram_id: item.actor,
       queued_count: counts.queued, sending_count: counts.sending,
       sent_count: counts.sent, failed_count: counts.failed,
+      delivery_outcome_uncertain_count: item.recipients.filter(
+        (recipient) => recipient.delivery_outcome_uncertain,
+      ).length,
     };
   };
 
@@ -2340,5 +2343,73 @@ test("External download cleans the fragment and exchanges once, then saves safe 
     await page.getByText(/Не удалось получить документ/).waitFor();
     assert.equal(await save.isVisible(), false);
     assert.equal(await page.getByText("Unexpected HTML").count(), 0);
+  });
+});
+
+test("Chat and campaign history show the unknown delivery outcome at supported widths", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const outgoing = (id, fields) => ({
+      ...incoming(id), direction: "outgoing", author_admin_telegram_id: 123,
+      delivery_status: "sent", ...fields,
+    });
+    db.messages = [
+      outgoing(201, { text: "Обычное сообщение" }),
+      outgoing(202, { text: "Расписание отправлено", delivery_outcome_uncertain: true }),
+      outgoing(203, {
+        kind: "document", text: null, delivery_status: "failed", delivery_outcome_uncertain: true,
+        attachment: { kind: "document", filename: "Расписание.pdf", size: 12, available: false },
+      }),
+    ];
+    db.campaigns.push({
+      id: 1, text: "Новое расписание", actor: 123, created_at: "2026-11-16T12:32:00Z",
+      recipients: [
+        { user_id: 1, full_name: "Анна Петрова", status: "sent", delivery_outcome_uncertain: true },
+        { user_id: 2, full_name: "Иван Иванов", status: "sent" },
+      ],
+    });
+    const { page, errors } = await createPage();
+    await mkdir(screenshots, { recursive: true });
+
+    const capture = async (screen, selectors) => {
+      for (const theme of ["light", "dark"]) {
+        await page.evaluate((value) => {
+          window.Telegram.WebApp.colorScheme = value;
+          for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+        }, theme);
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await page.locator(":root").getAttribute("data-theme"), theme);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+          for (const selector of selectors) {
+            assert.equal(await page.locator(selector).evaluateAll((nodes) =>
+              nodes.every((node) => node.scrollWidth <= node.clientWidth + 1)), true);
+          }
+          await page.screenshot({ path: resolve(screenshots, `delivery-${screen}-${theme}-${width}.png`) });
+        }
+      }
+    };
+
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="203"]').waitFor();
+    await capture("chat", [".inbox-delivery-warning"]);
+    const chatWarnings = await page.locator(".inbox-delivery-warning").allTextContents();
+    const attachment = page.locator('[data-inbox-message="203"]');
+    const warning = await attachment.locator(".inbox-delivery-warning").boundingBox();
+    const retry = await attachment.locator(".inbox-retry-action").boundingBox();
+    assert.ok(warning && retry && retry.y >= warning.y + warning.height);
+
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-campaign-history").click();
+    await page.locator('[data-campaign-id="1"]').click();
+    await page.locator("#campaign-detail-recipients").getByText("Анна Петрова").waitFor();
+    await capture("campaign", [".campaign-history-item small", ".campaign-delivery-warning"]);
+    assert.deepEqual(chatWarnings, [
+      "Возможен дубль: исход одной из попыток неизвестен.",
+      "Исход одной из попыток неизвестен. Возможна доставка.",
+    ]);
+    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход: 1/);
+    assert.deepEqual(await page.locator(".campaign-delivery-warning").allTextContents(), ["Возможен дубль"]);
+    assert.deepEqual(errors, []);
   });
 });
