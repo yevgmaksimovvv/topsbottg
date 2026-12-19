@@ -358,7 +358,7 @@
         <section id="inbox-new-screen" class="inbox-screen" aria-label="Новый диалог" hidden>
           <div class="inbox-filters">
             <label class="sr-only" for="inbox-new-search">Поиск зарегистрированного пользователя</label>
-            <input id="inbox-new-search" type="search" autocomplete="off" maxlength="128" placeholder="ФИО пользователя" />
+            <input id="inbox-new-search" type="search" autocomplete="off" maxlength="128" placeholder="Поиск по ФИО" />
             <label class="sr-only" for="inbox-new-group">Группа пользователя</label>
             <select id="inbox-new-group" aria-label="Группа пользователя"><option value="">Все группы</option></select>
           </div>
@@ -425,7 +425,8 @@
             </section>
           </div>
         </section>
-        <section id="inbox-history-screen" class="inbox-screen" aria-label="История диалога" hidden>
+        <section id="inbox-history-screen" class="inbox-screen" aria-labelledby="inbox-conversation-name" hidden>
+          <h3 id="inbox-conversation-name" class="inbox-conversation-name" tabindex="0"></h3>
           <p id="inbox-history-status" class="inbox-feedback" role="status"></p>
           <div id="inbox-history" class="inbox-scroll inbox-history-scroll" tabindex="0" aria-label="Сообщения диалога">
             <button type="button" id="inbox-older" class="inbox-older-button hidden">Загрузить предыдущие сообщения</button>

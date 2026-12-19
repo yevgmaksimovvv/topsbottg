@@ -1355,6 +1355,28 @@ textarea::placeholder {
   font-size: 15px;
   font-weight: 650;
 }
+.inbox-new-user .inbox-row-heading strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.inbox-conversation-name {
+  flex: none;
+  max-height: min(9em, 25dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.inbox-conversation-name:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .inbox-row-heading time {
   flex: none;
   color: var(--muted);

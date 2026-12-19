@@ -1001,7 +1001,10 @@ async function openConversation(conversation) {
   el("inbox-new").hidden = true;
   el("inbox-back").hidden = false;
   el("inbox-back").setAttribute("aria-label", "Назад к диалогам");
-  el("inbox-title").textContent = label(conversation.user);
+  el("inbox-title").textContent = "Личный диалог";
+  const name = el("inbox-conversation-name");
+  name.textContent = label(conversation.user);
+  name.scrollTop = 0;
   el("inbox-text").value = "";
   resizeComposer();
   renderHistory();

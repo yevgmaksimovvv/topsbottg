@@ -637,7 +637,7 @@ test("Failed or superseded history cannot use fresh list data to advance the mar
       releaseResponse();
       await page.unroute(historyUrl, delayHistory);
     }
-    assert.equal(await page.locator("#inbox-title").textContent(), "Иван Иванов");
+    assert.equal(await page.locator("#inbox-conversation-name").textContent(), "Иван Иванов");
     assert.equal(await page.locator("#inbox-messages article").count(), 0);
     assert.equal(unreadFor(123, 11), 2);
 
@@ -748,7 +748,7 @@ test("Late conversation creation cannot replace a manually selected chat and dra
     await page.locator("#inbox-text").fill("Черновик выбранного диалога");
     db.releaseOpen?.();
     await page.waitForTimeout(350);
-    assert.equal(await page.locator("#inbox-title").innerText(), "Анна Петрова");
+    assert.equal(await page.locator("#inbox-conversation-name").innerText(), "Анна Петрова");
     assert.equal(await page.locator("#inbox-text").inputValue(), "Черновик выбранного диалога");
     assert.equal(await page.locator("#inbox-dialog").isVisible(), true);
     assert.deepEqual(errors, []);
@@ -999,6 +999,61 @@ test("Both personal inbox filters fit the default group label at 320px", async (
   });
 });
 
+test("Long names stay distinguishable in the picker and an open dialog at 320px", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const prefix = "ДлиннаяСинтетическаяФамилия".repeat(4);
+    const candidates = [
+      { id: 4, full_name: prefix + " Анна Первая", study_group: null },
+      { id: 5, full_name: prefix + " Мария Вторая", study_group: null },
+    ];
+    db.users.push(...candidates);
+    const { page, errors } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-new").click();
+    const search = page.locator("#inbox-new-search");
+    assert.equal(await search.evaluate((input) => {
+      const style = getComputedStyle(input);
+      const canvas = document.createElement("canvas").getContext("2d");
+      canvas.font = style.font;
+      const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return canvas.measureText(input.placeholder).width <= available;
+    }), true);
+    await search.fill("Длинная");
+
+    // The distinguishing suffix must be painted within its container, including at the narrowest width.
+    const suffixFits = (node) => {
+      const lastText = node.lastChild;
+      const suffix = document.createRange();
+      suffix.setStart(lastText, lastText.length - 6);
+      suffix.setEnd(lastText, lastText.length);
+      const bounds = node.getBoundingClientRect();
+      const rects = [...suffix.getClientRects()];
+      return rects.length > 0 && rects.every((rect) =>
+        rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+        rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1);
+    };
+    const header = page.locator(".inbox-panel-header");
+    const headerHeight = await header.evaluate((node) => node.offsetHeight);
+    for (const candidate of candidates) {
+      const row = page.getByRole("button", { name: candidate.full_name, exact: true });
+      await row.waitFor();
+      assert.equal(await row.locator("strong").evaluate(suffixFits), true);
+    }
+    for (const candidate of candidates) {
+      await page.getByRole("button", { name: candidate.full_name, exact: true }).click();
+      const name = page.getByRole("heading", { name: candidate.full_name, exact: true });
+      await name.waitFor();
+      assert.equal(await name.evaluate(suffixFits), true);
+      assert.equal(await header.evaluate((node) => node.offsetHeight), headerHeight);
+      assert.equal(await page.locator("#inbox-text").isVisible(), true);
+      await page.locator("#inbox-back").click();
+      await page.locator("#inbox-new").click();
+      await search.fill("Длинная");
+    }
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("New dialog search is paginated and isolated from payout selection", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.users.push(...Array.from({ length: 120 }, (_, index) => ({
@@ -1032,7 +1087,7 @@ test("New dialog search is paginated and isolated from payout selection", async 
     await page.waitForFunction(() => document.querySelectorAll("#inbox-new-users .inbox-new-user").length === 1);
     assert.equal(await page.locator(".inbox-new-user").count(), 1);
     await page.locator("[data-inbox-new-user='3']").click();
-    await page.locator("#inbox-title").getByText("Новый Пользователь").waitFor();
+    await page.locator("#inbox-conversation-name").getByText("Новый Пользователь").waitFor();
     await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "Сообщений пока нет.");
 
     await page.locator("#inbox-text").fill("Личный ответ");
