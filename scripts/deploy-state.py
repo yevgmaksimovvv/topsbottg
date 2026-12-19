@@ -246,27 +246,122 @@ def postgres(containers, project, current_path, candidate_path, hash_path):
         verify_postgres_networks(container, previous["networks"], target["networks"], project)
 
 
-def worktrees():
+class WorktreeCheckError(ValueError):
+    """Fixed diagnostic safe for deployment logs."""
+
+
+def git_path(*args):
+    return Path(os.fsdecode(run("git", *args).removesuffix(b"\n")))
+
+
+def registry_record(path):
+    if path.is_symlink() or not path.is_file():
+        return None
+    content = path.read_bytes()
+    if not content.endswith(b"\n") or b"\0" in content:
+        return None
+    return content[:-1]
+
+
+def registry_link_matches(record, expected, *, prefix=b""):
+    content = registry_record(record)
+    if content is None or not content.startswith(prefix):
+        return False
+    target = Path(os.fsdecode(content[len(prefix):]))
+    if not target.is_absolute():
+        # Git writes relative links from the directory containing each record.
+        try:
+            target = (record.parent / target).resolve(strict=True)
+        except FileNotFoundError:
+            return False
+    return target == expected
+
+
+def legacy_worktrees():
+    # Older Git prints paths unquoted. A newline could introduce a counterfeit porcelain record.
+    common_dir = git_path("rev-parse", "--path-format=absolute", "--git-common-dir")
+    registry = common_dir / "worktrees"
+    if not common_dir.is_absolute() or registry.is_symlink():
+        raise WorktreeCheckError("The linked worktree registry is invalid.")
+    if not registry.exists():
+        return {}
     entries = {}
-    for entry in run("git", "worktree", "list", "--porcelain", "-z").split(b"\0\0"):
-        attributes = dict(os.fsdecode(field).partition(" ")[::2] for field in entry.split(b"\0") if field)
-        if attributes:
-            entries[Path(attributes["worktree"])] = attributes
+    for admin in registry.iterdir():
+        if admin.is_symlink() or not admin.is_dir():
+            continue
+        backlink = registry_record(admin / "gitdir")
+        if backlink is None:
+            continue
+        gitfile = Path(os.fsdecode(backlink))
+        if not gitfile.is_absolute() or gitfile.name != ".git":
+            continue
+        path = gitfile.parent
+        if path in entries:
+            raise WorktreeCheckError("A worktree has duplicate registry records.")
+        entries[path] = {"admin": admin, "common_dir": common_dir}
     return entries
 
 
-def clean_detached(path, attributes):
-    return (
-        attributes is not None
-        and not path.is_symlink()
-        and path.is_dir()
-        and attributes.get("HEAD") == path.name
-        and "detached" in attributes
-        and "locked" not in attributes
-        and "prunable" not in attributes
-        and run("git", "-C", str(path), "rev-parse", "--show-toplevel").rstrip(b"\n") == os.fsencode(path)
-        and not run("git", "-C", str(path), "status", "--porcelain", "--untracked-files=all", "--ignored=matching")
+def worktrees():
+    result = subprocess.run(
+        ("git", "worktree", "list", "--porcelain", "-z"),
+        capture_output=True, timeout=30, env=os.environ | {"LC_ALL": "C"},
     )
+    if result.returncode:
+        if result.returncode == 129 and not result.stdout and result.stderr.startswith(b"error: unknown switch `z'\n"):
+            print("[deploy] Git lacks NUL-delimited worktree listing; checking the linked worktree registry.")
+            return legacy_worktrees()
+        raise WorktreeCheckError("Git could not list its worktrees.")
+    entries = {}
+    for entry in result.stdout.split(b"\0\0"):
+        attributes = dict(os.fsdecode(field).partition(" ")[::2] for field in entry.split(b"\0") if field)
+        if attributes:
+            path = Path(attributes["worktree"])
+            if not path.is_absolute() or path in entries:
+                raise WorktreeCheckError("Git returned an ambiguous worktree list.")
+            entries[path] = attributes
+    return entries
+
+
+def worktree_problem(path, attributes):
+    if path.is_symlink() or not path.is_dir() or not SHA.fullmatch(path.name):
+        return "The release directory or its name is invalid."
+    if attributes is None:
+        return "The release directory is missing from this repository's worktree registry."
+    if "locked" in attributes or "prunable" in attributes:
+        return "The release worktree is locked or prunable."
+    legacy_admin = attributes.get("admin")
+    if legacy_admin is None and (attributes.get("HEAD") != path.name or "detached" not in attributes):
+        return "The release worktree is not detached at the requested SHA."
+
+    git = ("-C", str(path), "rev-parse")
+    common_dir = attributes.get("common_dir") or git_path("rev-parse", "--path-format=absolute", "--git-common-dir")
+    admin = git_path(*git, "--absolute-git-dir")
+    registry = common_dir / "worktrees"
+    # Both links must agree so a stale registry record cannot validate a different repository at the release path.
+    if (
+        admin.parent != registry
+        or registry.is_symlink()
+        or admin.is_symlink()
+        or (legacy_admin is not None and admin != legacy_admin)
+        or git_path(*git, "--path-format=absolute", "--git-common-dir") != common_dir
+        or not registry_link_matches(admin / "gitdir", path / ".git")
+        or not registry_link_matches(path / ".git", admin, prefix=b"gitdir: ")
+    ):
+        return "The release worktree links do not match this repository."
+    try:
+        (admin / "locked").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return "The release worktree is locked."
+    if legacy_admin is not None and registry_record(admin / "HEAD") != os.fsencode(path.name):
+        return "The release worktree is not detached at the requested SHA."
+    if git_path(*git, "--show-toplevel") != path:
+        return "Git resolved a different release directory."
+    if run("git", "-C", str(path), "status", "--porcelain", "--untracked-files=all", "--ignored=matching"):
+        return "The release worktree contains local files or modifications."
+    return None
 
 
 def overlaps(left, right):
@@ -279,8 +374,9 @@ def cleanup(project, root, active, previous):
     for path, attributes in worktrees().items():
         if path.parent != root or not SHA.fullmatch(path.name) or path.name in {active, previous}:
             continue
-        if not clean_detached(path, attributes):
-            print(f"[deploy] WARNING: skipping ineligible worktree {path.name}.")
+        problem = worktree_problem(path, attributes)
+        if problem:
+            print(f"[deploy] WARNING: skipping worktree {path.name}. {problem}")
             continue
         # Include stopped containers, one-offs and other services. An ambiguous reference blocks deletion.
         containers = project_containers(project)
@@ -305,8 +401,9 @@ def main():
     mode, *args = sys.argv[1:]
     if mode == "worktree":
         path = Path(args[0])
-        if not clean_detached(path, worktrees().get(path)):
-            raise ValueError
+        problem = worktree_problem(path, worktrees().get(path))
+        if problem:
+            raise WorktreeCheckError(problem)
     else:
         project, *args = args
         if mode == "cleanup":
@@ -328,6 +425,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except WorktreeCheckError as error:
+        print(f"[deploy] {error}", file=sys.stderr)
+        sys.exit(1)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        if len(sys.argv) > 1 and sys.argv[1] in {"worktree", "cleanup"}:
+            print("[deploy] Could not verify worktree or cleanup state.", file=sys.stderr)
         # Docker/Compose and Git errors may contain configuration values or file contents.
         sys.exit(1)
