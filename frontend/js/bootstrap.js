@@ -31,7 +31,8 @@ import {
   markPaid,
   clearPayoutSelection,
   deleteSelectedPayout,
-  scheduleAdminStateRefresh,
+  refreshSelectedPayout,
+  schedulePayoutsRefresh,
   selectPayout,
   isSelectedPayoutRefreshing,
   startAdminEvents,
@@ -155,6 +156,8 @@ function showConfirmation({
   const progress = dialog.querySelector("#dialog-progress");
   const setPending = (pending) => {
     dialog.toggleAttribute("data-pending", pending);
+    if (pending) dialog.setAttribute("closedby", "none");
+    else dialog.removeAttribute("closedby");
     progress.textContent = pending ? pendingMessage : "";
     progress.hidden = !pending;
     if (pending) progress.focus();
@@ -259,6 +262,10 @@ function bindEvents() {
     }
   });
   document.getElementById("confirm-dialog").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && event.currentTarget.hasAttribute("data-pending")) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     if (event.key === "Enter" && event.repeat) event.preventDefault();
   });
 
@@ -311,8 +318,10 @@ function bindEvents() {
           const dialog = document.getElementById("confirm-dialog");
           if (!historyAction || !menu?.open || Number(menu.dataset.payoutHistoryMenu) !== payoutId ||
               dialog.open || state.dialogBusy) return;
-          if (state.recipientsLoadError) {
-            setToast("Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
+          if (state.loading.recipients || state.recipientsLoadError) {
+            setToast(state.loading.recipients
+              ? "Дождитесь обновления статуса выплаты."
+              : "Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
             renderApp();
             return;
           }
@@ -336,9 +345,10 @@ function bindEvents() {
                 if (state.initData !== initData) return;
                 const uncertain = !error.status || error.status >= 500;
                 if (uncertain || error.status === 409 || error.status === 404) {
-                  dialog.querySelector("#dialog-progress").textContent = "Обновляем историю выплат…";
-                  await scheduleAdminStateRefresh();
-                  if (state.initData !== initData) return;
+                  if (Number(state.selectedPayoutId) === payoutId) {
+                    void refreshSelectedPayout({ silent: true });
+                  }
+                  void schedulePayoutsRefresh();
                 }
                 const message = uncertain
                   ? "Не удалось подтвердить скрытие. Проверьте историю выплат."

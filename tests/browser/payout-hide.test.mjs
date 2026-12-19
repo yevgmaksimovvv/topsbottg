@@ -19,6 +19,8 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
     const errors = [];
     const deletes = [];
     let hidden = false;
+    const currentPayout = { ...payout };
+    let holdDetails;
     let respond;
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript((colorScheme) => {
@@ -27,6 +29,7 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
       };
       window.EventSource = class extends EventTarget {
         static CLOSED = 2;
+        constructor() { super(); window.testEvents = this; }
         close() {}
       };
     }, theme);
@@ -35,21 +38,22 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
       const file = new URL(route.request().url()).pathname.slice("/miniapp/".length) || "index.html";
       return route.fulfill({ path: resolve(frontend, file), contentType: mime[extname(file)] });
     });
-    await page.route("**/api/**", (route) => {
+    await page.route("**/api/**", async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
       if (route.request().method() === "DELETE") {
         assert.equal(pathname, "/api/admin/payouts/72");
         deletes.push(searchParams.get("expected_status"));
         return respond(route);
       }
+      if (pathname === "/api/admin/payouts/72" && holdDetails) await holdDetails;
       const responses = {
         "/api/admin/me": { telegram_user_id: 123, role: "owner", is_admin: true },
         "/api/admin/events-token": { expires_in: 300 },
         "/api/admin/study-groups": [],
         "/api/admin/users": { items: [], offset: 0, has_more: false },
         "/api/admin/conversations/summary": { unread_count: 0 },
-        "/api/admin/payouts": hidden ? [] : [payout],
-        "/api/admin/payouts/72": { payout, recipients: [] },
+        "/api/admin/payouts": hidden ? [] : [currentPayout],
+        "/api/admin/payouts/72": { payout: currentPayout, recipients: [] },
       };
       assert.ok(Object.hasOwn(responses, pathname), `Unexpected API route: ${pathname}`);
       return route.fulfill({ json: responses[pathname] });
@@ -75,7 +79,8 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
         entered.resolve(async (status) => {
           if (status === 204) hidden = true;
           try {
-            if (status) await route.fulfill({ status, body: status === 204 ? "" : "{}" });
+            if (status === 204) await route.fulfill({ status });
+            else if (status) await route.fulfill({ status, json: { detail: "payout_status_changed" } });
             else await route.abort();
             done();
           } catch (error) {
@@ -85,7 +90,14 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
       });
       return entered.promise;
     };
-    await scenario({ page, row, more, dialog, back, close, confirm, open, delayDelete, deletes });
+    await scenario({
+      page, row, more, dialog, back, close, confirm, open, delayDelete, deletes, currentPayout,
+      holdPayoutDetails: () => {
+        const { promise, resolve } = Promise.withResolvers();
+        holdDetails = promise;
+        return resolve;
+      },
+    });
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -117,7 +129,10 @@ for (const width of [320, 390, 768, 1280]) {
             const { x, y, width, height } = await button.boundingBox();
             await page.mouse.click(x + width / 2, y + height / 2);
           }
-          await page.keyboard.press("Escape");
+          for (let index = 0; index < 5; index++) {
+            await page.keyboard.press("Escape");
+            assert.equal(await dialog.isVisible(), true);
+          }
           await page.keyboard.press("Enter");
           assert.equal(await dialog.isVisible(), true);
           assert.equal(await row.isVisible(), true);
@@ -178,3 +193,49 @@ for (const failure of [401, 403, 503, "timeout"]) {
     });
   });
 }
+
+test("status conflict unlocks the dialog during SSE refresh and requires a fresh confirmation", async () => {
+  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, currentPayout, holdPayoutDetails }) => {
+    await open();
+    const started = delayDelete();
+    await confirm.click();
+    const releaseDelete = await started;
+    const releaseDetails = holdPayoutDetails();
+    const nextDetailRequest = () => page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
+    try {
+      currentPayout.status = "completed";
+      currentPayout.workflow_state = "closed";
+      const refreshing = nextDetailRequest();
+      await releaseDelete(409);
+      await refreshing;
+      const sseRefresh = nextDetailRequest();
+      await page.evaluate(() => {
+        window.testEvents.dispatchEvent(new MessageEvent("payout_recipients_changed", {
+          data: JSON.stringify({ payout_id: 72 }),
+        }));
+      });
+      await sseRefresh;
+      await dialog.waitFor({ state: "hidden" });
+      await page.getByText(/Статус выплаты изменился/).waitFor();
+      await more.click();
+      await page.getByRole("button", { name: "Отменить и скрыть", exact: true }).click();
+      await page.getByText("Дождитесь обновления статуса выплаты.", { exact: true }).waitFor();
+      assert.equal(await dialog.isVisible(), false);
+      assert.equal(await row.isVisible(), true);
+      assert.deepEqual(deletes, ["sent"]);
+    } finally {
+      releaseDetails();
+    }
+    await page.getByRole("button", { name: "Скрыть из истории", exact: true, includeHidden: true }).waitFor({ state: "attached" });
+    if (await more.evaluate((element) => !element.parentElement.open)) await more.click();
+    await page.getByRole("button", { name: "Скрыть из истории", exact: true }).click();
+    await dialog.waitFor();
+    assert.deepEqual(deletes, ["sent"]);
+    const retried = delayDelete();
+    await dialog.getByRole("button", { name: "Скрыть из истории", exact: true }).click();
+    await (await retried)(204);
+    await row.waitFor({ state: "hidden" });
+    assert.deepEqual(deletes, ["sent", "completed"]);
+  });
+});

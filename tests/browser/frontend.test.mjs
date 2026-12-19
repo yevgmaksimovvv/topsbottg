@@ -1885,8 +1885,8 @@ test("Mini App payout hide and status conflict", async () => {
     await waitForToast("Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.");
     await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
     assert.deepEqual(hideRequests, [["DELETE", "sent"]]);
+    await historyMenu.getByRole("button", { name: "Скрыть из истории", includeHidden: true }).waitFor({ state: "attached" });
     await more.click();
-    assert.equal(await hide.innerText(), "Скрыть из истории");
     await hide.click();
     assert.equal(await confirmDialog.getByRole("button", { name: "Отмена", exact: true }).isVisible(), true);
     await confirmHide.click();
