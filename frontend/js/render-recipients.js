@@ -1,4 +1,4 @@
-import { $, canUseApi, state } from "./store.js";
+import { $, state } from "./store.js";
 import { RECIPIENT_STATUS_LABELS } from "./constants.js";
 import { paymentSnapshotText } from "./payment-details.js";
 import { escapeHtml, formatTime } from "./utils.js";
@@ -7,8 +7,8 @@ const isProblem = (recipient) =>
   ["failed", "payment_required"].includes(recipient.status);
 
 function statusClass(status) {
-  if (status === "payment_received" || status === "paid")
-    return "badge-success";
+  if (status === "payment_received") return "badge-ready";
+  if (status === "paid") return "badge-success";
   if (["pending", "sending", "sent", "payment_required"].includes(status))
     return "badge-warning";
   if (status === "failed" || status === "cancelled") return "badge-danger";
@@ -37,6 +37,21 @@ function visibleRecipients() {
       a.index - b.index,
   );
   return filtered.map(({ recipient }) => recipient);
+}
+
+function snapshotCheckMessage(check, version, copiedVersion, operationError) {
+  if (copiedVersion != null && copiedVersion !== version)
+    return "Реквизиты изменились после копирования. Скопированный номер мог устареть.";
+  if (check?.failed || state.recipientsLoadError)
+    return "Не удалось сверить реквизиты с сервером. Актуальность не подтверждена.";
+  if (check?.checkedVersion != null) {
+    if (check.checkedVersion !== version || check.comparedVersion !== version)
+      return "Реквизиты изменились. Сверьте обновлённые данные.";
+    return "Версия совпала на момент сверки. Реквизиты могут измениться позже.";
+  }
+  return operationError
+    ? "Загрузите реквизиты с сервера для сверки с переводом."
+    : "Сверьте реквизиты с сервером непосредственно перед переводом.";
 }
 
 const retryTimeFormat = new Intl.DateTimeFormat("ru-RU", {
@@ -76,7 +91,7 @@ function deliveryDetails(recipient, payoutIsFinal) {
   return "";
 }
 
-function renderRow(recipient, payoutStatus) {
+function renderRow(recipient, payoutStatus, copiedVersion) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
   const details = paymentSnapshotText(recipient.payment_profile_snapshot);
@@ -86,6 +101,10 @@ function renderRow(recipient, payoutStatus) {
     !state.recipientRefreshRequired[id];
   const operationError = state.recipientOperationError[id];
   const payoutIsFinal = ["completed", "cancelled"].includes(payoutStatus);
+  const canCheckSnapshot = recipient.status === "payment_received" &&
+    !["draft", "completed", "cancelled"].includes(payoutStatus);
+  const check = state.recipientSnapshotChecks.get(id);
+  const checkMessage = snapshotCheckMessage(check, Number(recipient.payment_snapshot_version || 0), copiedVersion, operationError);
   const paidNote =
     recipient.status === "paid" && recipient.paid_note
       ? `<p>Примечание: ${escapeHtml(recipient.paid_note)}</p>`
@@ -102,10 +121,15 @@ function renderRow(recipient, payoutStatus) {
     </button>
     <div class="recipient-details${expanded ? "" : " hidden"}" data-recipient-details="${id}">
       ${Number(recipient.payment_snapshot_version || 0) > 1 ? `<p class="snapshot-updated">\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u044b${recipient.payment_snapshot_updated_at ? ` \u00b7 ${escapeHtml(formatTime(recipient.payment_snapshot_updated_at))}` : ""}</p>` : ""}
-      ${operationError ? `<p class="field-error" role="alert">${escapeHtml(payoutIsFinal ? operationError : `Не удалось отметить выплату: ${operationError}. Попробуйте ещё раз.`)}</p>` : ""}
-      ${details ? `<pre>${escapeHtml(details)}</pre><button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать телефон</button>` : ""}
+      ${operationError ? `<p class="field-error" role="alert">${escapeHtml(operationError)}</p>` : ""}
+      ${details ? `<pre>${escapeHtml(details)}</pre>` : ""}
       ${deliveryDetails(recipient, payoutIsFinal)}${paidNote}${noSnapshot}
-      ${canMarkPaid ? `<button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button>` : ""}
+      <div class="recipient-actions">
+        ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}" aria-disabled="${state.loading.copyRecipientPhone}">Копировать телефон</button>` : ""}
+        ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
+      </div>
+      ${canCheckSnapshot ? `<p id="snapshot-check-${id}" role="status">${state.loading.recipients ? "Загрузка реквизитов…" : escapeHtml(checkMessage)}</p>` : ""}
+      ${canMarkPaid ? `<div class="recipient-mark-paid"><button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button></div>` : ""}
     </div>
   </article>`;
 }
@@ -178,18 +202,26 @@ export function renderRecipientsInto() {
   recipients.forEach((recipient, index) => {
     const id = String(Number(recipient.id));
     let row = existingRows.get(id);
-    const markup = renderRow(recipient, payoutStatus);
+    const expanded = state.expandedRecipients.has(Number(id));
+    const lastCopy = state.lastCopiedRecipientSnapshot;
+    const copiedVersion = lastCopy?.recipientId === Number(id) ? lastCopy.version : undefined;
     const signature = JSON.stringify({
       recipient,
       payoutStatus,
-      expanded: state.expandedRecipients.has(Number(id)),
+      expanded,
       operationError: state.recipientOperationError[id] || "",
+      refreshRequired: state.recipientRefreshRequired[id],
+      snapshotCheck: expanded && state.recipientSnapshotChecks.get(Number(id)),
+      copiedVersion: expanded && copiedVersion,
+      snapshotLoading: expanded && state.loading.recipients,
+      copyLoading: expanded && state.loading.copyRecipientPhone,
+      snapshotLoadError: expanded && state.recipientsLoadError,
       markPaidLoading:
         state.loading.markPaid && state.loadingRecipientId === Number(id),
     });
     if (!row) {
       const template = document.createElement("template");
-      template.innerHTML = markup;
+      template.innerHTML = renderRow(recipient, payoutStatus, copiedVersion);
       row = template.content.firstElementChild;
       root.append(row);
     } else if (row.dataset.renderSignature !== signature) {
@@ -205,6 +237,7 @@ export function renderRecipientsInto() {
         active && "selectionStart" in active
           ? [active.selectionStart, active.selectionEnd]
           : null;
+      const markup = renderRow(recipient, payoutStatus, copiedVersion);
       row.innerHTML = markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</article>"));
       if (focusKey.length) {
         const selector = focusKey
