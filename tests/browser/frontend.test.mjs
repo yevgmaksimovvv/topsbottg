@@ -1206,6 +1206,7 @@ test("responsive Mini App and payout workflows", async (t) => {
 
     // Failed send for #39 reports its own payout and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
+    sentRecipients = [];
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await page.locator('input[data-user-id="1"]').check();

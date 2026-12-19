@@ -24,6 +24,7 @@ export const state = {
   selectedUsersByPayout: new Map(),
   selectionGenerationByPayout: new Map(),
   payoutSelectionRevision: 0,
+  pendingPayoutPreview: null,
   selectedPayoutId: null,
   selectedPayoutDetail: null,
   composer: {
@@ -106,11 +107,26 @@ export function payoutSendMode() {
   return null;
 }
 
+export function payoutSendRecipientCount(mode) {
+  if (mode !== "initial") return state.selectedUsers.size;
+  const ids = new Set(state.selectedUsers);
+  for (const recipient of state.recipients) {
+    const id = Number(recipient.user_id);
+    if (recipient.status === "pending") ids.add(id);
+    else ids.delete(id);
+  }
+  return ids.size;
+}
+
 export function canSendPayout() {
   const mode = payoutSendMode();
-  if (!mode || state.loading.sendPayout) return false;
-  return state.selectedUsers.size > 0 ||
-    (mode === "initial" && state.recipients.some((row) => row.status === "pending"));
+  return Boolean(mode && !state.loading.sendPayout && payoutSendRecipientCount(mode));
+}
+
+export function isPayoutPreviewLoading() {
+  const request = state.pendingPayoutPreview;
+  return Boolean(request && request.revision === state.payoutSelectionRevision &&
+    request.initData === state.initData && request.view === state.activeMobileView);
 }
 
 export const payoutMemberIds = (recipients = state.recipients) =>

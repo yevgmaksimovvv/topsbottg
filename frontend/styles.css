@@ -574,6 +574,9 @@ textarea::placeholder {
   padding-inline: 0;
   border-radius: 10px;
 }
+.selection-bar .text-button:disabled {
+  color: var(--muted);
+}
 .selection-bar .button {
   flex: 1 0 9em;
   min-width: max-content;

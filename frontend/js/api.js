@@ -365,17 +365,10 @@ export function prunePayoutSelection(id, memberIds) {
 export function applySelectedPayoutSnapshot(detail, recipients) {
   const payout = detail.payout;
   const id = Number(payout.id);
-  const oldMemberIds = payoutMemberIds();
-  const memberIds = payoutMemberIds(recipients);
-  if (payout.status !== state.selectedPayoutDetail?.payout?.status ||
-      oldMemberIds.size !== memberIds.size ||
-      [...memberIds].some((userId) => !oldMemberIds.has(userId))) {
-    ++state.payoutSelectionRevision;
-  }
   state.selectedPayoutDetail = detail;
   state.recipientsLoadError = null;
   state.recipients = recipients;
-  if (payout.status !== "draft") prunePayoutSelection(id, memberIds);
+  if (payout.status !== "draft") prunePayoutSelection(id, payoutMemberIds(recipients));
   for (const recipient of recipients) {
     delete state.recipientRefreshRequired[Number(recipient.id)];
   }
@@ -406,7 +399,6 @@ async function refreshSelectedPayout({ silent = false, clearMissing = true } = {
     }
     logLoadError("refreshSelectedPayout", error);
     state.recipientsLoadError = error?.message || "Ошибка загрузки";
-    ++state.payoutSelectionRevision;
     if (!silent)
       setErrorAndRender(error.message || "Не удалось обновить выплату");
     return false;

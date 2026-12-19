@@ -158,7 +158,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
     if (!additional && error.conflictPreview && [
       "payout_recipient_set_changed", "payout_recipients_unregistered",
     ].includes(error.conflictType)) {
-      if (isCurrent()) return error.conflictPreview;
+      if (isSelected()) return error.conflictPreview;
       return;
     }
     if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
