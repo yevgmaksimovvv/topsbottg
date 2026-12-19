@@ -46,6 +46,28 @@ def test_role_dependencies():
         assert needs(["src/topsbottg/worker.py"], service) == (service == "worker")
 
 
+def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    monkeypatch.chdir(tmp_path)
+    sha = "a" * 40
+    release = tmp_path / sha
+    for key in ("BG_DIR", "BG_SHA", "BG_IMAGE"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(key, "")
+    deployment = namespace["Deployment"]("test", release)
+    deployment.services = {"worker": {"environment": {"TOPSBOT_ROLE": "worker"}}}
+    deployment.container = lambda _: {
+        "Config": {"Env": ["TOPSBOT_ROLE=worker"], "Labels": {
+            namespace["REVISION"]: sha, "com.docker.compose.project.working_dir": str(release),
+        }},
+        "State": {"Health": {"Status": "unhealthy"}},
+        "Mounts": [{"Destination": "/var/lib/topsbottg/chat-staging", "Name": "test_chat_staging", "RW": True}],
+    }
+    assert deployment.revision("worker", replacing=True) is None
+    with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
+        deployment.revision("worker")
+
+
 @pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
 def test_switch(tmp_path):
     project, _, fake = _production_checkout(tmp_path)
@@ -200,9 +222,26 @@ def test_switch(tmp_path):
         assert route() == good_route
         template.write_text(valid)
         _git(project, "add", str(template))
-        # Inject a failure only in the post-reload probe of the synthetic release.
+        # Missing transitive modules must block a switch, even with a valid entry script.
+        bootstrap = project / "frontend/js/bootstrap.js"
+        module = bootstrap.read_text()
+        bootstrap.unlink()
+        _git(project, "add", str(bootstrap))
+        deploy(commit(), success=False)
+        assert route() == good_route
+        bootstrap.write_text(module)
+        _git(project, "add", str(bootstrap))
+        # Interrupt after reload. The next failing release must roll back to verified, not live.
         controller = project / "scripts/deploy-bluegreen.py"
         original = controller.read_text()
+        controller.write_text(original.replace("            probe(18080, self.sha, previous)",
+                                               "            raise SystemExit(1)"))
+        _git(project, "add", str(controller))
+        interrupted = commit()
+        deploy(interrupted, success=False)
+        assert route().endswith(interrupted)
+        assert (project / ".deployed-sha").read_text().strip() == sha
+        # Inject a failure only in the post-reload probe of the synthetic release.
         controller.write_text(original.replace("            probe(18080, self.sha, previous)",
                                                '            raise ReleaseError("injected post-switch failure")'))
         _git(project, "add", str(controller))
@@ -218,6 +257,11 @@ def test_switch(tmp_path):
         recovered = commit()
         deploy(recovered)
         deploy(recovered)
+        assert route() == "web-blue " + recovered
+        # A partial release must not leave the former owner authorized unnoticed.
+        env_file = project / ".env"
+        env_file.write_text(env_file.read_text().replace("ADMIN_TELEGRAM_IDS=123", "ADMIN_TELEGRAM_IDS=456"))
+        deploy(recovered, success=False)
         assert route() == "web-blue " + recovered
         assert query("SELECT value FROM release_witness") == "42"
         assert compose("ps", "-q", "postgres") == baseline["postgres"]

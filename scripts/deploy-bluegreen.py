@@ -10,6 +10,7 @@ import tempfile
 import time
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
+from urllib.parse import urljoin
 
 SHA = re.compile(r"[0-9a-f]{40}")
 REVISION = "org.opencontainers.image.revision"
@@ -125,12 +126,22 @@ def probe(port, sha, previous):
     request(port, "/healthz", 200, "json")
     request(port, "/api/admin/me", 401, "json")
     html = request(port, "/miniapp/", 200, "html")
-    for filename, mime in (("app.js", "javascript"), ("styles.css", "text/css")):
-        path = f"/miniapp/releases/{sha}/{filename}"
-        require(path.encode() in html, "Wrong release HTML.")
-        request(port, path, 200, mime)
-        if previous:
-            request(port, f"/miniapp/releases/{previous}/{filename}", 200, mime)
+    for filename in ("app.js", "styles.css"):
+        require(f"/miniapp/releases/{sha}/{filename}".encode() in html, "Wrong release HTML.")
+    for version in {sha, previous} - {None}:
+        prefix = f"/miniapp/releases/{version}/"
+        request(port, prefix + "styles.css", 200, "text/css")
+        pending = [prefix + "app.js"]
+        visited = set()
+        while pending:
+            path = pending.pop()
+            if path in visited:
+                continue
+            require(path.startswith(prefix) and len(visited) < 256, "Unexpected module path.")
+            visited.add(path)
+            source = request(port, path, 200, "javascript").decode()
+            imports = re.findall(r"""(?:\bfrom\s*|^\s*import\s*)["']([^"']+)["']""", source, re.MULTILINE)
+            pending.extend(urljoin(path, item) for item in imports)
 
 
 class Deployment:
@@ -144,6 +155,7 @@ class Deployment:
         self.root.chmod(0o755)
         (self.root / "assets").mkdir(mode=0o755, exist_ok=True)
         (self.root / "assets").chmod(0o755)
+        self.verified = self.root / "verified-route"
         self.current = self.root / "current.conf"
         self.candidate = self.root / "candidate.conf"
         self.image = f"{project}-roles:{self.sha}"
@@ -165,19 +177,26 @@ class Deployment:
                 "Duplicate or unexpected active service.")
         return regular[0] if regular else None
 
-    def revision(self, service):
+    def revision(self, service, *, replacing=False):
         container = self.container(service)
         if not container:
             return None
         sha = container["Config"]["Labels"].get(REVISION, "")
         require(SHA.fullmatch(sha), "Missing service revision.")
-        require(container["State"]["Health"]["Status"] == "healthy", "Unhealthy service.")
+
         labels = container["Config"]["Labels"]
         require(labels["com.docker.compose.project.working_dir"] == str(self.release.parent / sha),
                 "Unexpected role working directory.")
         mounts = [m for m in container["Mounts"] if m["Destination"] == "/var/lib/topsbottg/chat-staging"]
         require(len(mounts) == 1 and mounts[0]["Name"] == f"{self.project}_chat_staging" and mounts[0]["RW"],
                 "Unexpected staging volume.")
+        configured = self.services[service]["environment"]
+        actual = dict(item.split("=", 1) for item in container["Config"]["Env"])
+        require(all(actual.get(key) == value for key, value in configured.items()),
+                "Role environment changed. Reconcile all roles in a separate maintenance window.")
+        if container["State"]["Health"]["Status"] != "healthy":
+            require(replacing, "Unhealthy active service.")
+            return None
         return sha
 
     def changes(self, sha):
@@ -209,7 +228,7 @@ class Deployment:
     def test_candidate(self, previous):
         candidate_id = run(
             *self.compose, "run", "--rm", "-d", "--no-deps", "-p", "127.0.0.1::80",
-            "edge", "nginx", "-c", f"{MOUNT}/candidate.conf", "-g", "daemon off;",
+            "edge", "timeout", "180", "nginx", "-c", f"{MOUNT}/candidate.conf", "-g", "daemon off;",
         )
         require(re.fullmatch(r"[a-f0-9]{64}", candidate_id), "Unknown test container.")
         try:
@@ -222,7 +241,8 @@ class Deployment:
                 run("docker", "stop", candidate_id)
 
     def up(self, service):
-        run(*self.compose, "up", "-d", "--no-build", "--no-deps", "--wait", "--wait-timeout", "180", service,
+        run(*self.compose, "up", "-d", "--no-build", "--no-deps", "--force-recreate",
+            "--wait", "--wait-timeout", "180", service,
             timeout=570)
 
     def public_probe(self, slot, sha, previous):
@@ -233,18 +253,43 @@ class Deployment:
 
     def deploy(self):
         require(not self.container("app") and not self.container("nginx"), "Stop legacy services before opt-in.")
+        self.services = json.loads(run(*self.compose, "config", "--format", "json"))["services"]
         edge = self.container("edge")
         old = None
         if edge:
             require(any(m["Destination"] == MOUNT and m["Source"] == str(self.root) and not m["RW"]
                         for m in edge["Mounts"]), "Unexpected gateway mount.")
-            old = self.live()
-            saved = self.root / f"{old[1]}.conf"
-            # Discard an uncommitted on-disk rename when the old workers still serve traffic.
-            known_config = saved.read_text()
-            write(self.current, known_config)
+            wanted = run(*self.compose, "config", "--hash", "edge").split()
+            require(wanted == ["edge", edge["Config"]["Labels"]["com.docker.compose.config-hash"]],
+                    "Gateway configuration changed. Recreate it in a separate maintenance window.")
+            serving = self.live()
+            if self.verified.exists():
+                slot, sha, api_sha = self.verified.read_text().split()
+                require(slot in SLOTS and SHA.fullmatch(sha) and SHA.fullmatch(api_sha), "Invalid verified route.")
+                old = (slot, sha)
+                require(self.revision(slot) == api_sha, "Verified slot is no longer available.")
+                known_config = (self.root / f"{sha}.conf").read_text()
+                # HUP may have succeeded before the previous runner died. Never reuse
+                # the last verified slot until we have restored the verified route.
+                if serving != old:
+                    self.reload(known_config, old)
+                    probe(18080, sha, None)
+                    self.public_probe(slot, sha, None)
+                else:
+                    write(self.current, known_config)
+            else:
+                # The first switch has no predecessor. Verify this route before continuing.
+                slot, sha = serving
+                api_sha = self.revision(slot)
+                require(api_sha, "No verified route.")
+                known_config = (self.root / f"{sha}.conf").read_text()
+                probe(18080, sha, None)
+                self.public_probe(slot, sha, None)
+                write(self.verified, f"{slot} {sha} {api_sha}")
+                old = serving
         else:
-            require(not self.current.exists(), "Existing gateway unavailable. Check it before resuming.")
+            require(not self.current.exists() and not self.verified.exists(),
+                    "Existing gateway unavailable. Check it before resuming.")
         active, previous = old or (None, None)
         web_sha = self.revision(active) if active else None
         if active:
@@ -254,7 +299,7 @@ class Deployment:
         background = {}
         expected = {}
         for role in BACKGROUND:
-            actual = self.revision(role)
+            actual = self.revision(role, replacing=True)
             if not actual or needs_code(self.changes(actual), role):
                 background[role] = actual
             expected[role] = self.sha if role in background else actual
@@ -277,7 +322,10 @@ class Deployment:
             self.up(role)
             require(self.revision(role) == self.sha, "Wrong background revision.")
         verify_main(self.sha)
-        write(self.root / f"{self.sha}.conf", config)
+        if old and old[1] == self.sha:
+            require(config == known_config, "Cannot overwrite verified configuration.")
+        else:
+            write(self.root / f"{self.sha}.conf", config)
         try:
             if edge:
                 self.reload(config, (slot, self.sha))
@@ -290,7 +338,9 @@ class Deployment:
             require(self.live() == (slot, self.sha), "Gateway changed unexpectedly.")
             for role, revision in expected.items():
                 require(self.revision(role) == revision, "Background role changed unexpectedly.")
-            require(self.revision(slot) == (self.sha if update_web else web_sha), "Active API changed unexpectedly.")
+            confirmed_api = self.revision(slot)
+            require(confirmed_api == (self.sha if update_web else web_sha), "Active API changed unexpectedly.")
+            write(self.verified, f"{slot} {self.sha} {confirmed_api}")
         except Exception:
             if old:
                 print("[deploy] Restoring previous HTTP route.", flush=True)
