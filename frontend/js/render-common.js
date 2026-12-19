@@ -3,7 +3,7 @@ import {
 } from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
-  composerMessageText,
+  composerPeriodLabel,
   countComposerMessage,
   MAX_PAYOUT_MESSAGE_LENGTH,
 } from "./message-limit.js";
@@ -118,10 +118,11 @@ export function renderActionState() {
     const completed = state.payoutCreateCompleted;
     // Native disabling a pending submit would move keyboard focus to the document.
     b.disabled = !canUseApi();
-    b.tabIndex = completed ? -1 : 0;
+    b.classList.toggle("hidden", completed);
+    $("create-another").classList.toggle("hidden", !completed);
     if (loading || completed) b.setAttribute("aria-disabled", "true");
     else b.removeAttribute("aria-disabled");
-    b.textContent = loading ? "Создаём…" : completed ? "Выплата создана" : intent ? "Повторить запрос" : "Создать выплату";
+    b.textContent = loading ? "Создаём…" : intent ? "Повторить запрос" : "Создать выплату";
     if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");
     $("create-uncertain").classList.toggle("hidden", !intent || loading);
@@ -151,7 +152,14 @@ export function renderPreview() {
   if (n)
     n.textContent = `${countComposerMessage(state.composer)} / ${MAX_PAYOUT_MESSAGE_LENGTH}`;
   const p = $("preview");
-  if (p) p.textContent = composerMessageText(state.composer);
+  if (p) {
+    const { messageBefore, messageAfter } = state.composer;
+    const punctuation = messageAfter.match(/^[.,!?;:…]+/)?.[0] || "";
+    const period = document.createElement("span");
+    period.className = "preview-period";
+    period.textContent = composerPeriodLabel(state.composer) + punctuation;
+    p.replaceChildren(messageBefore, period, messageAfter.slice(punctuation.length));
+  }
   const toggle = document.querySelector('[data-action="toggle-preview"]');
   if (toggle) toggle.setAttribute("aria-expanded", String(state.previewOpen));
 }

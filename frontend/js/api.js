@@ -481,6 +481,7 @@ function removePayoutFromHistory(id) {
 
 export function clearPayoutSelection() {
   const payoutId = Number(state.selectedPayoutId);
+  if (payoutId && state.initData) clearError();
   const payoutIds = new Set([...state.selectedUsersByPayout.keys(), ...(payoutId ? [payoutId] : [])]);
   for (const id of payoutIds)
     state.selectionGenerationByPayout.set(id, (state.selectionGenerationByPayout.get(id) || 0) + 1);
@@ -768,6 +769,7 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     : null;
   const changed = Number(state.selectedPayoutId) !== nextId;
   if (changed) {
+    clearError();
     ++state.payoutSelectionRevision;
     if (state.selectedPayoutId)
       state.selectedUsersByPayout.set(
@@ -783,7 +785,10 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
-  const refresh = refreshSelectedPayout({ clearMissing: !requireSuccessfulLoad });
+  const refresh = refreshSelectedPayout({
+    silent: requireSuccessfulLoad,
+    clearMissing: !requireSuccessfulLoad,
+  });
   const requestId = state.selectedPayoutRequestId;
   const loaded = await refresh;
   const loadedForTarget =

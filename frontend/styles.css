@@ -260,17 +260,24 @@ textarea::placeholder {
 .message-editor textarea:focus-visible {
   outline: none;
 }
+.message-suffix {
+  position: relative;
+  overflow: hidden;
+}
+.message-suffix textarea {
+  text-indent: var(--period-width, 0px);
+}
 .protected-period {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 4px;
   display: flex;
   align-items: center;
   gap: 7px;
   color: var(--muted);
-  font-size: 14px;
-  padding: 7px 0;
+  white-space: nowrap;
+  pointer-events: none;
   user-select: none;
-}
-.protected-period span:first-child {
-  font-size: 13px;
 }
 .message-count {
   position: absolute;
@@ -315,6 +322,9 @@ textarea::placeholder {
   min-height: 0;
   overflow: auto;
 }
+.preview-period {
+  white-space: nowrap;
+}
 .preview-dialog {
   width: min(calc(100% - 32px), 680px);
   height: min(90dvh, var(--app-viewport-height, 90dvh));
@@ -352,7 +362,11 @@ textarea::placeholder {
 }
 .success-callout button {
   display: block;
+  width: 100%;
   margin-top: 8px;
+}
+#create-another {
+  justify-self: start;
 }
 .payout-context {
   padding: 10px 12px;
@@ -491,6 +505,20 @@ textarea::placeholder {
   appearance: none;
   text-overflow: ellipsis;
   color: var(--text);
+}
+.group-disclosure {
+  margin-top: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.group-disclosure summary {
+  width: fit-content;
+  min-height: 44px;
+  padding: 12px 0;
+  cursor: pointer;
+}
+#users-open-history {
+  margin-bottom: 6px;
 }
 .group-filter-state {
   color: var(--danger);
@@ -827,12 +855,8 @@ textarea::placeholder {
 }
 .toast {
   pointer-events: none;
-  position: fixed;
-  z-index: 10;
-  top: 8px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(calc(100% - 24px), 560px);
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
   padding: 12px;
   background: var(--surface);
   border: 1px solid var(--border);

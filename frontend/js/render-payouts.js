@@ -25,15 +25,25 @@ export function payoutDatesValid() {
       parsePeriodInput(state.composer.periodEnd),
   );
 }
+export function renderPeriodError(input, { required = false } = {}) {
+  const valid = parsePeriodInput(input.value);
+  let text = "";
+  if (!valid) {
+    if (input.value.length === 5) text = "Такой даты нет.";
+    else if (required) {
+      if (input.value) text = "Введите дату в формате ДД.ММ.";
+      else text = input.id === "period-start" ? "Укажите дату начала." : "Укажите дату окончания.";
+    }
+  }
+  $(`${input.id}-error`).textContent = text;
+  if (text) input.setAttribute("aria-invalid", "true");
+  else input.removeAttribute("aria-invalid");
+  return valid;
+}
+
 function validate() {
-  const a = parsePeriodInput(state.composer.periodStart),
-    b = parsePeriodInput(state.composer.periodEnd);
-  $("period-start-error").textContent = a
-    ? ""
-    : "Введите реальную дату в формате ДД.ММ.";
-  $("period-end-error").textContent = b
-    ? ""
-    : "Введите реальную дату в формате ДД.ММ.";
+  const a = renderPeriodError($("period-start"), { required: true });
+  const b = renderPeriodError($("period-end"), { required: true });
   if (!a || !b) {
     $("payout-validation").textContent = "Проверьте даты периода.";
     $("payout-validation").classList.remove("hidden");
@@ -94,6 +104,7 @@ export async function createPayout() {
       state.selectedUsersByPayout.set(payout.id, new Set());
     }
     if (selectNewPayout) {
+      clearError();
       ++state.selectedPayoutRequestId;
       ++state.payoutSelectionRevision;
       state.selectedUsers.clear();
@@ -103,24 +114,20 @@ export async function createPayout() {
       state.recipientsLoadError = null;
     }
     upsertPayoutInList(payout);
-    setToast(`Выплата #${payout.id} создана.`, "success");
+    if (state.activeMobileView !== "composer") {
+      setToast(`Выплата #${payout.id} создана.`, "success", { dismissOnView: "composer" });
+    }
     const c = $("create-success");
-    c.innerHTML = "";
-    const text = document.createTextNode(
-      `Выплата #${payout.id} создана · ${payoutPeriodLabel(payout)}. `,
-    );
+    const text = document.createElement("div");
+    text.setAttribute("role", "status");
+    text.textContent = `Выплата #${payout.id} создана · ${payoutPeriodLabel(payout)}`;
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "button button-quiet";
+    button.className = "button button-primary";
     button.dataset.action = "go-selection";
-    button.dataset.payoutId = String(Number(payout.id));
-    button.textContent = "Перейти к выбору пользователей";
-    const next = document.createElement("button");
-    next.type = "button";
-    next.className = "button button-quiet";
-    next.dataset.action = "new-payout-intent";
-    next.textContent = "Начать новую выплату";
-    c.append(text, button, next);
+    button.dataset.payoutId = String(payout.id);
+    button.textContent = "Выбрать получателей";
+    c.replaceChildren(text, button);
     c.classList.remove("hidden");
     void scheduleAdminStateRefresh({
       selected: selectNewPayout,

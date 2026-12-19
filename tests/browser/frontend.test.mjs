@@ -488,7 +488,7 @@ test("Mini App retries draft creation with the same body and key after losing th
     assert.deepEqual(attempts[1], attempts[0]);
     assert.equal(drafts.size, 1);
 
-    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).click();
+    await page.getByRole("button", { name: "Начать новую выплату" }).click();
     assert.equal(attempts.length, 2);
     await create.dblclick({ delay: 140 });
     await page.locator("#create-success").getByText(/Выплата #42 создана/).waitFor();
@@ -601,7 +601,7 @@ test("Mini App keeps user-moved focus and suppresses repeated Enter during creat
     assert.equal(attempts(), 1);
     assert.equal(await page.locator("#create-success").evaluate((node) => document.activeElement === node), true);
 
-    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).press("Enter");
+    await page.getByRole("button", { name: "Начать новую выплату" }).press("Enter");
     assert.equal(await page.locator("#period-start").evaluate((node) => document.activeElement === node), true);
     const delayed = delayNextRequest("/api/admin/payouts");
     try {
@@ -1912,7 +1912,7 @@ test("Mini App send and payment confirmation", async (t) => {
     ));
     assert.equal((await readPayoutState()).selectedPayoutId, 0);
     await page.locator('[data-mobile-view="recipients"]').click();
-    await page.locator('[data-action="open-history"]').click();
+    await page.locator('#recipients-state [data-action="open-history"]').click();
     assert.equal(await page.locator('.nav-button.active').getAttribute("data-mobile-view"), "payouts");
 
     updateHistoricalRecipients((recipients) => recipients.map((recipient) => recipient.id === 501
@@ -2129,5 +2129,103 @@ test("Mini App payout hide and status conflict", async () => {
     await page.locator('.payout-row[data-payout-id="37"]').waitFor({ state: "hidden" });
     await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
     assert.deepEqual(hideRequests, [["DELETE", "sent"], ["DELETE", "completed"]]);
+  });
+});
+
+test("Mini App payout flow across widths and themes", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, requestLog }) => {
+    const dir = process.env.PAYOUT_113_EVIDENCE || process.env.BROWSER_EVIDENCE_DIR;
+    const nav = (view) => page.locator(`[data-mobile-view="${view}"]`);
+    const name = "ТЕСТОВАЯ-УЧЕБНАЯ-ГРУППА-".repeat(4) + "42";
+    await page.route("**/api/admin/study-groups", (route) =>
+      route.fulfill({ json: [{ id: 1, code: name }] }),
+    );
+    await page.evaluate(async () => {
+      const { loadStudyGroups } = await import("/miniapp/js/api.js");
+      await loadStudyGroups();
+    });
+    const composer = page.locator('[data-action="create-payout"]');
+    const start = page.locator("#period-start");
+    const end = page.locator("#period-end");
+    const success = page.locator("#create-success");
+    const primary = success.locator('[data-action="go-selection"]');
+    const capture = async (label, run) => {
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ["light", "dark"]) {
+          await page.evaluate((theme) => {
+            const app = window.Telegram.WebApp;
+            app.colorScheme = theme;
+            for (const callback of app.__callbacks.themeChanged || []) callback();
+            window.scrollTo(0, 0);
+          }, theme);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${label}: overflow at ${width}px`);
+          await run?.(width);
+          if (dir) await page.screenshot({ path: resolve(dir, `${label}-${width}-${theme}.png`) });
+        }
+      }
+    };
+    if (dir) await mkdir(dir, { recursive: true });
+
+    for (const view of ["users", "recipients"]) {
+      await nav(view).click();
+      const action = page.locator(`[data-screen="${view}"]`).getByRole("button", { name: "Открыть историю" });
+      await capture(`empty-${view}`, async () => assert.ok(await action.isVisible(), view));
+      await action.press("Enter");
+      assert.ok(await nav("payouts").evaluate((node) => document.activeElement === node), "history focus");
+    }
+    await nav("composer").click();
+    await start.fill("31.04");
+    await composer.click();
+    await capture("invalid-dates", async () => {
+      assert.ok((await page.locator("#period-start-error").textContent()).includes("Такой даты нет"), "impossible date");
+      assert.ok((await page.locator("#period-end-error").textContent()).includes("окончания"), "required date");
+    });
+    await start.fill("15.11");
+    await end.fill("21.11");
+    await page.locator("#message-before").fill("Тестовая выплата за период");
+    await page.locator("#message-after").fill(".\n\nПроверьте реквизиты.");
+    await capture("editor", async () => {
+      assert.ok(await page.locator("#payout-validation").isHidden());
+      assert.ok(await page.locator("#message-after").evaluate((node) => parseFloat(getComputedStyle(node).textIndent) > 0),
+        "punctuation is placed beside the period");
+    });
+
+    await composer.press("Enter");
+    await success.waitFor();
+    await capture("created", async () => {
+      assert.ok(await primary.textContent() === "Выбрать получателей", "created payout primary label");
+      assert.ok(await primary.evaluate((node) => node.classList.contains("button-primary")), "primary style");
+      assert.ok(await composer.isHidden(), "create button must be absent");
+      assert.ok(await page.locator("#toast").isHidden(), "duplicate success toast");
+    });
+    await primary.press("Enter");
+    assert.equal(await primary.getAttribute("data-payout-id"), "39");
+    assert.match(await page.locator("#selection-payout-context").textContent(), /#39/);
+    assert.equal(requestLog.filter(({ path, method }) => path === "/api/admin/payouts" && method === "POST").length, 1);
+
+    await openPayoutUsers(38);
+    const group = page.locator("#users-group-filter");
+    await group.selectOption("1");
+    const disclosure = page.locator("#selected-study-group summary");
+    await disclosure.press("Enter");
+    await capture("group", async () => {
+      assert.ok(await group.evaluate((node) => node.getBoundingClientRect().height === 46 &&
+        document.querySelector(".search-field").getBoundingClientRect().height === 46), "search and filter height");
+      const fullName = page.locator("#selected-study-group-name");
+      assert.ok(await fullName.isVisible());
+      assert.equal(await fullName.textContent(), name);
+    });
+
+    await page.evaluate(async () => {
+      const { setToast } = await import("/miniapp/js/store.js");
+      const { renderApp } = await import("/miniapp/js/render-app.js");
+      setToast("Сообщение для прежней выплаты #38", "error");
+      renderApp();
+    });
+    await nav("payouts").click();
+    await page.locator('.payout-row[data-payout-id="40"]').click();
+    await page.waitForFunction(() => document.querySelector("#history-current-context")?.textContent.includes("#40"));
+    await capture("switched-payout", async () => assert.ok(await page.locator("#toast").isHidden(), "old payout toast"));
   });
 });

@@ -181,10 +181,10 @@ export function clearNotification() {
   }
 }
 
-export function setToast(message, kind = "info") {
+export function setToast(message, kind = "info", { dismissOnView } = {}) {
   clearNotificationTimer();
   const text = String(message || "").trim();
-  state.notification = text ? { kind, message: text } : null;
+  state.notification = text ? { kind, message: text, dismissOnView } : null;
   if (text) {
     state.toastTimer = window.setTimeout(
       clearNotification,

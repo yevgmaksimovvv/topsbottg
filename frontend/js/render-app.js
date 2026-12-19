@@ -8,7 +8,7 @@ import {
 } from "./render-common.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { state, $ } from "./store.js";
+import { clearNotification, state, $ } from "./store.js";
 const titles = {
   composer: "Создать выплату",
   users: "Выбор пользователей",
@@ -26,11 +26,12 @@ export function renderNavigation() {
   });
   const title = $("screen-title");
   if (title) title.textContent = titles[state.activeMobileView] || "Выплаты";
+  if (state.notification?.dismissOnView === state.activeMobileView) clearNotification();
+  renderNotifications();
   renderActionState();
 }
 export function renderApp() {
   if (!state.initData) document.querySelector("#confirm-dialog[open][data-pending]")?.close();
-  renderNotifications();
   renderAuthState();
   renderPreview();
   renderUsers();

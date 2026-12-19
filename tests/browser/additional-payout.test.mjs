@@ -597,7 +597,7 @@ test("failed draft selection restores the latest saved selection and waits for m
     await page.locator("#period-start").fill("01.03");
     await page.locator("#period-end").fill("14.03");
     await page.locator('[data-action="create-payout"]').click();
-    const goSelection = page.getByRole("button", { name: "Перейти к выбору пользователей" });
+    const goSelection = page.getByRole("button", { name: "Выбрать получателей" });
     await goSelection.waitFor();
     await choose(71);
     await page.locator('[data-action="load-more-users"]').click();
