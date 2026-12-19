@@ -2361,7 +2361,11 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
         kind: "document", text: null, delivery_status: "failed", delivery_outcome_uncertain: true,
         attachment: { kind: "document", filename: "Расписание.pdf", size: 12, available: false },
       }),
-      outgoing(204, { text: "Подтверждённый отказ", delivery_status: "failed" }),
+      outgoing(204, { text: "Отказ", delivery_status: "failed" }),
+      outgoing(205, {
+        text: "Расписание на следующую неделю изменилось. Встреча начнётся в двенадцать часов.",
+        delivery_status: "failed", delivery_outcome_uncertain: true,
+      }),
     ];
     const campaignRecipient = (user_id, full_name, status, delivery_outcome_uncertain) => ({
       user_id, full_name, status, delivery_outcome_uncertain, retry_count: 0,
@@ -2384,6 +2388,7 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     await mkdir(screenshots, { recursive: true });
 
     const retryLayouts = [];
+    const failedChatLayouts = [];
     const capture = async (screen, selectors, warning, retry) => {
       for (const theme of ["light", "dark"]) {
         await page.evaluate((value) => {
@@ -2398,7 +2403,36 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
             assert.equal(await page.locator(selector).evaluateAll((nodes) =>
               nodes.every((node) => node.scrollWidth <= node.clientWidth + 1)), true);
           }
-          await retry.scrollIntoViewIfNeeded();
+          if (screen === "chat") {
+            failedChatLayouts.push({
+              theme, width,
+              rows: await page.locator(".inbox-message.has-failure").evaluateAll((messages) =>
+                messages.map((message) => {
+                  const content = [...message.querySelectorAll(":scope > :not(.inbox-message-actions)")];
+                  const bubble = message.getBoundingClientRect();
+                  const paddingRight = Number.parseFloat(getComputedStyle(message).paddingRight);
+                  const actions = message.querySelector(".inbox-message-actions").getBoundingClientRect();
+                  const retry = message.querySelector(".inbox-retry-action").getBoundingClientRect();
+                  return {
+                    belowContent: content.every((node) => node.getBoundingClientRect().bottom <= actions.top),
+                    insideBubble: actions.left >= bubble.left && actions.right <= bubble.right &&
+                      actions.bottom <= bubble.bottom,
+                    alignedRight: Math.abs(bubble.right - retry.right - paddingRight) < 1,
+                  };
+                })),
+            });
+            await retry.scrollIntoViewIfNeeded();
+          } else {
+            const scroll = page.locator("#inbox-campaign-history-screen .inbox-scroll");
+            await scroll.evaluate((node) => { node.scrollTop = 0; });
+            await page.locator('[data-campaign-id="1"]').focus();
+            await page.keyboard.press("Tab");
+            assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+            await scroll.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+            const boundary = await scroll.boundingBox();
+            const button = await retry.boundingBox();
+            assert.ok(boundary && button && button.y + button.height + 8 <= boundary.y + boundary.height);
+          }
           const warningBox = await warning.count() ? await warning.boundingBox() : null;
           const retryBox = await retry.boundingBox();
           retryLayouts.push(Boolean(warningBox && retryBox && warningBox.y >= 0 &&
@@ -2429,7 +2463,13 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     await capture("campaign", [".campaign-history-item small", ".campaign-delivery-warning", "#campaign-retry-warning"],
       campaignWarning, campaignRetry);
 
-    assert.deepEqual(chatWarnings, ["Возможен дубль: исход одной из попыток неизвестен.", chatRetryWarning]);
+    assert.deepEqual(chatWarnings, [
+      "Возможен дубль: исход одной из попыток неизвестен.", chatRetryWarning, chatRetryWarning,
+    ]);
+    for (const { theme, width, rows } of failedChatLayouts) {
+      assert.deepEqual(rows, Array(3).fill({ belowContent: true, insideBubble: true, alignedRight: true }),
+        `Кнопки повтора не перекрывают сообщение при ${width}px, ${theme}`);
+    }
     assert.ok(chatWarningId);
     assert.equal(chatDescription, chatWarningId);
     assert.equal(cleanChatDescription, null);
