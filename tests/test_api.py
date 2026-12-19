@@ -1143,6 +1143,7 @@ async def test_create_payout_lost_response_and_original_request_replay(
 
     payout_id = transport.committed_id
     reordered = dict(reversed(list(payload.items())))
+    reordered["require_idempotency"] = True
     repeated = await client.post(path, headers=headers, json=reordered)
     assert repeated.status_code == 200
     assert repeated.json()["id"] == payout_id
@@ -1189,6 +1190,12 @@ async def test_create_payout_key_is_scoped_to_current_admin(
     payload = {
         "period_start_day": 1, "period_start_month": 11, "period_end_day": 7, "period_end_month": 11,
     }
+    missing_key = await client.post(
+        path, headers={"X-Telegram-Init-Data": admin_init_data},
+        json={**payload, "require_idempotency": True},
+    )
+    assert missing_key.status_code == 400
+    assert missing_key.json() == {"detail": "payout_create_key_required"}
     bad_key = {**admin, "Idempotency-Key": "x" * 129}
     invalid = await client.post(path, headers=bad_key, json=payload)
     assert invalid.status_code == 400

@@ -50,14 +50,18 @@ function validate() {
   };
 }
 export async function createPayout() {
-  if (state.loading.createPayout || !canUseApi()) return;
+  if (state.loading.createPayout || state.payoutCreateCompleted || !canUseApi()) return;
   if (!state.payoutCreateIntent) {
     const payload = validate();
     if (!payload) return;
     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    state.payoutCreateIntent = { key, body: JSON.stringify(payload) };
+    state.payoutCreateIntent = {
+      key,
+      body: JSON.stringify({ ...payload, require_idempotency: true }),
+      rejected: false,
+    };
   }
   const intent = state.payoutCreateIntent;
   const initData = state.initData;
@@ -83,6 +87,7 @@ export async function createPayout() {
       throw new Error("Сервер вернул неполные данные о выплате.");
     }
     state.payoutCreateIntent = null;
+    state.payoutCreateCompleted = true;
     const selectNewPayout = isStartingContextCurrent() && startingPayoutId !== payout.id;
     if (!state.selectedUsersByPayout.has(payout.id)) {
       state.selectedUsersByPayout.set(payout.id, new Set());
@@ -109,7 +114,12 @@ export async function createPayout() {
     button.dataset.action = "go-selection";
     button.dataset.payoutId = String(Number(payout.id));
     button.textContent = "Перейти к выбору пользователей";
-    c.append(text, button);
+    const next = document.createElement("button");
+    next.type = "button";
+    next.className = "button button-quiet";
+    next.dataset.action = "new-payout-intent";
+    next.textContent = "Начать новую выплату";
+    c.append(text, button, next);
     c.classList.remove("hidden");
     void scheduleAdminStateRefresh({
       selected: selectNewPayout,
@@ -118,7 +128,9 @@ export async function createPayout() {
     });
   } catch (e) {
     if (state.initData !== initData) return;
-    if ([400, 409, 410, 422].includes(e.status)) {
+    if (e.status === 422) {
+      intent.rejected = true;
+    } else if ([400, 409, 410].includes(e.status)) {
       state.payoutCreateIntent = null;
       if (isStartingContextCurrent()) setError(`Не удалось создать выплату: ${e.message}`);
     }

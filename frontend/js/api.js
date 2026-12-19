@@ -441,6 +441,7 @@ function clearPayoutAccess(message) {
   state.payouts = [];
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
+  state.payoutCreateCompleted = false;
   state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
   syncComposerFields();
   $("create-success")?.replaceChildren();

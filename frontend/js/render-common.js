@@ -113,15 +113,20 @@ export function renderCurrentPayout() {
 export function renderActionState() {
   const b = document.querySelector('[data-action="create-payout"]');
   if (b) {
-    const hasIntent = Boolean(state.payoutCreateIntent);
+    const intent = state.payoutCreateIntent;
     const loading = state.loading.createPayout;
-    b.disabled = !canUseApi() || loading;
-    b.textContent = loading ? "Создаём…" : hasIntent ? "Повторить запрос" : "Создать выплату";
-    if (hasIntent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
+    const completed = state.payoutCreateCompleted;
+    b.disabled = !canUseApi() || loading || completed;
+    b.textContent = loading ? "Создаём…" : completed ? "Выплата создана" : intent ? "Повторить запрос" : "Создать выплату";
+    if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");
-    $("create-uncertain").classList.toggle("hidden", !hasIntent || loading);
+    $("create-uncertain").classList.toggle("hidden", !intent || loading);
+    $("create-uncertain-note").textContent = intent?.rejected
+      ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
+      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
+    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
     for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
-      $(id).readOnly = hasIntent;
+      $(id).readOnly = Boolean(intent) || completed;
     }
   }
   const send = document.querySelector('[data-action="send-payout"]');

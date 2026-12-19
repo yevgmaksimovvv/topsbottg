@@ -373,9 +373,23 @@ function bindEvents() {
         case "create-payout":
           await createPayout();
           return;
+        case "review-create-history":
+          state.activeMobileView = "payouts";
+          renderNavigation();
+          void schedulePayoutsRefresh({ silent: false });
+          return;
         case "new-payout-intent": {
+          if (!canUseApi() || state.loading.createPayout) return;
+          if (state.payoutCreateCompleted) {
+            state.payoutCreateCompleted = false;
+            document.getElementById("create-success").classList.add("hidden");
+            clearNotification();
+            renderApp();
+            document.getElementById("period-start").focus();
+            return;
+          }
           const intent = state.payoutCreateIntent;
-          if (!canUseApi() || !intent || state.loading.createPayout) return;
+          if (!intent) return;
           showConfirmation({
             title: "Начать новую выплату?",
             content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",

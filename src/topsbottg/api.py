@@ -916,6 +916,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> PayoutOut:
         telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        if payload.require_idempotency and idempotency_key is None:
+            raise HTTPException(status_code=400, detail="payout_create_key_required")
         if idempotency_key is not None and (
             not 1 <= len(idempotency_key) <= 128
             or any(not 33 <= ord(char) <= 126 for char in idempotency_key)
@@ -933,7 +935,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             payout = await create_payout(
                 session,
                 actor_telegram_id=telegram_id,
-                payload=payload.model_dump(),
+                payload=payload.model_dump(exclude={"require_idempotency"}),
                 idempotency_key=idempotency_key,
             )
         except PayoutCreateConflict as exc:

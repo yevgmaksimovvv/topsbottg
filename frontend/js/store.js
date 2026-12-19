@@ -34,6 +34,7 @@ export const state = {
     messageAfter: "",
   },
   payoutCreateIntent: null,
+  payoutCreateCompleted: false,
   usersLimit: USERS_LIMIT,
   usersOffset: 0,
   usersHasMore: false,

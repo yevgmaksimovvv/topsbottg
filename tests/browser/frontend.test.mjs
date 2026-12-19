@@ -475,14 +475,21 @@ test("Mini App retries draft creation with the same body and key after losing th
 
     await page.locator('[data-mobile-view="payouts"]').click();
     await page.locator('[data-mobile-view="composer"]').click();
-    await create.click();
+    await create.dblclick({ delay: 140 });
     await page.locator("#create-success").getByText(/Выплата #41 создана/).waitFor();
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(attempts.length, 2);
+    assert.equal(JSON.parse(attempts[0].body).require_idempotency, true);
     assert.match(attempts[0].key, /^[0-9a-f]{32}$/);
     assert.deepEqual(attempts[1], attempts[0]);
     assert.equal(drafts.size, 1);
 
-    await create.click();
+    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).click();
+    assert.equal(attempts.length, 2);
+    await create.dblclick({ delay: 140 });
     await page.locator("#create-success").getByText(/Выплата #42 создана/).waitFor();
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(attempts.length, 3);
     assert.notEqual(attempts[2].key, attempts[0].key);
     assert.equal(attempts[2].body, attempts[0].body);
     assert.equal(drafts.size, 2);
@@ -528,6 +535,45 @@ test("Mini App confirms replacing an unresolved creation attempt and clears it o
     assert.equal(await before.inputValue(), "");
     assert.equal(await create.isDisabled(), true);
     assert.equal(await next.isVisible(), false);
+  });
+});
+
+test("Mini App keeps the original create intent when the API rejects the compatibility flag", async () => {
+  await withPayoutFixture(async ({ page }) => {
+    const attempts = [];
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const body = request.postDataJSON();
+      attempts.push({ key: request.headers()["idempotency-key"], body });
+      if (attempts.length === 2) return route.abort("connectionreset");
+      assert.equal(body.require_idempotency, true);
+      return route.fulfill({ status: 422, json: {
+        detail: [{ type: "extra_forbidden", loc: ["body", "require_idempotency"] }],
+      } });
+    });
+    const create = page.locator('[data-action="create-payout"]');
+    const history = page.getByRole("button", { name: "Проверить историю выплат" });
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await create.click();
+    await history.waitFor();
+    const disconnect = page.waitForEvent("requestfailed", (request) =>
+      request.method() === "POST" && request.url().endsWith("/api/admin/payouts"),
+    );
+    await create.click();
+    await disconnect;
+    await history.waitFor();
+    await create.click();
+    await history.waitFor();
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.deepEqual(attempts[2], attempts[0]);
+    await history.click();
+    await page.locator('[data-screen="payouts"]').waitFor();
+    await page.locator('[data-mobile-view="composer"]').click();
+    await history.waitFor();
+    assert.equal(await page.locator("#period-start").evaluate((field) => field.readOnly), true);
   });
 });
 
