@@ -222,9 +222,11 @@
           /></label>
           <label class="group-filter-field" for="users-group-filter">
             <span>Учебная группа</span>
-            <select id="users-group-filter" aria-label="Фильтр по учебной группе">
-              <option value="">Все группы</option>
-            </select>
+            <span class="group-filter-control">
+              <select id="users-group-filter">
+                <option value="">Все группы</option>
+              </select>
+            </span>
           </label>
           <div id="study-groups-state" class="group-filter-state" role="status"></div>
           <div id="users-lock-note" class="notice hidden"></div>
@@ -322,6 +324,7 @@
           type="button"
           class="button button-primary"
           data-action="send-payout"
+          aria-describedby="selected-count"
         >
           Разослать
         </button>
