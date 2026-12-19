@@ -1431,6 +1431,10 @@ textarea::placeholder {
 .inbox-message.has-photo {
   width: min(280px, 82%);
 }
+.inbox-message.has-voice {
+  min-width: min(287px, 82%);
+  max-width: min(82%, 530px);
+}
 .inbox-message-author {
   align-self: flex-start;
   color: var(--accent);
@@ -1671,13 +1675,18 @@ textarea::placeholder {
   font-size: 12px;
 }
 .inbox-photo-button img[src] + .inbox-photo-placeholder { display: none; }
+.inbox-attachment [data-inbox-load-voice],
+.inbox-attachment audio {
+  width: min(265px, 100%);
+}
+.inbox-attachment [data-inbox-load-voice] { padding-block: 3px; }
 .inbox-attachment audio {
   display: block;
-  width: min(265px, 100%);
   max-width: 100%;
   min-width: 0;
   height: 44px;
 }
+.inbox-attachment audio:focus-visible { outline: 2px solid var(--accent); }
 .inbox-media-error {
   display: flex;
   flex-wrap: wrap;

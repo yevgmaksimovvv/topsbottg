@@ -938,9 +938,12 @@ test("Authorized photo, document and voice stay in history after reload, faults 
         { filename: null, size: image.length, width: 1, height: 1, mime_type: "image/jpeg" }, 301),
       mediaMessage(204, "document", "Документ в истории",
         { filename: "план.pdf", size: 26, mime_type: "application/pdf" }),
-      mediaMessage(205, "voice", "Слышу сообщение",
+      mediaMessage(205, "voice", null,
         { filename: null, size: 25, mime_type: "audio/ogg", duration: 8 }),
     );
+    Object.assign(db.messages.find((message) => message.id === 205), {
+      direction: "outgoing", author_admin_telegram_id: 123, delivery_status: "sent",
+    });
     db.media.set(203, { type: "image/jpeg", content: image });
     db.media.set(204, { type: "application/octet-stream", content: Buffer.from("%PDF-1.7\nTest page\n%%EOF\n") });
     db.media.set(205, { type: "audio/ogg", content: Buffer.from("T2dnUwACAAAAAAAAAAB8rLP3AAAAAFkXjjQBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAHyss/cBAAAAgVS/aQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MAAEC/AAAAAAAAfKyz9wIAAAA5vckwEQ8ODg4ODg4ODg4ODg4ODg4OGAL5jsjhz5S+lx76gm6wGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAACAfgEAAAAAAHyss/cDAAAAHw7+BxEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAADAPQIAAAAAAHyss/cEAAAAjhbikhEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAAR4kQIAAAAAAHyss/cFAAAAucVC7wgODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENI=", "base64") });
@@ -953,7 +956,6 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     await page.locator('[data-inbox-photo="203"][src^="blob:"]').waitFor();
     assert.match(await page.locator('[data-inbox-message="203"]').innerText(), /Фотография с подписью/);
     assert.match(await page.locator('[data-inbox-message="204"]').innerText(), /план.pdf/);
-    assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Слышу сообщение/);
     assert.equal(await page.locator('[data-inbox-jump="201"]').count(), 1);
     await page.locator('[data-inbox-jump="201"]').click();
     assert.equal(await page.locator('[data-inbox-message="201"]').evaluate(
@@ -973,25 +975,89 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     const result = await downloaded;
     assert.equal(result.suggestedFilename(), "план.pdf");
     await page.locator('[data-inbox-message="204"] .inbox-media-error').waitFor({ state: "detached" });
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-audio-player="205"][src^="blob:"]').waitFor();
+    const loadVoice = page.getByRole("button", { name: /Голосовое сообщение/ });
+    const audio = page.locator('[data-inbox-audio-player="205"][src^="blob:"]');
+    const voiceMessage = page.locator('[data-inbox-message="205"]');
+    const widths = [320, 390, 768, 1280];
+    const setVoiceViewport = async (width) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.evaluate(() => {
+        for (const cb of window.Telegram.WebApp.__callbacks.viewportChanged || []) cb();
+      });
+    };
+    const voiceSizes = async (control) => {
+      const bubble = await voiceMessage.boundingBox();
+      const media = await control.boundingBox();
+      return { bubble: bubble.width, control: media.width, height: media.height };
+    };
+    const unloaded = [];
+    for (const width of widths) {
+      await setVoiceViewport(width);
+      unloaded.push(await voiceSizes(loadVoice));
+    }
+    await setVoiceViewport(390);
+    let markKeyboardVoiceStarted;
+    let releaseKeyboardVoice;
+    const keyboardVoiceStarted = new Promise((resolve) => { markKeyboardVoiceStarted = resolve; });
+    const keyboardVoiceGate = new Promise((resolve) => { releaseKeyboardVoice = resolve; });
+    await page.route("**/api/admin/chat-messages/205/attachment", async (route) => {
+      markKeyboardVoiceStarted();
+      await keyboardVoiceGate;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await page.waitForFunction(() => window.__sse?.length === 1);
+      await loadVoice.press("Enter");
+      await keyboardVoiceStarted;
+      db.messages.push({
+        ...incoming(206), direction: "outgoing", author_admin_telegram_id: 555,
+        text: "Другой администратор", delivery_status: "sent",
+      });
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      await voiceMessage.getByText("Администратор 1", { exact: true }).waitFor();
+      assert.equal(await loadVoice.evaluate((node) => document.activeElement === node), true);
+    } finally {
+      releaseKeyboardVoice();
+    }
+    await audio.waitFor();
+    assert.equal(await audio.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await audio.evaluate((node) => node.paused), true);
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        window.Telegram.WebApp.colorScheme = theme;
+        for (const cb of window.Telegram.WebApp.__callbacks.themeChanged || []) cb();
+      }, theme);
+      assert.equal(await audio.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, `inbox-voice-focus-${theme}.png`) });
+    }
+    for (const [index, width] of widths.entries()) {
+      await setVoiceViewport(width);
+      const loaded = await voiceSizes(audio);
+      assert.deepEqual(loaded, unloaded[index], `Voice dimensions at ${width}px`);
+      assert.ok(loaded.control >= 200 && loaded.control <= 265, `Usable player at ${width}px`);
+    }
+    await setVoiceViewport(390);
     await page.evaluate(async () => {
       const audio = document.querySelector('[data-inbox-audio-player="205"]');
       window.__playingVoice = audio;
       await audio.play();
     });
     await page.waitForFunction(() => window.__playingVoice.currentTime > 0.2);
-    const beforeVoiceRefetch = await page.evaluate(() => window.__playingVoice.currentTime);
+    const updatedText = "Уточнение от другого администратора";
+    db.messages.find((message) => message.id === 206).text = updatedText;
     const refetch = page.waitForResponse((response) =>
       response.url().includes("/api/admin/conversations/11/messages?") && response.request().method() === "GET");
     await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
     await refetch;
-    await page.waitForTimeout(140);
+    await page.locator('[data-inbox-message="206"]').getByText(updatedText, { exact: true }).waitFor();
+    const afterVoiceRefetch = await page.evaluate(() => window.__playingVoice.currentTime);
+    await page.waitForFunction((previousTime) => window.__playingVoice.currentTime > previousTime, afterVoiceRefetch);
     assert.deepEqual(await page.evaluate((previousTime) => ({
       sameElement: window.__playingVoice === document.querySelector('[data-inbox-audio-player="205"]'),
       playing: !window.__playingVoice.paused,
       progressed: window.__playingVoice.currentTime > previousTime,
-    }), beforeVoiceRefetch), { sameElement: true, playing: true, progressed: true });
+    }), afterVoiceRefetch), { sameElement: true, playing: true, progressed: true });
 
     for (const theme of ["light", "dark"]) {
       await page.evaluate((value) => {
@@ -1015,23 +1081,51 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await page.evaluate(() => !!document.querySelector('[src*="api.telegram.org"]')), false);
     assert.equal(await page.locator("#inbox-messages").getAttribute("data-telegram-file-id"), null);
 
+    db.messages.find((message) => message.id === 205).caption = "Слышу сообщение";
     await page.reload();
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator('[data-inbox-message="205"]').waitFor();
+    await voiceMessage.getByText("Слышу сообщение").waitFor();
     await page.locator('[data-inbox-message="203"]').waitFor({ state: "attached" });
     await page.evaluate(() => document.querySelector('[data-inbox-message="203"]')?.scrollIntoView({ block: "center" }));
     await page.locator('[data-inbox-photo="203"][src^="blob:"]').waitFor();
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-audio-player="205"][src^="blob:"]').waitFor();
+    let markVoiceStarted;
+    let releaseVoice;
+    const voiceStarted = new Promise((resolve) => { markVoiceStarted = resolve; });
+    const voiceGate = new Promise((resolve) => { releaseVoice = resolve; });
+    await page.route("**/api/admin/chat-messages/205/attachment", async (route) => {
+      markVoiceStarted();
+      await voiceGate;
+      return route.fallback();
+    }, { times: 1 });
+    const composer = page.locator("#inbox-text");
+    try {
+      await loadVoice.press("Space");
+      await voiceStarted;
+      await composer.fill("Черновик");
+    } finally {
+      releaseVoice();
+    }
+    await audio.waitFor();
+    assert.equal(await composer.evaluate((node) => document.activeElement === node), true);
+    assert.equal(await composer.inputValue(), "Черновик");
 
     db.mediaFaults.set(205, 415);
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator('[data-inbox-load-voice="205"]').click();
-    await page.locator('[data-inbox-message="205"] .inbox-media-error').waitFor();
+    await loadVoice.press("Enter");
+    const retryVoice = page.locator('[data-inbox-reload-media="205"]');
+    await retryVoice.waitFor();
     assert.match(await page.locator('[data-inbox-message="205"]').innerText(), /Формат файла не поддерживается/);
+    assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
+    db.mediaFaults.set(205, 413);
+    await page.keyboard.press("Space");
+    await voiceMessage.getByText("Файл превышает допустимый размер.").waitFor();
+    assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
+    await page.keyboard.press("Enter");
+    await audio.waitFor();
+    assert.equal(await audio.evaluate((node) => document.activeElement === node && node.paused), true);
 
     const other = await createPage(555, 390);
     await other.page.locator("#inbox-open").click();

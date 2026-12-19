@@ -120,7 +120,8 @@ function mediaPinned(id) {
   if ((viewer?.open && Number(viewer.dataset.mediaId) === id) ||
       inbox.viewerPendingId === id) return true;
   const audio = el("inbox-messages")?.querySelector('[data-inbox-audio-player="' + id + '"]');
-  return Boolean(audio && !audio.paused && !audio.ended) || mediaNearViewport(id);
+  return Boolean(audio && (document.activeElement === audio || (!audio.paused && !audio.ended))) ||
+    mediaNearViewport(id);
 }
 
 function trimMediaCache() {
@@ -511,7 +512,7 @@ function syncMedia() {
   }
 }
 
-async function loadMedia(message, { download = false } = {}) {
+async function loadMedia(message, { download = false, focusFrom = null } = {}) {
   const id = Number(message.id);
   if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
       !inbox.client || inbox.mediaRequests.has(id)) return;
@@ -523,7 +524,8 @@ async function loadMedia(message, { download = false } = {}) {
   const client = inbox.client;
   const controller = new AbortController();
   inbox.mediaRequests.set(id, controller);
-  inbox.mediaErrors.delete(id);
+  // Keep the voice retry button in place if history updates during the request.
+  if (message.kind !== "voice") inbox.mediaErrors.delete(id);
   try {
     const blob = await client.download(id, { signal: controller.signal });
     if (controller.signal.aborted || client !== inbox.client ||
@@ -544,7 +546,7 @@ async function loadMedia(message, { download = false } = {}) {
       inbox.mediaSizes.set(id, blob.size);
     }
     inbox.mediaErrors.delete(id);
-    renderHistory({ preserveScroll: true });
+    renderHistory({ preserveScroll: true, focusFrom });
     trimMediaCache();
     return url;
   } catch (error) {
@@ -556,7 +558,7 @@ async function loadMedia(message, { download = false } = {}) {
         error?.status === 404 ? "Файл больше недоступен." :
           error?.message || "Не удалось загрузить файл.";
     inbox.mediaErrors.set(id, label);
-    renderHistory({ preserveScroll: true });
+    renderHistory({ preserveScroll: true, focusFrom });
   } finally {
     if (inbox.mediaRequests.get(id) === controller) inbox.mediaRequests.delete(id);
   }
@@ -584,21 +586,27 @@ function renderFilePreview() {
   preview.hidden = false;
 }
 
-function reconcileHistory(list, markup) {
+function reconcileHistory(list, markup, focusFrom) {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const oldById = new Map([...list.querySelectorAll(":scope > [data-inbox-message]")].map(
     (node) => [node.dataset.inboxMessage, node]));
   const prepared = [];
+  const active = document.activeElement;
+  let focusTo = null;
   for (const proposed of [...next.children]) {
     const previous = proposed.dataset.inboxMessage
       ? oldById.get(proposed.dataset.inboxMessage) : null;
-    const oldAudio = previous?.querySelector(".inbox-attachment [data-inbox-audio-player]");
-    const newAudio = proposed.querySelector(".inbox-attachment [data-inbox-audio-player]");
+    const oldMedia = previous?.querySelector(":scope > .inbox-attachment");
+    const newMedia = proposed.querySelector(":scope > .inbox-attachment");
+    const oldAudio = oldMedia?.querySelector("[data-inbox-audio-player]");
+    const newAudio = newMedia?.querySelector("[data-inbox-audio-player]");
+    const keepAudio = oldAudio && newAudio && oldAudio.getAttribute("src") === newAudio.getAttribute("src");
+    const keepVoiceButton = oldMedia?.contains(active) && previous.classList.contains("has-voice") &&
+      inbox.mediaRequests.has(Number(previous.dataset.inboxMessage)) &&
+      oldMedia.outerHTML === newMedia?.outerHTML;
     let node = proposed;
-    if (oldAudio && newAudio && oldAudio.getAttribute("src") === newAudio.getAttribute("src")) {
-      const oldMedia = previous.querySelector(":scope > .inbox-attachment");
-      const newMedia = proposed.querySelector(":scope > .inbox-attachment");
+    if (keepAudio || keepVoiceButton) {
       for (const child of [...previous.children]) {
         if (child !== oldMedia) child.remove();
       }
@@ -619,19 +627,24 @@ function reconcileHistory(list, markup) {
       for (const img of comparable.querySelectorAll("[data-inbox-photo]")) img.removeAttribute("src");
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
+    if (node !== previous && focusFrom && previous?.contains(focusFrom)) {
+      focusTo = newAudio || proposed.querySelector("[data-inbox-reload-media]");
+    }
     prepared.push(node);
   }
   const retained = new Set(prepared.filter((node) => node.parentElement === list));
+  const transferFocus = focusTo && document.activeElement === focusFrom;
   for (const existing of [...list.children]) {
     if (!retained.has(existing)) existing.remove();
   }
   prepared.forEach((node, index) => {
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
+  if (transferFocus) focusTo.focus({ preventScroll: true });
 }
 
 
-function renderHistory({ preserveScroll = false } = {}) {
+function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
   const scroll = el("inbox-history");
   const list = el("inbox-messages");
   if (!scroll || !list) return;
@@ -673,6 +686,7 @@ function renderHistory({ preserveScroll = false } = {}) {
     return (isUnread ? '<div class="inbox-unread-divider">Непрочитанные сообщения</div>' : "") +
       '<article class="inbox-message ' + (outgoing ? "is-outgoing" : "is-incoming") +
       (message.kind === "photo" && message.attachment?.available ? " has-photo" : "") +
+      (message.kind === "voice" && message.attachment?.available ? " has-voice" : "") +
       (delivery === "failed" ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
       '" tabindex="0">' +
       (showAuthor ? '<span class="inbox-message-author" title="Telegram ID: ' + text(authorId) +
@@ -691,7 +705,7 @@ function renderHistory({ preserveScroll = false } = {}) {
         text(message.id) + '">' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
       '</span></article>';
   }).join("");
-  reconcileHistory(list, markup);
+  reconcileHistory(list, markup, focusFrom);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
   if (el("inbox-older")) el("inbox-older").disabled = inbox.historyLoading;
   status("inbox-history-status", inbox.historyLoading
@@ -1204,9 +1218,11 @@ export function bindInbox() {
       const message = inbox.messages.find((item) => Number(item.id) === messageId);
       if (message) {
         if (download) void loadMedia(message, { download: true });
-        else if (voice) void loadMedia(message);
-        else if (reload) void loadMedia(message, { download: message.kind === "document" });
-        else if (photo) {
+        else if (voice || reload) {
+          const focusFrom = message.kind === "voice" && event.detail === 0 &&
+            document.activeElement === mediaTarget ? mediaTarget : null;
+          void loadMedia(message, { download: Boolean(reload) && message.kind === "document", focusFrom });
+        } else if (photo) {
           inbox.viewerPendingId = messageId;
           const show = (url) => {
             inbox.viewerPendingId = null;
