@@ -199,6 +199,7 @@ async def test_retry_reopens_partially_failed_payout(session_factory):
         payout = await create_payout(session, actor_telegram_id=123, payload=payload())
         [recipient] = await add_recipients(session, payout, [user.id])
         recipient.status = RecipientStatus.failed.value
+        recipient.failure_code = "local_error"
         payout.status = PayoutStatus.partially_failed.value
         await session.commit()
         await retry_failed_recipient(session, recipient, actor_telegram_id=123)

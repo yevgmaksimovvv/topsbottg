@@ -39,6 +39,7 @@ from topsbottg.models import (
     PaymentProfile,
     PaymentReply,
     Payout,
+    PayoutDeliveryFailure,
     PayoutRecipient,
     PayoutStatus,
     StudyGroup,
@@ -68,6 +69,7 @@ from topsbottg.services import (
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
+    PayoutDeliveryRetryConflict,
     PayoutHideConflict,
     PayoutRecipientSetConflict,
     SnapshotVersionConflict,
@@ -250,6 +252,7 @@ def serialize_recipient(recipient: PayoutRecipient, *, latest_reply: PaymentRepl
             parsed=latest_reply.parsed,
             created_at=latest_reply.created_at,
         )
+    failure = recipient.delivery_failure
     return RecipientOut(
         id=recipient.id,
         user_id=recipient.user_id,
@@ -259,7 +262,11 @@ def serialize_recipient(recipient: PayoutRecipient, *, latest_reply: PaymentRepl
         status=recipient.status,
         sent_at=recipient.sent_at,
         failed_at=recipient.failed_at,
-        failure_reason=recipient.failure_reason,
+        failure_reason=failure.message if failure else None,
+        failure_code=failure,
+        retry_not_before=(
+            recipient.delivery_retry_not_before if failure is PayoutDeliveryFailure.rate_limited else None
+        ),
         replied_at=recipient.replied_at,
         paid_at=recipient.paid_at,
         paid_by_admin_id=recipient.paid_by_admin_id,
@@ -1328,14 +1335,14 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         )
         recipient = await session.scalar(
             select(PayoutRecipient)
-            .options(selectinload(PayoutRecipient.user))
-            .options(selectinload(PayoutRecipient.payment_replies))
             .where(PayoutRecipient.id == recipient_id, PayoutRecipient.payout_id == payout_id)
         )
         if recipient is None:
             raise HTTPException(status_code=404, detail="recipient not found")
         try:
             recipient = await retry_failed_recipient(session, recipient, actor_telegram_id=telegram_id)
+        except PayoutDeliveryRetryConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.commit()
@@ -1343,7 +1350,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             logger,
             "INFO",
             "payout_retry_completed",
-            "Получатель повторно отправлен",
+            "Получатель поставлен в очередь на повторную отправку",
             actor_telegram_id=telegram_id,
             payout_id=payout_id,
             recipient_id=recipient_id,

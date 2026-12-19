@@ -55,7 +55,7 @@ async function withBackend(run) {
     uploadByKey: new Map(),
     media: new Map(),
     mediaFaults: new Map(),
-    revokeOnMediaGet: new Set(),
+    revokeOnMediaGet: new Map(),
     failUpload: false,
     requests: [],
     failSend: false,
@@ -192,11 +192,12 @@ async function withBackend(run) {
       if (path === "/api/admin/events-token") return json(route, { expires_in: 60 });
       const mediaMatch = /^\/api\/admin\/chat-messages\/(\d+)\/attachment$/.exec(path);
       if (mediaMatch && method === "GET") {
-        if (db.revokeOnMediaGet.delete(actor)) {
+        const id = Number(mediaMatch[1]);
+        if (db.revokeOnMediaGet.get(actor) === id) {
+          db.revokeOnMediaGet.delete(actor);
           db.granted.delete(actor);
           return json(route, { detail: "admin only" }, 403);
         }
-        const id = Number(mediaMatch[1]);
         const fault = db.mediaFaults.get(id);
         if (fault) return json(route, { detail: fault === 502 ? "attachment unavailable" :
           fault === 415 ? "unsupported attachment type" : "attachment too large" }, fault);
@@ -1417,16 +1418,39 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await audio.evaluate((node) => document.activeElement === node && node.paused), true);
 
     const other = await createPage(555, 390);
-    await other.page.locator("#inbox-open").click();
-    await other.page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await other.page.locator('[data-inbox-download="204"]').waitFor();
-    db.revokeOnMediaGet.add(555);
+    const photoPath = "/api/admin/chat-messages/203/attachment";
+    const documentPath = "/api/admin/chat-messages/204/attachment";
+    // Let background media reach the mock after revocation is armed for the document.
+    let releasePhoto;
+    const photoGate = new Promise((resolve) => { releasePhoto = resolve; });
+    await other.page.route(`**${photoPath}`, async (route) => {
+      await photoGate;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await other.page.locator("#inbox-open").click();
+      const photoRequested = other.page.waitForRequest((request) => new URL(request.url()).pathname === photoPath);
+      await other.page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await other.page.locator('[data-inbox-download="204"]').waitFor();
+      await other.page.locator('[data-inbox-message="203"]')
+        .evaluate((node) => node.scrollIntoView({ block: "center" }));
+      await photoRequested;
+      db.revokeOnMediaGet.set(555, 204);
+      const photoResponse = other.page.waitForResponse((response) => new URL(response.url()).pathname === photoPath);
+      releasePhoto();
+      assert.equal((await photoResponse).status(), 200, "Background photo must keep access until document download");
+    } finally {
+      releasePhoto();
+    }
+    const documentResponse = other.page.waitForResponse((response) =>
+      new URL(response.url()).pathname === documentPath && response.request().method() === "GET");
     // A 403 closes inbox immediately; bypass Playwright actionability retries on detached DOM.
     await other.page.locator('[data-inbox-download="204"]').dispatchEvent("click");
+    assert.equal((await documentResponse).status(), 403);
     await other.page.locator("#inbox-dialog").waitFor({ state: "hidden" });
     assert.equal(await other.page.locator("#inbox-open").isVisible(), false);
-    assert.ok(db.requests.some((request) => request.path ===
-      "/api/admin/chat-messages/204/attachment" && request.actor === 555));
+    assert.ok(db.requests.some((request) =>
+      request.path === documentPath && request.method === "GET" && request.actor === 555));
     assert.deepEqual(errors, []);
     assert.deepEqual(other.errors, []);
   });

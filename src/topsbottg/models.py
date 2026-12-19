@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import uuid4
 
@@ -63,6 +63,22 @@ class RecipientStatus(StrEnum):
     payment_received = "payment_received"
     paid = "paid"
     cancelled = "cancelled"
+
+
+class PayoutDeliveryFailure(StrEnum):
+    local_error = "local_error"
+    rejected = "rejected"
+    rate_limited = "rate_limited"
+    outcome_unknown = "outcome_unknown"
+
+    @property
+    def message(self) -> str:
+        return {
+            self.local_error: "Не удалось подготовить сообщение к отправке.",
+            self.rejected: "Telegram отклонил сообщение.",
+            self.rate_limited: "Telegram временно ограничил отправку.",
+            self.outcome_unknown: "Исход отправки неизвестен. Проверьте Telegram.",
+        }[self]
 
 
 class PayoutStatus(StrEnum):
@@ -408,6 +424,8 @@ class PayoutRecipient(Base, TimestampMixin):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid_by_admin_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -419,6 +437,27 @@ class PayoutRecipient(Base, TimestampMixin):
     payout: Mapped[Payout] = relationship(back_populates="recipients")
     user: Mapped[User] = relationship(back_populates="payout_recipients")
     payment_replies: Mapped[list[PaymentReply]] = relationship(back_populates="recipient")
+
+    @property
+    def delivery_failure(self) -> PayoutDeliveryFailure | None:
+        if self.status != RecipientStatus.failed.value:
+            return None
+        try:
+            failure = PayoutDeliveryFailure(self.failure_code)
+        except ValueError:
+            return PayoutDeliveryFailure.outcome_unknown
+        if failure is PayoutDeliveryFailure.rate_limited and self.retry_not_before is None:
+            return PayoutDeliveryFailure.outcome_unknown
+        return failure
+
+    @property
+    def delivery_retry_not_before(self) -> datetime | None:
+        if self.retry_not_before is None:
+            return None
+        # SQLite test databases return naive values for timezone-aware columns.
+        return self.retry_not_before.astimezone(UTC) if self.retry_not_before.tzinfo else (
+            self.retry_not_before.replace(tzinfo=UTC)
+        )
 
 
 class PaymentReply(Base, TimestampMixin):

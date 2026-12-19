@@ -54,6 +54,43 @@ function snapshotCheckMessage(check, version, operationError) {
     : "Сверьте реквизиты с сервером непосредственно перед переводом.";
 }
 
+const retryTimeFormat = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZoneName: "short",
+});
+
+function deliveryDetails(recipient, payoutIsFinal) {
+  if (recipient.status === "failed") {
+    switch (recipient.failure_code) {
+      case "local_error":
+        return "<p>Не удалось подготовить сообщение к отправке.</p>";
+      case "rejected":
+        return "<p>Telegram отклонил сообщение. Повтор недоступен.</p>";
+      case "rate_limited": {
+        const deadline = Date.parse(recipient.retry_not_before);
+        if (Number.isFinite(deadline)) {
+          const label = retryTimeFormat.format(Math.ceil(deadline / 1000) * 1000);
+          const time = `<time datetime="${escapeHtml(recipient.retry_not_before)}">${escapeHtml(label)}</time>`;
+          if (payoutIsFinal) {
+            return `<p>Telegram ограничил отправку до ${time}. Повтор недоступен для закрытой выплаты.</p>`;
+          }
+          return `<p>Telegram ограничил отправку. Повтор возможен с ${time}.</p>`;
+        }
+        break;
+      }
+    }
+    return "<p>Исход отправки неизвестен. Проверьте Telegram.</p>";
+  }
+  if (recipient.sent_at && ["sent", "payment_required"].includes(recipient.status))
+    return "<p>Telegram принял сообщение.</p>";
+  return "";
+}
+
 function renderRow(recipient, payoutStatus) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
@@ -63,14 +100,11 @@ function renderRow(recipient, payoutStatus) {
     !["draft", "completed", "cancelled"].includes(payoutStatus) &&
     !state.recipientRefreshRequired[id];
   const operationError = state.recipientOperationError[id];
+  const payoutIsFinal = ["completed", "cancelled"].includes(payoutStatus);
   const canCheckSnapshot = recipient.status === "payment_received" &&
     !["draft", "completed", "cancelled"].includes(payoutStatus);
   const check = state.recipientSnapshotChecks.get(id);
   const checkMessage = snapshotCheckMessage(check, Number(recipient.payment_snapshot_version || 0), operationError);
-  const failure =
-    recipient.status === "failed" && recipient.failure_reason
-      ? `<p>Ошибка отправки: ${escapeHtml(recipient.failure_reason)}</p>`
-      : "";
   const paidNote =
     recipient.status === "paid" && recipient.paid_note
       ? `<p>Примечание: ${escapeHtml(recipient.paid_note)}</p>`
@@ -89,7 +123,7 @@ function renderRow(recipient, payoutStatus) {
       ${Number(recipient.payment_snapshot_version || 0) > 1 ? `<p class="snapshot-updated">\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u044b${recipient.payment_snapshot_updated_at ? ` \u00b7 ${escapeHtml(formatTime(recipient.payment_snapshot_updated_at))}` : ""}</p>` : ""}
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(operationError)}</p>` : ""}
       ${details ? `<pre>${escapeHtml(details)}</pre>` : ""}
-      ${failure}${paidNote}${noSnapshot}
+      ${deliveryDetails(recipient, payoutIsFinal)}${paidNote}${noSnapshot}
       <div class="recipient-actions">
         ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}" aria-disabled="${state.loading.copyRecipientPhone}">Копировать телефон</button>` : ""}
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
