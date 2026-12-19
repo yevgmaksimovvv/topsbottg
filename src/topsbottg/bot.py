@@ -4,6 +4,7 @@ import logging
 from contextlib import suppress
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -27,9 +28,12 @@ from topsbottg.conversations import get_or_create_conversation, record_incoming_
 from topsbottg.fsm_storage import DatabaseFSMStorage
 from topsbottg.invitations import decide_invitation
 from topsbottg.logging_utils import log_event
-from topsbottg.models import BotSensitiveMessage, PayoutRecipient, RecipientStatus
+from topsbottg.models import BotSensitiveMessage, PayoutRecipient
+from topsbottg.payout_notice import CONFIRM_PROFILE_PREFIX, build_payout_notice
 from topsbottg.services import (
+    ProfileConfirmationStatus,
     confirm_saved_profile,
+    format_payout_period_label,
     get_latest_active_recipient,
     get_or_create_user,
     get_payment_profile,
@@ -197,25 +201,6 @@ def payment_details_message() -> str:
         "или\n"
         "карта 1111 1111 1111 1111, Сбер, Иван Иванович И."
     )
-
-
-def _recipient_message_text(main_text: str, profile) -> str:
-    if profile is None:
-        return main_text
-    return f"{main_text}\n\nПлатёжные данные:\n{profile.raw_payment_details}"
-
-
-def recipient_actions_keyboard(recipient_id: int, *, has_profile: bool) -> InlineKeyboardMarkup:
-    if has_profile:
-        buttons = [
-            [
-                InlineKeyboardButton(text="Подтвердить данные", callback_data=f"confirm_profile:{recipient_id}"),
-                InlineKeyboardButton(text="Изменить данные", callback_data=f"fill_payment:{recipient_id}"),
-            ]
-        ]
-    else:
-        buttons = [[InlineKeyboardButton(text="Заполнить данные", callback_data=f"fill_payment:{recipient_id}")]]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 async def _start_payment_details_flow(
@@ -707,75 +692,99 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
         await _safe_callback_answer(callback, callback.from_user.id, "Введите платёжные данные.", show_alert=False)
 
     @router.callback_query(F.data.startswith("confirm_profile:"))
+    @router.callback_query(F.data.startswith(CONFIRM_PROFILE_PREFIX))
     async def confirm_saved_data(callback: CallbackQuery):
-        recipient_id = int(callback.data.split(":", 1)[1])
+        actor_id = callback.from_user.id
+        legacy = callback.data.startswith("confirm_profile:")
+        prefix = "confirm_profile:" if legacy else CONFIRM_PROFILE_PREFIX
+        recipient_key, separator, token = callback.data.removeprefix(prefix).partition(":")
+        if (
+            not recipient_key.isascii()
+            or not recipient_key.isdecimal()
+            or len(recipient_key) > 10
+            or not 1 <= int(recipient_key) <= 2_147_483_647
+            or (legacy and separator)
+            or (not legacy and (len(token) != 32 or any(char not in "0123456789abcdef" for char in token)))
+        ):
+            await _safe_callback_answer(callback, actor_id, "Не удалось подтвердить данные.", show_alert=False)
+            return
+        recipient_id = int(recipient_key)
         async with session_factory() as session:
-            user = await get_or_create_user(session, callback.from_user.id)
-            recipient = await session.scalar(
-                select(PayoutRecipient).where(PayoutRecipient.id == recipient_id, PayoutRecipient.user_id == user.id)
+            user = await get_user_by_telegram_id(session, actor_id)
+            if user is None:
+                result = None
+            else:
+                result = await confirm_saved_profile(
+                    session, recipient_id=recipient_id, user_id=user.id, token=token if separator else None,
+                )
+                if result.status == ProfileConfirmationStatus.confirmed:
+                    await session.commit()
+
+        if result is None or result.status == ProfileConfirmationStatus.invalid:
+            log_event(
+                logger,
+                "WARNING",
+                "bot_callback_rejected",
+                "Callback отклонён",
+                telegram_user_id=actor_id,
+                callback_type="confirm_profile",
+                reason="recipient_not_found_or_invalid_status",
             )
-            if recipient is None:
-                raw_recipient = await session.scalar(select(PayoutRecipient).where(PayoutRecipient.id == recipient_id))
-                if raw_recipient is not None and raw_recipient.user_id != user.id:
+            await _safe_callback_answer(callback, actor_id, "Не удалось подтвердить данные.", show_alert=False)
+            return
+        if result.status == ProfileConfirmationStatus.already_confirmed:
+            if isinstance(callback.message, Message):
+                with suppress(Exception):
+                    await callback.message.edit_reply_markup(reply_markup=None)
+            await _safe_callback_answer(callback, actor_id, PAYMENT_DETAILS_ALREADY_CONFIRMED_TEXT, show_alert=False)
+            return
+        if result.status == ProfileConfirmationStatus.stale:
+            refreshed = False
+            if (
+                result.payout is not None
+                and isinstance(callback.message, Message)
+                and callback.message.chat.type == "private"
+                and callback.message.chat.id == actor_id
+            ):
+                try:
+                    payout = result.payout
+                    period = format_payout_period_label(
+                        payout.period_start_day,
+                        payout.period_start_month,
+                        payout.period_end_day,
+                        payout.period_end_month,
+                    )
+                    text, keyboard = build_payout_notice(
+                        f"Сверьте платёжные данные для выплаты за период {period}.",
+                        recipient_id,
+                        result.profile,
+                        review_period=period,
+                    )
+                    try:
+                        await callback.message.edit_text(text, reply_markup=keyboard)
+                    except TelegramBadRequest as exc:
+                        # Telegram reports identical edits as errors even though the review is already visible.
+                        if "message is not modified" not in exc.message.lower():
+                            await callback.message.answer(text, reply_markup=keyboard)
+                    refreshed = True
+                except Exception as exc:  # noqa: BLE001
                     log_event(
                         logger,
                         "WARNING",
-                        "bot_callback_rejected",
-                        "Callback отклонён",
-                        telegram_user_id=callback.from_user.id,
-                        callback_type="confirm_profile",
-                        reason="idor",
+                        "bot_payment_review_refresh_failed",
+                        "Не удалось обновить сверку платёжных данных",
+                        telegram_user_id=actor_id,
+                        error_type=type(exc).__name__,
                     )
-                else:
-                    log_event(
-                        logger,
-                        "WARNING",
-                        "bot_callback_rejected",
-                        "Callback отклонён",
-                        telegram_user_id=callback.from_user.id,
-                        callback_type="confirm_profile",
-                        reason="recipient_not_found_or_invalid_status",
-                    )
-                await session.rollback()
-                await _safe_callback_answer(
-                    callback,
-                    callback.from_user.id,
-                    "Не удалось подтвердить данные.",
-                    show_alert=False,
-                )
-                return
-            if recipient.status == RecipientStatus.payment_received.value:
-                await session.rollback()
-                if callback.message is not None:
-                    with suppress(Exception):
-                        await callback.message.edit_reply_markup(reply_markup=None)
-                await _safe_callback_answer(
-                    callback,
-                    callback.from_user.id,
-                    PAYMENT_DETAILS_ALREADY_CONFIRMED_TEXT,
-                    show_alert=False,
-                )
-                return
-            recipient = await confirm_saved_profile(session, recipient_id=recipient_id, user_id=user.id)
-            if recipient is None:
-                log_event(
-                    logger,
-                    "WARNING",
-                    "bot_callback_rejected",
-                    "Callback отклонён",
-                    telegram_user_id=callback.from_user.id,
-                    callback_type="confirm_profile",
-                    reason="recipient_not_found_or_invalid_status",
-                )
-                await session.rollback()
-                await _safe_callback_answer(
-                    callback,
-                    callback.from_user.id,
-                    "Не удалось подтвердить данные.",
-                    show_alert=False,
-                )
-                return
-            await session.commit()
+            await _safe_callback_answer(
+                callback,
+                actor_id,
+                "Сверьте платёжные данные в сообщении от бота."
+                if refreshed else "Откройте уведомление о выплате в личном чате с ботом и сверьте данные заново.",
+                show_alert=False,
+            )
+            return
+
         log_event(
             logger,
             "INFO",

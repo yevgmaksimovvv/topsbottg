@@ -1,5 +1,5 @@
 import {
-  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout,
+  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout, isPayoutPreviewLoading,
 } from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
@@ -58,10 +58,10 @@ export function renderActionState() {
   const send = document.querySelector('[data-action="send-payout"]');
   const canSend = canSendPayout();
   if (send) {
-    send.disabled = !canSend;
-    send.textContent = payoutSendMode() === "additional"
-      ? "Дорассылать"
-      : "Разослать";
+    const previewLoading = isPayoutPreviewLoading();
+    send.disabled = !canSend || previewLoading;
+    send.setAttribute("aria-busy", String(previewLoading));
+    send.textContent = previewLoading ? "Сверяем…" : payoutSendMode() === "additional" ? "Дорассылать" : "Разослать";
   }
   $("selection-bar")?.classList.toggle(
     "hidden",

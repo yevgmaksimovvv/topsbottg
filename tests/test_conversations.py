@@ -45,19 +45,22 @@ async def test_conversation_is_permanent_and_messages_use_keyset_order(session_f
         conversation = await session.get(Conversation, first_id)
         assert conversation is not None and conversation.last_message_at is not None
 
-        last_page, cursor = await list_conversation_messages(session, conversation_id=first_id, limit=2)
+        last_page, cursor, through, first_unread = await list_conversation_messages(
+            session, conversation_id=first_id, admin_telegram_id=123, limit=2
+        )
         assert [msg.telegram_message_id for msg in last_page] == [4, 5]
         assert cursor == last_page[0].id
 
-        middle, cursor2 = await list_conversation_messages(
-            session, conversation_id=first_id, before_id=cursor, limit=2
+        middle, cursor2, _, _ = await list_conversation_messages(
+            session, conversation_id=first_id, admin_telegram_id=123, before_id=cursor, limit=2
         )
         assert [msg.telegram_message_id for msg in middle] == [2, 3]
-        earliest, final_cursor = await list_conversation_messages(
-            session, conversation_id=first_id, before_id=cursor2, limit=2
+        earliest, final_cursor, _, _ = await list_conversation_messages(
+            session, conversation_id=first_id, admin_telegram_id=123, before_id=cursor2, limit=2
         )
         assert [msg.telegram_message_id for msg in earliest] == [1]
         assert final_cursor is None
+        assert through is None and first_unread == earliest[0].id
         assert len({msg.id for msg in last_page + middle + earliest}) == 5
         assert earliest[0].reply_to_telegram_message_id is None
         assert middle[0].reply_to_telegram_message_id == 1
@@ -168,8 +171,8 @@ async def test_read_marker_requires_message_from_same_conversation(session_facto
                 session, conversation_id=one.id, admin_telegram_id=123, message_id=999999
             )
         with pytest.raises(ValueError, match="limit"):
-            await list_conversation_messages(session, conversation_id=one.id, limit=101)
+            await list_conversation_messages(session, conversation_id=one.id, admin_telegram_id=123, limit=101)
         with pytest.raises(ValueError, match="before_id"):
-            await list_conversation_messages(session, conversation_id=one.id, before_id=0)
+            await list_conversation_messages(session, conversation_id=one.id, admin_telegram_id=123, before_id=0)
         assert await get_unread_count(session, conversation_id=two.id, admin_telegram_id=123) == 0
         assert (await session.scalar(select(func.count(ConversationRead.id)))) == 0

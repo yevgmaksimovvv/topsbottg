@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -79,6 +79,29 @@ class PayoutUpdate(BaseModel):
 
 class AddRecipientsIn(BaseModel):
     user_ids: list[int]
+
+
+PayoutUserId = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
+
+
+class PayoutSendPreviewIn(BaseModel):
+    user_ids: list[PayoutUserId]
+
+
+class PayoutSendSelectedIn(PayoutSendPreviewIn):
+    confirmed_user_ids: list[PayoutUserId] | None = None
+
+
+class PayoutSendPreviewRecipientOut(BaseModel):
+    user_id: int
+    full_name: str | None
+    saved: bool
+    registered: bool
+
+
+class PayoutSendPreviewOut(BaseModel):
+    recipient_count: int
+    recipients: list[PayoutSendPreviewRecipientOut]
 
 
 class SendAdditionalPayoutIn(BaseModel):
@@ -309,6 +332,8 @@ class ConversationPageOut(BaseModel):
 class ChatMessagePageOut(BaseModel):
     items: list[ChatMessageOut]
     next_cursor: str | None
+    last_read_message_id: int | None
+    first_unread_message_id: int | None
 
 
 class ConversationSummaryOut(BaseModel):

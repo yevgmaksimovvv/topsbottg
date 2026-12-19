@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import secrets
 import weakref
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from itertools import batched
 from string import Formatter
+from uuid import uuid4
 
-from sqlalchemy import delete, event, exists, func, or_, select, text, update
+from sqlalchemy import and_, delete, event, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +53,7 @@ from topsbottg.models import (
     StudyGroup,
     User,
 )
+from topsbottg.schemas import PayoutSendPreviewOut, PayoutSendPreviewRecipientOut
 from topsbottg.study_groups import normalize_study_group_code
 
 logger = logging.getLogger(__name__)
@@ -517,8 +522,13 @@ async def get_user_study_group(session: AsyncSession, user: User) -> StudyGroup 
     return await session.get(StudyGroup, user.study_group_id) if user.study_group_id is not None else None
 
 
-async def get_payment_profile(session: AsyncSession, user_id: int) -> PaymentProfile | None:
-    profile = await session.scalar(select(PaymentProfile).where(PaymentProfile.user_id == user_id))
+async def get_payment_profile(
+    session: AsyncSession, user_id: int, *, for_update: bool = False
+) -> PaymentProfile | None:
+    stmt = select(PaymentProfile).where(PaymentProfile.user_id == user_id)
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    profile = await session.scalar(stmt)
     if not _has_payment_details(profile):
         return None
     return profile
@@ -585,8 +595,9 @@ async def upsert_payment_profile(session: AsyncSession, user: User, payload: dic
         if profile is None:
             profile = PaymentProfile(user_id=user.id, raw_payment_details=raw_payment_details)
             session.add(profile)
-        else:
+        elif profile.raw_payment_details != raw_payment_details or profile.deleted_at is not None:
             profile.raw_payment_details = raw_payment_details
+            profile.details_revision = uuid4().hex
             profile.deleted_at = None
         await session.flush()
     except Exception as exc:
@@ -614,8 +625,9 @@ async def upsert_payment_profile(session: AsyncSession, user: User, payload: dic
 
 async def soft_delete_payment_profile(session: AsyncSession, user: User) -> None:
     profile = await session.scalar(select(PaymentProfile).where(PaymentProfile.user_id == user.id))
-    if profile:
+    if profile and profile.deleted_at is None:
         profile.deleted_at = utcnow()
+        profile.details_revision = uuid4().hex
         await session.flush()
         queue_admin_event(
             session,
@@ -850,7 +862,7 @@ async def update_payout(session: AsyncSession, payout: Payout, *, actor_telegram
     return payout
 
 
-async def set_payout_sending(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
+async def _set_payout_sending(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
     _log_payout_action(
         "payout_action_requested",
         "Запрошен перевод выплаты в sending",
@@ -859,16 +871,6 @@ async def set_payout_sending(session: AsyncSession, payout: Payout, *, actor_tel
         actor_telegram_id=actor_telegram_id,
     )
     try:
-        locked_payout = await session.scalar(
-            select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
-        )
-        if (
-            locked_payout is None
-            or locked_payout.status != PayoutStatus.draft.value
-            or locked_payout.deleted_at is not None
-        ):
-            raise ValueError("payout can only be sent from draft")
-        payout = locked_payout
         payout.status = PayoutStatus.sending.value
         await session.flush()
         await log_audit(
@@ -968,54 +970,71 @@ async def complete_payout(session: AsyncSession, payout: Payout, *, actor_telegr
     return payout
 
 
+class PayoutRecipientSetConflict(ValueError):
+    def __init__(self, code: str, preview: PayoutSendPreviewOut):
+        super().__init__(code)
+        self.preview = preview
+
+
+async def preview_payout_send(
+    session: AsyncSession, payout_id: int, user_ids: Sequence[int]
+) -> PayoutSendPreviewOut:
+    saved = dict((await session.execute(
+        select(PayoutRecipient.user_id, PayoutRecipient.status).where(PayoutRecipient.payout_id == payout_id)
+    )).all())
+    pending = {uid for uid, status in saved.items() if status == RecipientStatus.pending.value}
+    send_ids = sorted(pending | (set(user_ids) - saved.keys()))
+    users = {}
+    for batch in batched(send_ids, 500):
+        rows = await session.execute(
+            select(User.id, User.full_name, and_(*_REGISTERED_USER_CONDITIONS)).where(User.id.in_(batch))
+        )
+        users.update({uid: (name, bool(registered)) for uid, name, registered in rows})
+    recipients = []
+    for user_id in send_ids:
+        full_name, registered = users.get(user_id, (None, False))
+        recipients.append(PayoutSendPreviewRecipientOut(
+            user_id=user_id, full_name=full_name, saved=user_id in pending, registered=registered
+        ))
+    return PayoutSendPreviewOut(recipient_count=len(recipients), recipients=recipients)
+
+
 async def send_selected_payout(
     session: AsyncSession,
-    payout: Payout,
+    payout_id: int,
     *,
     actor_telegram_id: int,
     user_ids: Sequence[int],
-) -> tuple[Payout, list[PayoutRecipient]]:
-    normalized_user_ids = list(dict.fromkeys(user_ids))
-    _log_payout_action(
-        "payout_action_requested",
-        "Запрошена отправка выплаты с выбранными получателями",
-        action="send_selected_payout",
-        payout_id=payout.id,
-        actor_telegram_id=actor_telegram_id,
-        recipients_count=len(normalized_user_ids),
+    confirmed_user_ids: Sequence[int] | None,
+) -> Payout:
+    confirmed = set(user_ids if confirmed_user_ids is None else confirmed_user_ids)
+    # Payment operations acquire User before Payout. SHARE protects registration without blocking FK key checks.
+    locked_ids: set[int] = set()
+    for batch in batched(sorted(confirmed), 500):
+        locked_ids.update(await session.scalars(
+            select(User.id).where(User.id.in_(batch)).order_by(User.id).with_for_update(read=True)
+        ))
+    payout = await session.scalar(
+        select(Payout).where(Payout.id == payout_id).with_for_update().execution_options(populate_existing=True)
     )
-    try:
-        if payout.status != PayoutStatus.draft.value:
-            raise ValueError("payout can only be sent from draft")
-        if normalized_user_ids:
-            await add_recipients(session, payout, normalized_user_ids)
-        recipients = await get_payout_recipients(session, payout.id)
-        if not recipients:
-            raise ValueError("Нельзя отправить пустую выплату.")
-        payout = await set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
-    except Exception as exc:
-        _log_payout_action(
-            "payout_action_failed",
-            "Не удалось отправить выплату с выбранными получателями",
-            action="send_selected_payout",
-            payout_id=payout.id,
-            actor_telegram_id=actor_telegram_id,
-            recipients_count=len(normalized_user_ids),
-            reason="validation_or_db_error",
-            error_type=type(exc).__name__,
-        )
-        raise
-    recipients = await get_payout_recipients(session, payout.id)
-    _log_payout_action(
-        "payout_action_completed",
-        "Выплата отправлена с выбранными получателями",
-        action="send_selected_payout",
-        payout_id=payout.id,
-        actor_telegram_id=actor_telegram_id,
-        result_status=payout.status,
-        result_count=len(recipients),
-    )
-    return payout, recipients
+    if payout is None or payout.deleted_at is not None:
+        raise LookupError("payout not found")
+    if payout.status != PayoutStatus.draft.value:
+        raise ValueError("payout can only be sent from draft")
+
+    preview = await preview_payout_send(session, payout_id, user_ids)
+    if confirmed != {recipient.user_id for recipient in preview.recipients}:
+        raise PayoutRecipientSetConflict("payout_recipient_set_changed", preview)
+    if not preview.recipients:
+        raise ValueError("Нельзя отправить пустую выплату.")
+    if any(not recipient.registered for recipient in preview.recipients):
+        raise PayoutRecipientSetConflict("payout_recipients_unregistered", preview)
+    if locked_ids != confirmed:
+        raise PayoutRecipientSetConflict("payout_recipient_set_changed", preview)
+    new_ids = [recipient.user_id for recipient in preview.recipients if not recipient.saved]
+    if new_ids:
+        await add_recipients(session, payout, new_ids)
+    return await _set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
 
 
 async def send_additional_payout(
@@ -1532,78 +1551,76 @@ async def save_profile_and_snapshot(
     payload: dict | str,
     active_recipient: PayoutRecipient | None,
 ) -> PaymentProfile:
-    # Match mark_paid's lock order: user first, then recipient rows.
+    # Match mark_paid's lock order: User -> Payout -> PayoutRecipient.
     await session.scalar(select(User).where(User.id == user.id).with_for_update())
-    old_profile = await get_payment_profile(session, user.id)
-    old_details = old_profile.raw_payment_details if old_profile else None
+    old_profile = await session.scalar(
+        select(PaymentProfile).where(PaymentProfile.user_id == user.id).execution_options(populate_existing=True)
+    )
+    old_details = (
+        old_profile.raw_payment_details if old_profile is not None and _has_payment_details(old_profile) else None
+    )
     profile = await upsert_payment_profile(session, user, payload)
+    details_changed = old_details != profile.raw_payment_details
+    active_recipient_id = active_recipient.id if active_recipient is not None else None
     now = utcnow()
     payout_ids: set[int] = set()
-    if old_details != profile.raw_payment_details:
-        active_payout_ids = list(
-            await session.scalars(
-                select(Payout.id)
-                .join(PayoutRecipient)
+
+    if details_changed or active_recipient_id is not None:
+        eligible_recipient = (PayoutRecipient.id == active_recipient_id) & (
+            PayoutRecipient.status.in_(PAYMENT_RECEIPT_RECIPIENT_STATUSES)
+        )
+        if details_changed:
+            eligible_recipient = or_(
+                eligible_recipient, PayoutRecipient.status == RecipientStatus.payment_received.value
+            )
+
+        # The User lock stabilizes confirmations and payments. Lock the whole
+        # payout set before any recipient, even when two users confirm opposite payouts.
+        payout_candidates = select(PayoutRecipient.payout_id).where(
+            PayoutRecipient.user_id == user.id, eligible_recipient
+        )
+        locked_payouts = {
+            payout.id: payout
+            for payout in await session.scalars(
+                select(Payout)
                 .where(
-                    PayoutRecipient.user_id == user.id,
-                    PayoutRecipient.status == RecipientStatus.payment_received.value,
-                    Payout.status.in_(list(ACTIVATED_PAYOUT_STATUSES)),
+                    Payout.id.in_(payout_candidates),
                     Payout.deleted_at.is_(None),
+                    ~Payout.status.in_({PayoutStatus.cancelled.value, PayoutStatus.completed.value}),
                 )
                 .order_by(Payout.id)
-                .with_for_update(of=Payout)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-        )
+        }
         recipients = await session.scalars(
             select(PayoutRecipient)
             .where(
                 PayoutRecipient.user_id == user.id,
-                PayoutRecipient.payout_id.in_(active_payout_ids),
-                PayoutRecipient.status == RecipientStatus.payment_received.value,
+                PayoutRecipient.payout_id.in_(locked_payouts),
+                eligible_recipient,
             )
             .order_by(PayoutRecipient.payout_id, PayoutRecipient.id)
-            .with_for_update(of=PayoutRecipient)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
         snapshot = payment_profile_snapshot(profile)
         for recipient in recipients:
+            confirms_active = (
+                recipient.id == active_recipient_id and recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES
+            )
+            if confirms_active:
+                recipient.status = RecipientStatus.payment_received.value
+                recipient.replied_at = now
+                payout_ids.add(recipient.payout_id)
+            elif locked_payouts[recipient.payout_id].status not in ACTIVATED_PAYOUT_STATUSES:
+                continue
             if recipient.payment_profile_snapshot != snapshot:
                 recipient.payment_profile_snapshot = snapshot
                 recipient.payment_snapshot_version += 1
                 recipient.payment_snapshot_updated_at = now
                 payout_ids.add(recipient.payout_id)
 
-    if active_recipient is not None and active_recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-        active_payout = await session.scalar(
-            select(Payout)
-            .where(Payout.id == active_recipient.payout_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if (
-            active_payout is not None
-            and active_payout.deleted_at is None
-            and active_payout.status
-            not in {
-                PayoutStatus.cancelled.value,
-                PayoutStatus.completed.value,
-            }
-        ):
-            active_recipient = await session.scalar(
-                select(PayoutRecipient)
-                .where(PayoutRecipient.id == active_recipient.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if active_recipient is not None and active_recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-                snapshot = payment_profile_snapshot(profile)
-                if active_recipient.payment_profile_snapshot != snapshot:
-                    active_recipient.payment_profile_snapshot = snapshot
-                    active_recipient.payment_snapshot_version += 1
-                    active_recipient.payment_snapshot_updated_at = now
-                active_recipient.status = RecipientStatus.payment_received.value
-                active_recipient.replied_at = now
-                payout_ids.add(active_recipient.payout_id)
     await session.flush()
     for payout_id in sorted(payout_ids):
         await queue_payout_ready(session, payout_id)
@@ -1618,12 +1635,33 @@ async def save_profile_and_snapshot(
     return profile
 
 
+class ProfileConfirmationStatus(StrEnum):
+    confirmed = "confirmed"
+    already_confirmed = "already_confirmed"
+    stale = "stale"
+    invalid = "invalid"
+
+
+@dataclass(frozen=True)
+class ProfileConfirmation:
+    status: ProfileConfirmationStatus
+    payout: Payout | None = None
+    profile: PaymentProfile | None = None
+
+
+def profile_confirmation_token(recipient_id: int, profile: PaymentProfile) -> str:
+    # The revision is random and remains server-side. The token binds it to this user and recipient.
+    message = f"confirm_profile:{profile.user_id}:{recipient_id}".encode()
+    return hmac.digest(bytes.fromhex(profile.details_revision), message, "sha256")[:16].hex()
+
+
 async def confirm_saved_profile(
     session: AsyncSession,
     *,
     recipient_id: int,
     user_id: int,
-) -> PayoutRecipient | None:
+    token: str | None,
+) -> ProfileConfirmation:
     await session.scalar(select(User).where(User.id == user_id).with_for_update())
     recipient_payout_id = await session.scalar(
         select(PayoutRecipient.payout_id).where(
@@ -1650,19 +1688,23 @@ async def confirm_saved_profile(
             PayoutStatus.completed.value,
         }
     ):
-        return None
+        return ProfileConfirmation(ProfileConfirmationStatus.invalid)
     recipient = await session.scalar(
         select(PayoutRecipient)
-        .options(selectinload(PayoutRecipient.user))
         .where(PayoutRecipient.id == recipient_id, PayoutRecipient.user_id == user_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if recipient is not None and recipient.status == RecipientStatus.payment_received.value:
+        return ProfileConfirmation(ProfileConfirmationStatus.already_confirmed)
     if recipient is None or recipient.status not in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-        return None
-    profile = await get_payment_profile(session, user_id)
-    if profile is None:
-        return None
+        return ProfileConfirmation(ProfileConfirmationStatus.invalid)
+
+    profile = await get_payment_profile(session, user_id, for_update=True)
+    if profile is None or token is None or not hmac.compare_digest(
+        token, profile_confirmation_token(recipient_id, profile)
+    ):
+        return ProfileConfirmation(ProfileConfirmationStatus.stale, payout, profile)
     recipient.payment_profile_snapshot = payment_profile_snapshot(profile)
     recipient.payment_snapshot_version += 1
     recipient.payment_snapshot_updated_at = utcnow()
@@ -1675,7 +1717,7 @@ async def confirm_saved_profile(
         ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
         {"payout_id": recipient.payout_id, "reason": "confirm_saved_profile"},
     )
-    return recipient
+    return ProfileConfirmation(ProfileConfirmationStatus.confirmed)
 
 
 async def recover_stale_sending(session: AsyncSession, *, stale_after_minutes: int = 10) -> int:

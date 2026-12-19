@@ -365,16 +365,23 @@ def register_conversation_routes(
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> ChatMessagePageOut:
-        await require_admin(x_telegram_init_data, settings, session)
+        actor_id = await require_admin(x_telegram_init_data, settings, session)
         await _conversation_or_404(session, conversation_id)
         before_id = _history_cursor(before, conversation_id)
-        messages, next_id = await list_conversation_messages(
-            session, conversation_id=conversation_id, before_id=before_id, limit=limit,
+        messages, next_id, last_read_id, first_unread_id = await list_conversation_messages(
+            session, conversation_id=conversation_id, admin_telegram_id=actor_id,
+            before_id=before_id, limit=limit,
         )
         next_cursor = _encode_cursor({
             "v": 1, "conversation_id": conversation_id, "before_id": next_id,
         }) if next_id is not None else None
-        return ChatMessagePageOut(items=[_message_out(message) for message in messages], next_cursor=next_cursor)
+        return ChatMessagePageOut(
+            items=[_message_out(message) for message in messages],
+            next_cursor=next_cursor,
+            last_read_message_id=last_read_id,
+            first_unread_message_id=first_unread_id,
+        )
+
 
     @app.post(
         "/api/admin/conversations/{conversation_id}/messages",

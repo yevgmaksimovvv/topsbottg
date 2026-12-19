@@ -21,7 +21,6 @@ const inbox = {
   openController: null,
   openRequest: 0,
   readController: null,
-  readingId: null,
   query: "",
   group: "",
   newQuery: "",
@@ -40,7 +39,10 @@ const inbox = {
   historyRequest: 0,
   historyLoading: false,
   historyError: "",
-  readThrough: null,
+  readThrough: 0,
+  firstUnread: null,
+  historyNewestId: null,
+  historyOldestId: null,
   seenIncoming: new Set(),
   authorLabels: new Map(),
   replyTo: null,
@@ -304,12 +306,6 @@ async function loadConversations(reset = false) {
     for (const item of response.items || []) byId.set(item.id, item);
     inbox.conversations = [...byId.values()];
     inbox.nextCursor = response.next_cursor ?? null;
-    const current = inbox.conversations.find((item) => Number(item.id) === Number(inbox.current?.id));
-    if (current) {
-      inbox.current.unread_count = current.unread_count;
-      renderHistory();
-      void markRead();
-    }
   } catch (error) {
     if (generation === inbox.listRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.listError = error?.message || "Не удалось загрузить диалоги.";
@@ -770,9 +766,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
   const oldHeight = scroll.scrollHeight;
   const oldTop = scroll.scrollTop;
   const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 75;
-  const unread = Math.max(0, Number(inbox.current?.unread_count) || 0);
-  const inbound = inbox.messages.filter((message) => message.direction === "incoming");
-  const unreadStart = unread > 0 && inbound.length >= unread ? inbound.at(-unread)?.id : null;
+  const unreadStart = unreadIncoming()[0]?.id;
   for (const message of inbox.messages) {
     if (message.direction !== "outgoing" || message.author_admin_telegram_id == null) continue;
     const id = String(message.author_admin_telegram_id);
@@ -857,22 +851,32 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     const response = await client.messages(conversationId, { before, limit: 50, signal: controller.signal });
     if (generation !== inbox.historyRequest || controller.signal.aborted || client !== inbox.client || inbox.current?.id !== conversationId || !isOpen()) return;
     const page = response.items || [];
-    const continuous = !refresh || page.some((item) =>
-      inbox.messages.some((existing) => existing.id === item.id));
+    // Only overlap with confirmed history proves there is no unseen interval.
+    const continuous = !refresh || page.some((item) => item.id === inbox.historyNewestId);
     const preserved = older || (refresh && continuous) ? inbox.messages : [];
     const byId = new Map(preserved.map((item) => [item.id, item]));
     for (const item of page) byId.set(item.id, item);
     inbox.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
-    if (refresh && !continuous) {
-      inbox.seenIncoming.clear();
-      inbox.current.unread_count = null;
+    if (refresh && !continuous) inbox.seenIncoming.clear();
+    if (!older) inbox.historyNewestId = page.at(-1)?.id ?? null;
+    if (older || !refresh || !continuous) {
+      inbox.historyCursor = response.next_cursor ?? null;
+      inbox.historyOldestId = page[0]?.id ?? (older ? inbox.historyOldestId : null);
     }
-    if (older || !refresh || !continuous) inbox.historyCursor = response.next_cursor ?? null;
+    const { last_read_message_id: through, first_unread_message_id: firstUnread } = response;
+    const knownId = (id) => id === null || (Number.isSafeInteger(id) && id > 0);
+    inbox.firstUnread = knownId(through) && knownId(firstUnread) ? firstUnread : null;
+    if (knownId(through) && through > inbox.readThrough) {
+      inbox.readThrough = through;
+      void loadSummary();
+    }
+    for (const seenId of inbox.seenIncoming) {
+      if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
+    }
     renderHistory();
     if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
     else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
     else list.scrollTop = oldTop;
-    void markRead();
   } catch (error) {
     if (generation === inbox.historyRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.historyError = error?.message || "Не удалось загрузить сообщения.";
@@ -884,6 +888,7 @@ async function loadMessages({ older = false, refresh = false } = {}) {
       status("inbox-history-status", inbox.historyError || (inbox.messages.length ? "" : "Сообщений пока нет."));
       el("inbox-older").disabled = false;
       el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
+      void markRead();
     }
   }
 }
@@ -906,44 +911,60 @@ function visibleIncomingIds() {
   return visible;
 }
 
-async function markRead() {
-  if (!inbox.client || !inbox.current) return;
-  const visible = visibleIncomingIds();
-  if (!visible.length) return;
-  for (const id of visible) inbox.seenIncoming.add(id);
-  const unreadCount = inbox.current.unread_count;
-  if (!Number.isInteger(unreadCount) || unreadCount <= 0) return;
-  const incoming = inbox.messages.filter((message) => message.direction === "incoming" &&
-    Number.isInteger(message.id)).map((message) => message.id);
-  // A monotone marker cannot skip any unread message, even one on an unloaded page.
-  if (incoming.length < unreadCount) return;
-  let lastSeen = null;
-  for (const id of incoming.slice(-unreadCount)) {
-    if (!inbox.seenIncoming.has(id)) break;
-    lastSeen = id;
+function unreadIncoming() {
+  if (inbox.firstUnread === null) return [];
+  const { firstUnread, readThrough, messages, historyOldestId } = inbox;
+  // The first unread message may still be on an unopened page. If the marker
+  // has since advanced, the loaded interval must reach that newer boundary.
+  if (!messages.some((message) => message.id === firstUnread) &&
+      !(firstUnread <= readThrough && historyOldestId !== null && historyOldestId <= readThrough)) {
+    return [];
   }
-  if (!lastSeen || lastSeen <= Number(inbox.readThrough || 0) ||
-      lastSeen <= Number(inbox.readingId || 0)) return;
+  return messages.filter((message) => message.direction === "incoming" && message.id > readThrough);
+}
+
+async function markRead() {
+  if (!inbox.client || !inbox.current || !isOpen() || el("inbox-history-screen")?.hidden ||
+      document.visibilityState !== "visible" || !document.hasFocus()) return;
+  for (const id of visibleIncomingIds()) {
+    if (id > inbox.readThrough) inbox.seenIncoming.add(id);
+  }
+  if (inbox.historyLoading || inbox.historyError || inbox.readController) return;
+  let lastSeen = null;
+  for (const message of unreadIncoming()) {
+    if (!inbox.seenIncoming.has(message.id)) break;
+    lastSeen = message.id;
+  }
+  if (lastSeen === null) return;
   const client = inbox.client;
   const id = inbox.current.id;
   const controller = new AbortController();
-  inbox.readController?.abort();
   inbox.readController = controller;
-  inbox.readingId = lastSeen;
+  let saved = false;
   try {
     const result = await client.read(id, lastSeen, { signal: controller.signal });
     if (controller.signal.aborted || client !== inbox.client || inbox.current?.id !== id) return;
-    if (Number(result.last_read_message_id) < Number(inbox.readThrough || 0)) return;
+    if (Number(result.last_read_message_id) <= inbox.readThrough) return;
     inbox.readThrough = result.last_read_message_id;
-    inbox.current.unread_count = result.unread_count;
+    for (const seenId of inbox.seenIncoming) {
+      if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
+    }
     renderHistory();
     void loadSummary();
+    saved = true;
   } catch (error) {
     if (!isAbort(error)) handleRequestError(error);
   } finally {
     if (inbox.readController === controller) inbox.readController = null;
-    if (inbox.readingId === lastSeen) inbox.readingId = null;
+    if (saved) void markRead();
   }
+}
+
+function reconcileFocusedHistory() {
+  if (!inbox.current || !isOpen() || el("inbox-history-screen")?.hidden ||
+      document.visibilityState !== "visible" || !document.hasFocus()) return;
+  if (!inbox.historyLoading) void loadMessages({ refresh: true });
+  void loadSummary();
 }
 
 async function openConversation(conversation) {
@@ -955,6 +976,7 @@ async function openConversation(conversation) {
   inbox.openingUser = false;
   inbox.historyController?.abort();
   inbox.readController?.abort();
+  inbox.readController = null;
   inbox.current = conversation;
   clearMedia();
   inbox.messages = [];
@@ -965,8 +987,10 @@ async function openConversation(conversation) {
   el("inbox-file").value = "";
   renderFilePreview();
   inbox.historyCursor = null;
-  inbox.readThrough = null;
-  inbox.readingId = null;
+  inbox.readThrough = 0;
+  inbox.firstUnread = null;
+  inbox.historyNewestId = null;
+  inbox.historyOldestId = null;
   inbox.historyError = "";
   inbox.replyTo = null;
   ++inbox.historyRequest;
@@ -1224,7 +1248,6 @@ function cleanup() {
   if (inbox.opener?.isConnected && !inbox.opener.closest(".hidden, [hidden]"))
     inbox.opener.focus();
   inbox.opener = null;
-  inbox.readingId = null;
   clearMedia();
 }
 
@@ -1389,10 +1412,8 @@ export function bindInbox() {
     void markRead();
     trimMediaCache();
   }, { passive: true });
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void markRead();
-  });
-  window.addEventListener("focus", () => void markRead());
+  document.addEventListener("visibilitychange", reconcileFocusedHistory);
+  window.addEventListener("focus", reconcileFocusedHistory);
   el("inbox-reply")?.addEventListener("click", (event) => {
     if (!event.target.closest("#inbox-clear-reply")) return;
     inbox.replyTo = null;

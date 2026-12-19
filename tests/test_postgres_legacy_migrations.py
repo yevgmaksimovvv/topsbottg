@@ -83,10 +83,40 @@ async def test_postgres_legacy_payout_survives_upgrade_to_head():
                 )
             """))
 
+        upgrade("0025_document_download_tickets")
+        async with db_engine.begin() as connection:
+            await connection.execute(text("""
+                INSERT INTO payment_profiles (user_id, raw_payment_details)
+                VALUES (1, 'synthetic A')
+            """))
+
         await db_engine.dispose()
         db_engine = None
         upgrade("head")
         db_engine = create_async_engine(db_url)
+
+        async with db_engine.begin() as connection:
+            original = (await connection.execute(text("""
+                SELECT raw_payment_details, details_revision FROM payment_profiles WHERE user_id = 1
+            """))).one()
+            assert original.raw_payment_details == "synthetic A"
+            assert len(original.details_revision) == 32
+
+            revisions = {original.details_revision}
+            # Old writers supply neither a revision on insert nor a new revision on update.
+            for details in ("synthetic B", "synthetic A"):
+                revision = await connection.scalar(text("""
+                    UPDATE payment_profiles SET raw_payment_details = :details WHERE user_id = 1
+                    RETURNING details_revision
+                """), {"details": details})
+                assert len(revision) == 32 and revision not in revisions
+                revisions.add(revision)
+
+            inserted = await connection.scalar(text("""
+                INSERT INTO payment_profiles (user_id, raw_payment_details)
+                VALUES (2, 'synthetic old writer') RETURNING details_revision
+            """))
+            assert len(inserted) == 32 and inserted not in revisions
 
         async with db_engine.connect() as connection:
             user = (await connection.execute(text(
