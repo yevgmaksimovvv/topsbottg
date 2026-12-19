@@ -99,7 +99,7 @@ def test_compose_wires_app_domain_and_keeps_email_out_of_app() -> None:
     assert "LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL is required}" not in text
 
 
-def test_compose_exposes_adminer_and_points_it_at_postgres() -> None:
+def test_compose_keeps_adminer_manual_and_bound_to_loopback() -> None:
     text = _read_text("docker-compose.yml")
     assert (
         "  adminer:\n"
@@ -112,7 +112,7 @@ def test_compose_exposes_adminer_and_points_it_at_postgres() -> None:
         "      postgres:\n"
         "        condition: service_healthy\n"
         "    ports:\n"
-        "      - \"8080:8080\"\n"
+        "      - \"127.0.0.1:8080:8080\"\n"
     ) in text
 
 
