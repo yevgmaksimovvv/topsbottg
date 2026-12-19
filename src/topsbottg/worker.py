@@ -145,10 +145,13 @@ async def process_recipient(
                     await bot.send_message(chat_id, text, reply_markup=keyboard)
                 except TelegramRetryAfter as exc:
                     if exc.retry_after > 0:
-                        failure = PayoutDeliveryFailure.rate_limited
-                        retry_not_before = datetime.now(UTC) + timedelta(seconds=exc.retry_after)
-                    else:
-                        failure = PayoutDeliveryFailure.outcome_unknown
+                        with contextlib.suppress(OverflowError):
+                            retry_not_before = datetime.now(UTC) + timedelta(seconds=exc.retry_after)
+                    failure = (
+                        PayoutDeliveryFailure.rate_limited
+                        if retry_not_before is not None
+                        else PayoutDeliveryFailure.outcome_unknown
+                    )
                 except (
                     TelegramBadRequest,
                     TelegramEntityTooLarge,

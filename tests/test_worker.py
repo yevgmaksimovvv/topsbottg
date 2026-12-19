@@ -443,10 +443,14 @@ class PayoutTestTelegram(BaseSession):
                 },
             }
         else:
-            status = {"refused": 403, "rate": 429, "server_error": 500, "unclassified": 418}[self.mode]
-            payload = {"ok": False, "error_code": status, "description": "SYNTHETIC_RAW_ERROR"}
-            if self.mode == "rate":
-                payload["parameters"] = {"retry_after": 15}
+            retry_delays = {"rate": 15, "rate_deadline_overflow": 2**40, "rate_delta_overflow": 2**100}
+            if self.mode in retry_delays:
+                status = 429
+                payload = {"ok": False, "parameters": {"retry_after": retry_delays[self.mode]}}
+            else:
+                status = {"refused": 403, "server_error": 500, "unclassified": 418}[self.mode]
+                payload = {"ok": False}
+            payload.update(error_code=status, description="SYNTHETIC_RAW_ERROR")
         return self.check_response(bot, method, status, json.dumps(payload)).result
 
 
@@ -458,6 +462,8 @@ class PayoutTestTelegram(BaseSession):
         ("local", "local_error", False, True),
         ("refused", "rejected", False, False),
         ("rate", "rate_limited", False, False),
+        ("rate_deadline_overflow", "outcome_unknown", False, False),
+        ("rate_delta_overflow", "outcome_unknown", False, False),
         ("lost_response", "outcome_unknown", True, False),
         ("server_error", "outcome_unknown", False, False),
         ("unclassified", "outcome_unknown", False, False),
