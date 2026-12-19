@@ -184,11 +184,6 @@ unsearchable_dir="$(find "$frontend_dir" -type d ! -perm -o+rx -print -quit)"
 [[ -z "$unreadable_file" && -z "$unsearchable_dir" ]] \
   || fail "Release frontend permissions do not allow the Nginx user to read static assets."
 
-DEPLOY_PHASE="app-build"
-log "Building app image from the isolated release."
-timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
-  || fail "App build failed."
-
 write_marker() {
   local target="$1" value="$2" tmp
   tmp="$(mktemp "$PROJECT_DIR/.deploy-marker.XXXXXXXX")"
@@ -198,94 +193,116 @@ write_marker() {
   fi
 }
 
-DEPLOY_PHASE="postgres-configuration"
-check_postgres_config
-DEPLOY_PHASE="sha-revalidation"
-check_latest_main
-DEPLOY_PHASE="app-replacement-and-health"
-write_marker .deploy-in-progress "$DEPLOY_SHA"
-log "Replacing the app container and waiting for health; this Compose project runs one app/polling instance."
-timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" \
-  up -d --no-deps --no-build --scale app=1 --wait --wait-timeout "$HEALTH_TIMEOUT_SECONDS" app >/dev/null 2>&1 \
-  || fail "App replacement or health check failed."
-verify_runtime() {
-  python3 "$STATE_DIR/deploy-state.py" verify "$PROJECT_NAME" "$STATE_DIR/candidate.json" \
-    "$RELEASE_DIR" "$DEPLOY_SHA" "$@" || fail "Runtime project, revision, health or bind mounts do not match the release ($*)."
-}
-verify_runtime app
+cleanup_mode=cleanup
+mode_file="$PROJECT_DIR/.deploy/bluegreen.enabled"
+if [[ -f "$mode_file" && ! -L "$mode_file" && "$(<"$mode_file")" == "enabled" ]]; then
+  cleanup_mode=cleanup-split
+  DEPLOY_PHASE="blue-green"
+  check_postgres_config
+  check_latest_main
+  write_marker .deploy-in-progress "$DEPLOY_SHA"
+  python3 -B "$RELEASE_DIR/scripts/deploy-bluegreen.py" "$PROJECT_NAME" "$RELEASE_DIR" \
+    || fail "Blue-green deployment failed. Check the serving slot and background services."
+elif [[ -e "$mode_file" || -L "$mode_file" || -e "$PROJECT_DIR/.deploy/bluegreen/current.conf" ]]; then
+  fail "Ambiguous deployment mode. Confirm the active route before switching modes."
+else
+  python3 "$STATE_DIR/deploy-state.py" legacy "$PROJECT_NAME" \
+    || fail "Could not exclude running split roles. Check active services before starting app."
+  DEPLOY_PHASE="app-build"
+  log "Building app image from the isolated release."
+  timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
+    || fail "App build failed."
 
-DEPLOY_PHASE="alembic-verification"
-log "Verifying Alembic reached head."
-timeout 30s "${release_compose[@]}" exec -T app alembic current 2>/dev/null \
-  | grep '(head)' >/dev/null || fail "Alembic is not at head. Do not run downgrade automatically."
+  DEPLOY_PHASE="postgres-configuration"
+  check_postgres_config
+  DEPLOY_PHASE="sha-revalidation"
+  check_latest_main
+  DEPLOY_PHASE="app-replacement-and-health"
+  write_marker .deploy-in-progress "$DEPLOY_SHA"
+  log "Replacing the app container and waiting for health; this Compose project runs one app/polling instance."
+  timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" \
+    up -d --no-deps --no-build --scale app=1 --wait --wait-timeout "$HEALTH_TIMEOUT_SECONDS" app >/dev/null 2>&1 \
+    || fail "App replacement or health check failed."
+  verify_runtime() {
+    python3 "$STATE_DIR/deploy-state.py" verify "$PROJECT_NAME" "$STATE_DIR/candidate.json" \
+      "$RELEASE_DIR" "$DEPLOY_SHA" "$@" || fail "Runtime project, revision, health or bind mounts do not match the release ($*)."
+  }
+  verify_runtime app
 
-log "Recreating only the Compose nginx service after the new app passed health checks."
-DEPLOY_PHASE="nginx-recreate"
-timeout 90s "${release_compose[@]}" up -d --no-deps --force-recreate --wait \
-  --wait-timeout "$HEALTH_TIMEOUT_SECONDS" nginx >/dev/null 2>&1 || fail "Nginx replacement or health check failed."
+  DEPLOY_PHASE="alembic-verification"
+  log "Verifying Alembic reached head."
+  timeout 30s "${release_compose[@]}" exec -T app alembic current 2>/dev/null \
+    | grep '(head)' >/dev/null || fail "Alembic is not at head. Do not run downgrade automatically."
 
-DEPLOY_PHASE="endpoint-verification"
-app_domain="$(sed -n 's/^APP_DOMAIN=//p' .env | tail -n 1 | tr -d '\r"' | sed "s/^'//; s/'$//")"
-[[ -n "$app_domain" ]] || fail "APP_DOMAIN is missing from production .env."
-base_url="http://127.0.0.1:18080"
-log "Checking app and Mini App through local Nginx."
-endpoint_deadline=$((SECONDS + 60))
-endpoint_body="$STATE_DIR/endpoint-body"
-endpoint_headers="$STATE_DIR/endpoint-headers"
-endpoint_error="$STATE_DIR/endpoint-error"
-check_endpoint() {
-  local url="$1" attempt=0 http_code curl_exit request_timeout remaining
-  while (( attempt < 5 && SECONDS < endpoint_deadline )); do
-    ((attempt += 1))
-    remaining=$((endpoint_deadline - SECONDS))
-    request_timeout=$((remaining < 5 ? remaining : 5))
-    : >"$endpoint_body"
-    : >"$endpoint_headers"
-    : >"$endpoint_error"
-    if http_code="$(curl --noproxy '*' --http1.1 --silent --show-error \
-      --connect-timeout 3 --max-time "$request_timeout" -o "$endpoint_body" -D "$endpoint_headers" \
-      -w '%{http_code}' -H "Host: $app_domain" "$url" 2>"$endpoint_error")"; then
-      curl_exit=0
-    else
-      curl_exit=$?
-    fi
+  log "Recreating only the Compose nginx service after the new app passed health checks."
+  DEPLOY_PHASE="nginx-recreate"
+  timeout 90s "${release_compose[@]}" up -d --no-deps --force-recreate --wait \
+    --wait-timeout "$HEALTH_TIMEOUT_SECONDS" nginx >/dev/null 2>&1 || fail "Nginx replacement or health check failed."
 
-    if (( curl_exit == 0 )) && [[ "$http_code" == 200 ]]; then
-      return 0
-    fi
-
-    if (( curl_exit != 0 )); then
-      case "$curl_exit" in
-        7|28|52|56) ;;
-        *) fail "Endpoint failed: URL=$url HTTP=${http_code:-000} curl_exit=$curl_exit." ;;
-      esac
-    elif [[ "$http_code" != 502 && "$http_code" != 503 && "$http_code" != 504 ]]; then
-      fail "Endpoint failed: URL=$url HTTP=${http_code:-000} curl_exit=0."
-    fi
-
-    log "Transient endpoint failure: URL=$url HTTP=${http_code:-000} curl_exit=$curl_exit attempt=$attempt/5."
-    if (( attempt < 5 && SECONDS < endpoint_deadline )); then
+  DEPLOY_PHASE="endpoint-verification"
+  app_domain="$(sed -n 's/^APP_DOMAIN=//p' .env | tail -n 1 | tr -d '\r"' | sed "s/^'//; s/'$//")"
+  [[ -n "$app_domain" ]] || fail "APP_DOMAIN is missing from production .env."
+  base_url="http://127.0.0.1:18080"
+  log "Checking app and Mini App through local Nginx."
+  endpoint_deadline=$((SECONDS + 60))
+  endpoint_body="$STATE_DIR/endpoint-body"
+  endpoint_headers="$STATE_DIR/endpoint-headers"
+  endpoint_error="$STATE_DIR/endpoint-error"
+  check_endpoint() {
+    local url="$1" attempt=0 http_code curl_exit request_timeout remaining
+    while (( attempt < 5 && SECONDS < endpoint_deadline )); do
+      ((attempt += 1))
       remaining=$((endpoint_deadline - SECONDS))
-      sleep "$((remaining < 2 ? remaining : 2))"
-    fi
-  done
-  fail "Endpoint failed after bounded retries: URL=$url HTTP=${http_code:-000} curl_exit=${curl_exit:-0}."
-}
+      request_timeout=$((remaining < 5 ? remaining : 5))
+      : >"$endpoint_body"
+      : >"$endpoint_headers"
+      : >"$endpoint_error"
+      if http_code="$(curl --noproxy '*' --http1.1 --silent --show-error \
+        --connect-timeout 3 --max-time "$request_timeout" -o "$endpoint_body" -D "$endpoint_headers" \
+        -w '%{http_code}' -H "Host: $app_domain" "$url" 2>"$endpoint_error")"; then
+        curl_exit=0
+      else
+        curl_exit=$?
+      fi
 
-check_endpoint "$base_url/healthz"
-check_endpoint "$base_url/miniapp/"
-html="$(cat "$endpoint_body")"
-check_endpoint "$base_url/miniapp/styles.css"
-js_path="$(printf '%s' "$html" | grep -Eo 'src="/miniapp/[^" ]+\.js([?][^" ]*)?"' \
-  | sed -n '1{s/^src="//; s/"$//; p;}')" || fail "Mini App HTML did not reference a JavaScript module."
-check_endpoint "$base_url$js_path"
-grep -Eiq '^Content-Type: (application|text)/javascript([;[:space:]]|$)' "$endpoint_headers" \
-  || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; invalid JavaScript MIME type."
-grep -Eiq '^X-Content-Type-Options: nosniff[[:space:]]*$' "$endpoint_headers" \
-  || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; missing nosniff."
+      if (( curl_exit == 0 )) && [[ "$http_code" == 200 ]]; then
+        return 0
+      fi
 
-DEPLOY_PHASE="runtime-verification"
-verify_runtime app nginx
+      if (( curl_exit != 0 )); then
+        case "$curl_exit" in
+          7|28|52|56) ;;
+          *) fail "Endpoint failed: URL=$url HTTP=${http_code:-000} curl_exit=$curl_exit." ;;
+        esac
+      elif [[ "$http_code" != 502 && "$http_code" != 503 && "$http_code" != 504 ]]; then
+        fail "Endpoint failed: URL=$url HTTP=${http_code:-000} curl_exit=0."
+      fi
+
+      log "Transient endpoint failure: URL=$url HTTP=${http_code:-000} curl_exit=$curl_exit attempt=$attempt/5."
+      if (( attempt < 5 && SECONDS < endpoint_deadline )); then
+        remaining=$((endpoint_deadline - SECONDS))
+        sleep "$((remaining < 2 ? remaining : 2))"
+      fi
+    done
+    fail "Endpoint failed after bounded retries: URL=$url HTTP=${http_code:-000} curl_exit=${curl_exit:-0}."
+  }
+
+  check_endpoint "$base_url/healthz"
+  check_endpoint "$base_url/miniapp/"
+  html="$(cat "$endpoint_body")"
+  check_endpoint "$base_url/miniapp/styles.css"
+  js_path="$(printf '%s' "$html" | grep -Eo 'src="/miniapp/[^" ]+\.js([?][^" ]*)?"' \
+    | sed -n '1{s/^src="//; s/"$//; p;}')" || fail "Mini App HTML did not reference a JavaScript module."
+  check_endpoint "$base_url$js_path"
+  grep -Eiq '^Content-Type: (application|text)/javascript([;[:space:]]|$)' "$endpoint_headers" \
+    || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; invalid JavaScript MIME type."
+  grep -Eiq '^X-Content-Type-Options: nosniff[[:space:]]*$' "$endpoint_headers" \
+    || fail "Endpoint failed: URL=$base_url$js_path HTTP=200 curl_exit=0; missing nosniff."
+
+  DEPLOY_PHASE="runtime-verification"
+  verify_runtime app nginx
+
+fi
 
 DEPLOY_PHASE="checkout-fast-forward"
 log "Fast-forwarding the production checkout after both services and endpoints passed health checks."
@@ -303,7 +320,7 @@ rm -f -- .deploy-in-progress
 DEPLOY_PHASE="release-cleanup"
 if [[ -z "$previous_sha" ]]; then
   log "WARNING: skipping release cleanup until a previous successful release is recorded." >&2
-elif ! python3 "$STATE_DIR/deploy-state.py" cleanup "$PROJECT_NAME" "$RELEASE_ROOT" "$DEPLOY_SHA" "$previous_sha"; then
+elif ! python3 "$STATE_DIR/deploy-state.py" "$cleanup_mode" "$PROJECT_NAME" "$RELEASE_ROOT" "$DEPLOY_SHA" "$previous_sha"; then
   log "WARNING: release worktree cleanup skipped or stopped; container references or worktree state could not be verified." >&2
 fi
 DEPLOY_PHASE="complete"

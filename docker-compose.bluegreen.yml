@@ -1,0 +1,51 @@
+# Explicit overlay. Start only named services under the release lock.
+x-role: &role
+  extends:
+    file: docker-compose.yml
+    service: app
+  image: "${BG_IMAGE:?missing release image}"
+  command: ["python", "-m", "topsbottg"]
+  labels:
+    org.opencontainers.image.revision: "${BG_SHA:?missing release SHA}"
+  stop_grace_period: 90s
+  mem_limit: 384m
+  mem_reservation: 128m
+
+services:
+  app:
+    profiles: [legacy]
+  nginx:
+    profiles: [legacy]
+  web-blue:
+    <<: *role
+    environment:
+      TOPSBOT_ROLE: web
+  web-green:
+    <<: *role
+    environment:
+      TOPSBOT_ROLE: web
+  polling:
+    <<: *role
+    environment:
+      TOPSBOT_ROLE: polling
+  worker:
+    <<: *role
+    stop_grace_period: 6m
+    environment:
+      TOPSBOT_ROLE: worker
+  edge:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    command: ["nginx", "-c", "/srv/top/current.conf", "-g", "daemon off;"]
+    ports:
+      - "127.0.0.1:18080:80"
+    volumes:
+      - "${BG_DIR:?missing release directory}:/srv/top:ro"
+      - certbot_www:/var/www/certbot:ro
+    mem_limit: 128m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

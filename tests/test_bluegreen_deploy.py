@@ -1,0 +1,232 @@
+"""Run only on an isolated Linux Docker host with loopback 18080 free."""
+
+import os
+import runpy
+import shutil
+import subprocess
+import threading
+import time
+from uuid import uuid4
+
+import httpx
+import pytest
+from conftest import make_init_data
+from test_deploy_script import ROOT, _git, _production_checkout
+
+FAKE_RUNTIME = """
+import asyncio
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.methods import GetMe, GetUpdates
+from aiogram.types import User
+from topsbottg import api, main
+
+async def ready(*args, **kwargs):
+    return True
+
+async def local(self, bot, method, timeout=None):
+    if isinstance(method, GetMe):
+        return User(id=bot.id, is_bot=True, first_name="Test", username="fake_bot")
+    if isinstance(method, GetUpdates):
+        await asyncio.sleep(.2)
+        return []
+    raise RuntimeError("real transport forbidden")
+
+api.check_telegram_ready = ready
+AiohttpSession.make_request = local
+main.main()
+"""
+
+
+def test_role_dependencies():
+    needs = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))["needs_code"]
+    for service in ("web-blue", "polling", "worker"):
+        assert not needs(["frontend/app.js", "scripts/backup.sh"], service)
+        assert needs(["src/topsbottg/services.py"], service)
+        assert needs(["migrations/new.py"], service)
+        assert needs(["src/topsbottg/worker.py"], service) == (service == "worker")
+
+
+@pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
+def test_switch(tmp_path):
+    project, _, fake = _production_checkout(tmp_path)
+    for stub in ("docker", "curl"):
+        (fake / stub).unlink()
+    files = ("Dockerfile", ".dockerignore", ".gitignore", "docker-compose.yml", "docker-compose.bluegreen.yml",
+             "pyproject.toml", "uv.lock", "alembic.ini")
+    for filename in files:
+        shutil.copy2(ROOT / filename, project / filename)
+    for directory in ("src", "migrations", "scripts", "frontend", "nginx"):
+        shutil.copytree(ROOT / directory, project / directory, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc"))
+    name = "test82-" + uuid4().hex[:12]
+    token = "123456:synthetic"
+    config = (ROOT / ".env.example").read_text().replace("CHANGE_ME_TELEGRAM_BOT_TOKEN", token)
+    config = config.replace("CHANGE_ME_NUMERIC_TELEGRAM_IDS", "123")
+    (project / ".env").write_text(f"COMPOSE_PROJECT_NAME={name}\n" + config)
+    (project / "fake_runtime.py").write_text(FAKE_RUNTIME)
+    with (project / "Dockerfile").open("a") as out:
+        out.write("\nCOPY fake_runtime.py /app/\n")
+    overlay = project / "docker-compose.bluegreen.yml"
+    overlay.write_text(overlay.read_text().replace('"-m", "topsbottg"', '"/app/fake_runtime.py"'))
+    _git(project, "add", *files, "fake_runtime.py", "src", "migrations", "scripts", "frontend", "nginx")
+    (project / ".deploy").mkdir()
+    (project / ".deploy/bluegreen.enabled").write_text("enabled\n")
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")}
+    env.update(PROJECT_DIR=str(project), PATH=f"{fake}:{env['PATH']}", WORKTREE_MODE_LOG=str(tmp_path / "git.log"),
+               DOCKER_CALL_LOG=str(tmp_path / "docker.log"), BG_DIR=str(project / ".deploy/bluegreen"),
+               BG_IMAGE=name + "-roles:unused", BG_SHA="0" * 40)
+
+    def compose(*args):
+        return subprocess.check_output(
+            ["docker", "compose", "-p", name, "-f", "docker-compose.yml", "-f", overlay.name, *args],
+            cwd=project, env=env, text=True, timeout=100,
+        ).strip()
+
+    def commit(file=None, text=""):
+        if file:
+            with (project / file).open("a") as target:
+                target.write(text)
+            _git(project, "add", file)
+        _git(project, "commit", "-m", "Synthetic release")
+        sha = _git(project, "rev-parse", "HEAD")
+        _git(project, "update-ref", "refs/remotes/origin/main", sha)
+        return sha
+
+    def deploy(sha, *, success=True):
+        started = time.monotonic()
+        script = project / "scripts/deploy-production.sh"
+        result = subprocess.run(["bash", str(script), sha], cwd=project, env=env, capture_output=True,
+                                timeout=420, text=True)
+        print(f"deploy {sha[:8]} {time.monotonic() - started:.2f}s: {result.returncode}", flush=True)
+        assert (result.returncode == 0) == success, result.stdout + result.stderr
+        if success:
+            assert (project / ".deployed-sha").read_text().strip() == sha
+            assert not (project / ".deploy-in-progress").exists()
+
+    def ids():
+        services = ("postgres", "web-blue", "polling", "worker", "edge")
+        return {service: compose("ps", "-q", service) for service in services}
+
+    def route():
+        return compose("exec", "-T", "edge", "wget", "-qO-", "http://127.0.0.1:8089/")
+
+    def get(path):
+        response = httpx.get("http://127.0.0.1:18080" + path, timeout=3, trust_env=False,
+                             headers={"X-Telegram-Init-Data": make_init_data(token, 123)})
+        assert response.status_code == 200 and response.content, (path, response.status_code)
+        return response.content
+
+    events_url = "http://127.0.0.1:18080/api/admin/events"
+
+    def ticket():
+        response = httpx.post(events_url + "-token", trust_env=False,
+                              headers={"X-Telegram-Init-Data": make_init_data(token, 123)})
+        assert response.status_code == 200
+        return {"Cookie": "topsbottg_events=" + response.cookies["topsbottg_events"]}
+
+    def query(sql):
+        return compose("exec", "-T", "postgres", "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                       "-U", "topsbottg_app", "-d", "topsbottg", "-c", sql)
+
+    stop = threading.Event()
+    durations = []
+    errors = []
+
+    def observe():
+        while not stop.wait(.1):
+            try:
+                started = time.monotonic()
+                get("/healthz")
+                get("/api/admin/me")
+                html = get("/miniapp/")
+                for file in ("app.js", "styles.css"):
+                    asset = html.split(b'"/miniapp/releases/')[1 if file == "styles.css" else 2].split(b'"')[0]
+                    assert file.encode() in asset
+                    get("/miniapp/releases/" + asset.decode())
+                durations.append(time.monotonic() - started)
+            except Exception as exc:
+                errors.append(str(exc))
+
+    thread = threading.Thread(target=observe)
+    try:
+        first = commit()
+        compose("up", "-d", "--wait", "postgres")
+        deploy(first)
+        assert route() == "web-blue " + first
+        baseline = ids()
+        assert all(baseline.values())
+        query("CREATE TABLE release_witness AS SELECT 42 AS value")
+        thread.start()
+        time.sleep(2)
+        assert durations and not errors
+        print(f"Before: {len(durations)} cycles, worst {max(durations):.3f}s")
+        durations.clear()
+        ui = commit("frontend/app.js", "\n// new UI\n")
+        deploy(ui)
+        assert ids() == baseline
+        assert get(f"/miniapp/releases/{ui}/app.js") != get(f"/miniapp/releases/{first}/app.js")
+        host = commit("scripts/backup.sh", "\n# host only\n")
+        deploy(host)
+        assert ids() == baseline
+        for slot in ("web-green", "web-blue"):
+            credential = ticket()
+            sha = commit("src/topsbottg/api.py", "\n# API release\n")
+            deploy(sha)
+            assert route() == slot + " " + sha
+            assert compose("ps", "-q", "postgres") == baseline["postgres"]
+            assert compose("ps", "-q", "edge") == baseline["edge"]
+            assert get(f"/miniapp/releases/{first}/app.js")
+            # Establish the stream on a different process than the issuer. Reuse must fail.
+            with httpx.stream("GET", events_url, headers=credential, trust_env=False, timeout=8) as stream:
+                assert stream.status_code == 200
+                lines = stream.iter_lines()
+                assert next(lines) == "event: ping"
+                query("""NOTIFY topsbottg_admin_events_v1, '["users_changed",{}]'""")
+                assert any(line == "event: users_changed" for _, line in zip(range(9), lines, strict=False))
+            assert httpx.get(events_url, headers=credential, trust_env=False).status_code == 403
+            assert get("/api/admin/me")
+        assert query("SELECT value FROM release_witness") == "42"
+        good_route = route()
+        deploy(first, success=False)  # origin/main advanced
+        assert route() == good_route
+        template = project / "nginx/templates/default.conf.template"
+        valid = template.read_text()
+        broken = commit(str(template), "\ninvalid_directive;\n")
+        deploy(broken, success=False)
+        assert route() == good_route
+        template.write_text(valid.replace("location = /healthz {", "location = /healthz { return 503;"))
+        _git(project, "add", str(template))
+        deploy(commit(), success=False)
+        assert route() == good_route
+        template.write_text(valid)
+        _git(project, "add", str(template))
+        # Inject a failure only in the post-reload probe of the synthetic release.
+        controller = project / "scripts/deploy-bluegreen.py"
+        original = controller.read_text()
+        controller.write_text(original.replace("            probe(18080, self.sha, previous)",
+                                               '            raise ReleaseError("injected post-switch failure")'))
+        _git(project, "add", str(controller))
+        deploy(commit(), success=False)
+        assert route() == good_route
+        assert (project / ".deployed-sha").read_text().strip() == sha
+        assert (project / ".deploy-in-progress").exists()
+        # Emulate interruption between config rename and HUP; running workers are authoritative.
+        current = project / ".deploy/bluegreen/current.conf"
+        current.write_text("invalid;")
+        controller.write_text(original)
+        _git(project, "add", str(controller))
+        recovered = commit()
+        deploy(recovered)
+        deploy(recovered)
+        assert route() == "web-blue " + recovered
+        assert query("SELECT value FROM release_witness") == "42"
+        assert compose("ps", "-q", "postgres") == baseline["postgres"]
+        stop.set()
+        thread.join(15)
+        assert durations and not errors, errors[:5]
+        print(f"HTTP cycles {len(durations)}, worst {max(durations):.3f}s")
+    finally:
+        stop.set()
+        if thread.is_alive():
+            thread.join(15)
+        compose("down", "--timeout", "8")
