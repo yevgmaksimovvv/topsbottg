@@ -9,14 +9,15 @@ from typing import Literal
 from urllib.parse import quote, urlencode
 
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from httpx import ASGITransport, AsyncClient, ReadError
+from sqlalchemy import func, select
 
 import topsbottg.api as api_module
 import topsbottg.security as security_module
+from topsbottg.access import grant_admin, revoke_admin
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
 from topsbottg.logging_utils import log_event
-from topsbottg.models import AuditLog, PayoutRecipient, PayoutStatus, RecipientStatus, User
+from topsbottg.models import AuditLog, Payout, PayoutRecipient, PayoutStatus, RecipientStatus, User
 from topsbottg.services import add_recipients, create_payout, get_or_create_user, upsert_payment_profile
 
 
@@ -1110,3 +1111,114 @@ async def test_admin_cancel_completed_payout_forbidden(client, session_factory, 
         f"/api/admin/payouts/{payout.id}/cancel", headers={"X-Telegram-Init-Data": admin_init_data}
     )
     assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_create_payout_lost_response_and_original_request_replay(
+    app, client, admin_init_data, session_factory
+):
+    path = "/api/admin/payouts"
+    headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "synthetic-attempt"}
+    payload = {
+        "period_start_day": 1,
+        "period_start_month": 11,
+        "period_end_day": 7,
+        "period_end_month": 11,
+        "message_before_period": "Synthetic before ",
+        "message_after_period": ".",
+    }
+
+    class LostResponse(ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            assert response.status_code == 200
+            self.committed_id = json.loads(await response.aread())["id"]
+            await response.aclose()
+            raise ReadError("Simulated HTTP response loss after commit", request=request)
+
+    transport = LostResponse(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as disconnected:
+        with pytest.raises(ReadError, match="after commit"):
+            await disconnected.post(path, headers=headers, json=payload)
+
+    payout_id = transport.committed_id
+    reordered = dict(reversed(list(payload.items())))
+    reordered["require_idempotency"] = True
+    repeated = await client.post(path, headers=headers, json=reordered)
+    assert repeated.status_code == 200
+    assert repeated.json()["id"] == payout_id
+
+    edited_parts = {"message_before_period": "Edited ", "message_after_period": "."}
+    updated = await client.patch(f"{path}/{payout_id}", headers=headers, json=edited_parts)
+    assert updated.status_code == 200
+    original = await client.post(path, headers=headers, json=payload)
+    assert original.status_code == 200
+    assert original.json()["id"] == payout_id
+    assert original.json()["message_before_period"] == "Edited "
+
+    conflict = await client.post(path, headers=headers, json={**payload, "message_before_period": "Edited "})
+    assert conflict.status_code == 409
+    assert conflict.json() == {"detail": "payout_create_key_conflict"}
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Payout)) == 1
+        assert await session.scalar(select(func.count()).where(AuditLog.action == "create_payout")) == 1
+
+    hidden = await client.delete(f"{path}/{payout_id}?expected_status=draft", headers=headers)
+    assert hidden.status_code == 204
+    hidden_replay = await client.post(path, headers=headers, json=payload)
+    assert hidden_replay.status_code == 410
+    assert hidden_replay.json() == {"detail": "payout_create_hidden"}
+    different_key = {**headers, "Idempotency-Key": "another-attempt"}
+    second = await client.post(path, headers=different_key, json=payload)
+    assert second.status_code == 200
+    assert second.json()["id"] != payout_id
+
+    legacy = {"X-Telegram-Init-Data": admin_init_data}
+    legacy_first = await client.post(path, headers=legacy, json=payload)
+    legacy_second = await client.post(path, headers=legacy, json=payload)
+    assert legacy_first.status_code == legacy_second.status_code == 200
+    assert len({payout_id, second.json()["id"], legacy_first.json()["id"], legacy_second.json()["id"]}) == 4
+
+
+@pytest.mark.asyncio
+async def test_create_payout_key_is_scoped_to_current_admin(
+    client, session_factory, admin_init_data, dynamic_admin_init_data
+):
+    path = "/api/admin/payouts"
+    admin = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "same-key"}
+    other = {**admin, "X-Telegram-Init-Data": dynamic_admin_init_data}
+    payload = {
+        "period_start_day": 1, "period_start_month": 11, "period_end_day": 7, "period_end_month": 11,
+    }
+    missing_key = await client.post(
+        path, headers={"X-Telegram-Init-Data": admin_init_data},
+        json={**payload, "require_idempotency": True},
+    )
+    assert missing_key.status_code == 400
+    assert missing_key.json() == {"detail": "payout_create_key_required"}
+    bad_key = {**admin, "Idempotency-Key": "x" * 129}
+    invalid = await client.post(path, headers=bad_key, json=payload)
+    assert invalid.status_code == 400
+    assert invalid.json() == {"detail": "invalid_payout_create_key"}
+
+    bad_payload = await client.post(path, headers=admin, json={**payload, "period_start_day": 32})
+    assert bad_payload.status_code == 400
+    first = await client.post(path, headers=admin, json=payload)
+    assert first.status_code == 200
+
+    forbidden = await client.post(path, headers=other, json=payload)
+    assert forbidden.status_code == 403
+    async with session_factory() as session:
+        assert await grant_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids={123})
+        await session.commit()
+    second = await client.post(path, headers=other, json=payload)
+    assert second.status_code == 200
+    assert second.json()["id"] != first.json()["id"]
+    assert second.json()["created_by_telegram_id"] == 555
+
+    async with session_factory() as session:
+        assert await revoke_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids={123})
+        await session.commit()
+    revoked = await client.post(path, headers=other, json=payload)
+    assert revoked.status_code == 403
+    assert revoked.json() == {"detail": "admin only"}

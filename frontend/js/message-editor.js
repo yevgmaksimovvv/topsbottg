@@ -128,6 +128,7 @@ export function bindMessageEditors() {
     });
     editor.addEventListener("paste", (e) => {
       e.preventDefault();
+      if (editor.readOnly) return;
       snapshots.set(editor, snapshot(editor));
       replace(
         editor,

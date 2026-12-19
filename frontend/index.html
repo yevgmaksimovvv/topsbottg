@@ -195,10 +195,22 @@
               >
                 Создать выплату
               </button>
+              <div id="create-uncertain" class="hidden">
+                <p id="create-uncertain-note" class="form-error" role="status">
+                  Сервер не подтвердил результат. Повторите запрос с теми же данными.
+                </p>
+                <button type="button" id="create-check-history" class="button button-quiet hidden" data-action="review-create-history">
+                  Проверить историю выплат
+                </button>
+                <button type="button" class="button button-quiet" data-action="new-payout-intent">
+                  Начать новую выплату
+                </button>
+              </div>
               <div
                 id="create-success"
                 class="success-callout hidden"
                 role="status"
+                tabindex="-1"
               ></div>
             </div>
           </form>
@@ -521,6 +533,7 @@
         <div id="dialog-content" class="dialog-content"></div>
         <ul id="dialog-recipients" class="dialog-recipients hidden" tabindex="0" aria-label="Получатели рассылки"></ul>
         <p id="dialog-warning" class="dialog-warning hidden"></p>
+        <p id="dialog-progress" tabindex="-1" hidden></p>
         <div class="dialog-actions">
           <button type="button" class="button button-quiet" data-dialog-cancel>
             Отмена</button
