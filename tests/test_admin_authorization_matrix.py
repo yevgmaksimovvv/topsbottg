@@ -45,6 +45,8 @@ ADMIN_ROUTES = [
     }),
     ("GET", "/api/admin/payouts/10", None),
     ("DELETE", "/api/admin/payouts/10", None),
+    ("DELETE", "/api/admin/payouts/10?expected_status=sent", None),
+    ("DELETE", "/api/admin/payouts/10?expected_status=invalid", None),
     ("PATCH", "/api/admin/payouts/10", {"message_before_period": "updated"}),
     ("POST", "/api/admin/payouts/10/recipients", {"user_ids": [10]}),
     ("DELETE", "/api/admin/payouts/10/recipients/20", None),
@@ -79,7 +81,7 @@ def test_admin_route_inventory_is_complete(app):
 
 
 def _route_template(path: str) -> str:
-    parts = path.split("/")
+    parts = path.split("?", 1)[0].split("/")
     return "/".join("{user_id}" if value == "10" and parts[index - 1] == "users"
                     else "{telegram_id}" if value == "10" and parts[index - 1] == "admin-grants"
                     else "{invitation_id}" if value == "10" and parts[index - 1] == "admin-invitations"
@@ -137,6 +139,8 @@ async def test_active_database_admin_can_use_non_owner_routes(
     )
     if (method, path) in OWNER_ONLY_ROUTES:
         assert response.status_code == 403, (method, path, response.text)
+    elif method == "DELETE" and _route_template(path) == "/api/admin/payouts/{payout_id}":
+        assert response.status_code == (404 if path.endswith("?expected_status=sent") else 422), response.text
     else:
         assert response.status_code not in (401, 403), (method, path, response.text)
 

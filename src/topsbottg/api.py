@@ -966,17 +966,23 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
     @app.delete("/api/admin/payouts/{payout_id}", status_code=204)
     async def admin_delete_payout(
         payout_id: int,
-        expected_status: PayoutStatus,
+        expected_status: str | None = Query(default=None, description="Payout status shown at confirmation; required."),
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> None:
         actor_id = await _require_admin(x_telegram_init_data, settings, session)
+        if expected_status is None:
+            raise HTTPException(status_code=422, detail="expected_status is required")
+        try:
+            reviewed_status = PayoutStatus(expected_status)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid expected_status") from exc
         async with payout_send_lock(payout_id, session):
             payout = await get_payout(session, payout_id)
             if payout is None:
                 raise HTTPException(status_code=404, detail="payout not found")
             try:
-                await delete_payout(session, payout, actor_telegram_id=actor_id, expected_status=expected_status)
+                await delete_payout(session, payout, actor_telegram_id=actor_id, expected_status=reviewed_status)
             except PayoutHideConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except ValueError as exc:
