@@ -38,7 +38,7 @@ let adminEventsDesired = false;
 let adminEventsWarningShown = false;
 const selectedRefreshPromises = new Map();
 let payoutsRefreshPromise = null;
-let payoutsRecoveryPromise = null;
+let payoutsRecovery = null;
 let markPaidInFlight = false;
 
 function isJsonResponse(response) {
@@ -274,15 +274,17 @@ async function loadStudyGroups() {
 
 async function loadPayouts({ silent = false, loadMore = false, resetHistory = false } = {}) {
   if (!canUseApi()) return;
-  if (!resetHistory && payoutsRecoveryPromise) {
+  const initData = state.initData;
+  if (!resetHistory && payoutsRecovery) {
+    if (!loadMore) return deferPayoutsRefresh(silent);
     // Defer cursor pagination until recovery has installed the new first page.
-    const initData = state.initData;
-    await payoutsRecoveryPromise;
-    if (loadMore && initData === state.initData && state.payoutsHasMore)
+    await payoutsRecovery.promise;
+    if (initData === state.initData && state.payoutsHasMore)
       return loadPayouts({ silent, loadMore });
     return;
   }
   const requestId = ++state.payoutsRequestId;
+  const isCurrentRequest = () => requestId === state.payoutsRequestId && state.initData === initData;
   const limit = state.payoutsPageSize;
   const beforeId = loadMore ? Number(state.payouts.at(-1)?.id) : null;
   if (!silent) {
@@ -292,7 +294,7 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
   try {
     const cursor = Number.isInteger(beforeId) && beforeId > 0 ? `&before_id=${beforeId}` : "";
     const payouts = await api(`/admin/payouts?limit=${limit}${cursor}`);
-    if (requestId !== state.payoutsRequestId) return;
+    if (!isCurrentRequest()) return;
     state.payoutsLoadError = null;
     if (loadMore) {
       const byId = new Map(state.payouts.map((item) => [Number(item.id), item]));
@@ -309,14 +311,14 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
     }
     renderPayouts();
   } catch (error) {
-    if (requestId === state.payoutsRequestId) {
+    if (isCurrentRequest()) {
       logLoadError("loadPayouts", error);
       state.payoutsLoadError = error?.message || "Ошибка загрузки";
       renderPayouts();
       if (!silent) setErrorAndRender(error.message || "Не удалось загрузить выплаты");
     }
   } finally {
-    if (requestId === state.payoutsRequestId && state.loading.payouts) setLoadingAndRender("payouts", false);
+    if (isCurrentRequest() && state.loading.payouts) setLoadingAndRender("payouts", false);
   }
 }
 
@@ -431,7 +433,7 @@ function clearPayoutAccess(message) {
   ++state.usersRequestId;
   ++state.payoutsRequestId;
   payoutsRefreshPromise = null;
-  payoutsRecoveryPromise = null;
+  payoutsRecovery = null;
   ++state.studyGroupsRequestId;
   state.users = [];
   state.usersHasMore = false;
@@ -527,15 +529,43 @@ export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
   return entry.promise;
 }
 
-export function schedulePayoutsRefresh({ silent = true, resetHistory = false } = {}) {
+function deferPayoutsRefresh(silent) {
+  const recovery = payoutsRecovery;
+  if (!recovery.repeatRequested) {
+    // An update landed after this GET started. Discard its snapshot and fetch again.
+    ++state.payoutsRequestId;
+    recovery.repeatRequested = true;
+  }
+  recovery.silent &&= silent;
+  return recovery.promise;
+}
+
+async function recoverPayoutsHistory(recovery) {
+  try {
+    do {
+      recovery.repeatRequested = false;
+      await loadPayouts({ silent: recovery.silent, resetHistory: true });
+    } while (payoutsRecovery === recovery && state.initData === recovery.initData && recovery.repeatRequested);
+  } finally {
+    if (payoutsRecovery === recovery) payoutsRecovery = null;
+  }
+}
+
+export function schedulePayoutsRefresh({ silent = true, resetHistory = false, refreshAfterRecovery = false } = {}) {
   if (!state.initData) return Promise.resolve();
-  if (resetHistory || !payoutsRefreshPromise) {
-    const refresh = loadPayouts({ silent, resetHistory }).finally(() => {
+  if (resetHistory) {
+    const recovery = { initData: state.initData, repeatRequested: false, silent, promise: null };
+    payoutsRecovery = recovery;
+    payoutsRefreshPromise = null;
+    recovery.promise = recoverPayoutsHistory(recovery);
+    return recovery.promise;
+  }
+  if (payoutsRecovery) return refreshAfterRecovery ? deferPayoutsRefresh(silent) : payoutsRecovery.promise;
+  if (!payoutsRefreshPromise) {
+    const refresh = loadPayouts({ silent }).finally(() => {
       if (payoutsRefreshPromise === refresh) payoutsRefreshPromise = null;
-      if (payoutsRecoveryPromise === refresh) payoutsRecoveryPromise = null;
     });
     payoutsRefreshPromise = refresh;
-    if (resetHistory) payoutsRecoveryPromise = refresh;
   }
   return payoutsRefreshPromise;
 }
@@ -592,10 +622,12 @@ export function handleAdminEvent(type, payload = {}) {
     void loadStudyGroups();
     return;
   }
-  if (payload.reason === "delete_payout" && payload.payout_id)
+  if (payload.reason === "delete_payout" && payload.payout_id) {
     removePayoutFromHistory(Number(payload.payout_id));
+    if (payoutsRecovery && type !== "payouts_changed") void deferPayoutsRefresh(true);
+  }
   if (type === "payouts_changed") {
-    void schedulePayoutsRefresh({ silent: true });
+    void schedulePayoutsRefresh({ silent: true, refreshAfterRecovery: true });
     return;
   }
   if (

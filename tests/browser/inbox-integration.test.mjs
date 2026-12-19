@@ -709,6 +709,57 @@ test("SSE reconnect discards stale payout pages and supports loading older payou
 });
 
 
+for (const update of ["explicit history refresh", "payout deletion event"]) {
+  test(`SSE recovery rereads payout history after ${update}`, { timeout: 20000 }, async () => {
+    await withBackend(async ({ db, createPage }) => {
+      db.payouts = [draftPayout(24), draftPayout(23)];
+      const { page, errors } = await createPage(123);
+      await page.locator('[data-mobile-view="payouts"]').click();
+      const oldPayout = page.locator('.payout-row[data-payout-id="23"]');
+      await oldPayout.waitFor();
+      await page.waitForFunction(() => window.__sse?.length === 1);
+
+      let markRecoveryStarted;
+      let releaseRecovery;
+      const recoveryStarted = new Promise((resolve) => { markRecoveryStarted = resolve; });
+      const recoveryGate = new Promise((resolve) => { releaseRecovery = resolve; });
+      await page.route(/\/api\/admin\/payouts\?limit=100$/, async (route) => {
+        const response = JSON.stringify(db.payouts);
+        markRecoveryStarted();
+        await recoveryGate;
+        return route.fulfill({ contentType: "application/json", body: response });
+      }, { times: 1 });
+      try {
+        await page.evaluate(() => window.__sse.at(-1).onerror());
+        await recoveryStarted;
+        db.payouts.unshift(draftPayout(25));
+        if (update === "explicit history refresh") {
+          await page.evaluate(async () => {
+            const { loadPayouts } = await import("/miniapp/js/api.js");
+            window.__explicitRefresh = loadPayouts({ silent: true });
+          });
+        } else {
+          db.payouts = db.payouts.filter((item) => item.id !== 23);
+          await page.evaluate(() => window.__sse.at(-1).emit("payouts_changed", {
+            payout_id: 23, reason: "delete_payout",
+          }));
+          await page.waitForFunction(async () => {
+            const { state } = await import("/miniapp/js/store.js");
+            return !state.payouts.some((payout) => Number(payout.id) === 23);
+          });
+        }
+      } finally {
+        releaseRecovery();
+      }
+      if (update === "explicit history refresh") await page.evaluate(() => window.__explicitRefresh);
+      await page.locator('.payout-row[data-payout-id="25"]').waitFor();
+      if (update === "payout deletion event") assert.equal(await oldPayout.count(), 0);
+      assert.deepEqual(errors, []);
+    });
+  });
+}
+
+
 test("SSE reconnect clears a selected payout deleted by another admin", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.payouts.push(draftPayout(42));
