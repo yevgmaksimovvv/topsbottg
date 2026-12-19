@@ -4,10 +4,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from urllib.parse import urljoin
@@ -26,8 +28,23 @@ class ReleaseError(Exception):
     """Fixed diagnostic only: subprocess and HTTP output may contain private data."""
 
 
+class PhaseBudgetExceeded(ReleaseError):
+    """Stop at a phase boundary and preserve completed operations."""
+
+
 def run(*args, timeout=60):
-    return subprocess.check_output(args, text=True, timeout=timeout, stderr=subprocess.DEVNULL).strip()
+    # docker may launch a Compose plugin. Reap the whole command group if its own timeout expires.
+    with subprocess.Popen(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as process:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args)
+    return stdout.strip()
 
 
 def require(condition, message):
@@ -169,6 +186,7 @@ class Deployment:
         self.project = project
         self.phase = None
         self.phase_started = time.monotonic()
+        self.stop_at = int(os.environ.get("DEPLOY_STOP_AT", "0"))
         self.root = Path.cwd() / ".deploy" / "bluegreen"
         require(self.root.resolve() == self.root, "Unsafe gateway directory.")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -191,6 +209,9 @@ class Deployment:
         now = time.monotonic()
         if self.phase:
             print(f"[deploy] blue-green phase={self.phase} elapsed_s={now - self.phase_started:.2f}", flush=True)
+        if name and self.stop_at and time.time() >= self.stop_at:
+            self.phase = None
+            raise PhaseBudgetExceeded(f"Time budget exhausted before {name}.")
         self.phase, self.phase_started = name, now
         if name:
             print(f"[deploy] blue-green phase={name} started", flush=True)
@@ -557,7 +578,12 @@ class Deployment:
         print(f"[deploy] Verified {slot}, revision {self.sha}.")
 
 
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     try:
         require(len(sys.argv) == 3 or sys.argv[3:] == ["--recover-blue-green"], "Invalid Blue-Green arguments.")
         deployment = Deployment(sys.argv[1], Path(sys.argv[2]))
@@ -565,6 +591,9 @@ if __name__ == "__main__":
             deployment.deploy(recover_api=len(sys.argv) == 4)
         finally:
             deployment.start_phase(None)
+    except PhaseBudgetExceeded as exc:
+        print(f"[deploy] {exc}", file=sys.stderr)
+        sys.exit(76)
     except ReleaseError as exc:
         sys.exit(f"[deploy] {exc}")
     except Exception:

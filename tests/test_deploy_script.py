@@ -330,6 +330,86 @@ def test_vps_flock_rejects_concurrent_deploy_before_compose_changes(tmp_path: Pa
     assert not (tmp_path / "docker.log").exists()
 
 
+def test_phase_budget_keeps_lock_through_nested_timeout_and_journals(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    backup = project / "scripts/backup.sh"
+    backup.write_text(
+        """#!/usr/bin/env bash
+set -eu
+exec 9>&-
+timeout -k .2s 6s bash -c '
+  echo "$$" > child-pid
+  while (( EPOCHSECONDS < DEPLOY_STOP_AT )); do sleep .1; done
+  flock -n -E 75 .deploy.lock true || echo "$?" > lock-status
+  touch phase-finished
+'
+mkdir -p backups
+printf 'SQL\n' > backups/backup.sql
+echo 'Backup completed: backups/backup.sql'
+""",
+        encoding="utf-8",
+    )
+    result = _run_deploy(tmp_path, project, sha, bin_dir, DEPLOY_PHASE_BUDGET_SECONDS="4")
+    assert result.returncode == 76, result.stdout + result.stderr
+    assert (project / "phase-finished").exists()
+    assert (project / "lock-status").read_text().strip() == "75"
+    assert not Path("/proc", (project / "child-pid").read_text().strip()).exists()
+    assert not (project / ".deployed-sha").exists()
+    assert "SUCCESS" not in result.stdout
+    assert "build app" not in (tmp_path / "docker.log").read_text()
+    assert "phase=backup exit=76" in (project / ".deploy-failures.log").read_text()
+    assert subprocess.run(["flock", "-n", str(project / ".deploy.lock"), "true"]).returncode == 0
+
+
+def test_nested_backup_timeout_kills_its_child_and_keeps_deploy_journal(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    (project / "scripts/backup.sh").write_text(
+        """#!/usr/bin/env bash
+exec 9>&-
+timeout -k .2s .5s bash -c 'trap "" TERM; echo "$$" > child-pid; exec sleep 60'
+status=$?
+echo "$status" > timeout-status
+exit "$status"
+""",
+        encoding="utf-8",
+    )
+    result = _run_deploy(tmp_path, project, sha, bin_dir)
+    assert result.returncode == 1
+    assert (project / "timeout-status").read_text().strip() == "137"
+    assert not Path("/proc", (project / "child-pid").read_text().strip()).exists()
+    assert not (project / ".deployed-sha").exists()
+    assert "phase=backup exit=1" in (project / ".deploy-failures.log").read_text()
+    assert subprocess.run(["flock", "-n", str(project / ".deploy.lock"), "true"]).returncode == 0
+
+
+def test_phase_budget_expiring_during_final_publication_preserves_success(tmp_path: Path) -> None:
+    project, sha, bin_dir = _production_checkout(tmp_path)
+    previous = _git(project, "rev-parse", "HEAD")
+    (project / ".deployed-sha").write_text(previous + "\n")
+    git = bin_dir / "git"
+    shim = git.read_text()
+    git.write_text(
+        shim.replace(
+            "#!/usr/bin/env bash\n",
+            """#!/usr/bin/env bash
+if [[ $1 == merge ]]; then
+  while (( EPOCHSECONDS < DEPLOY_STOP_AT )); do sleep .1; done
+  flock -n -E 75 .deploy.lock true || echo "$?" > lock-status
+fi
+""",
+            1,
+        )
+    )
+    result = _run_deploy(tmp_path, project, sha, bin_dir, DEPLOY_PHASE_BUDGET_SECONDS="4")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (project / "lock-status").read_text().strip() == "75"
+    assert (project / ".deployed-sha").read_text().strip() == sha
+    assert _git(project, "rev-parse", "HEAD") == sha
+    assert not (project / ".deploy-in-progress").exists()
+    assert "skipping release cleanup" in result.stderr
+    assert f"SUCCESS: deployed {sha}" in result.stdout
+
+
 def test_backup_failure_stops_before_build_or_migration(tmp_path: Path) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path, backup_fails=True)
     result = _run_deploy(tmp_path, project, sha, bin_dir)
@@ -698,15 +778,27 @@ def test_successful_deploy_replaces_raw_legacy_log(tmp_path: Path) -> None:
     assert journal.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("transport_status", [0, 124, 255])
+@pytest.mark.parametrize("transport_status", [0, 124, 255, 137, "late255"])
 def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(
-    tmp_path: Path, transport_status: int,
+    tmp_path: Path, transport_status: int | str,
 ) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     remote_home = tmp_path / "remote-home"
     remote_home.mkdir()
     remote_script = remote_home / ".topsbottg-deploy-42-1.sh"
     assert not remote_script.exists()
+
+    if transport_status == "late255":
+        backup = project / "scripts/backup.sh"
+        backup.write_text(
+            "#!/usr/bin/env bash\n"
+            "touch backup-ready\n"
+            "for (( i=0; i<200; i++ )); do [[ ! -e backup-resume ]] || break; sleep .1; done\n"
+            "[[ -e backup-resume ]] || exit 1\n"
+            "mkdir -p backups; printf sql > backups/backup.sql\n"
+            "echo 'Backup completed: backups/backup.sql'\n",
+            encoding="utf-8",
+        )
 
     (bin_dir / "scp").write_text(
         "#!/usr/bin/env bash\n"
@@ -727,6 +819,15 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(
         "remote_command=${@: -1}\n"
         "[[ $remote_command == *\"$REMOTE_SHA\"* ]] || exit 83\n"
         "cat > \"$REMOTE_HOME/remote-runner.sh\"\n"
+        "if [[ $TRANSPORT_STATUS == late255 ]]; then\n"
+        "  setsid bash \"$REMOTE_HOME/remote-runner.sh\" \"$REMOTE_HOME/.topsbottg-deploy-42-1.sh\" \"$REMOTE_SHA\" "
+        "</dev/null >\"$REMOTE_HOME/host.log\" 2>&1 &\n"
+        "  remote_pid=$!\n"
+        "  for (( i=0; i<100; i++ )); do [[ ! -e $PROJECT_DIR/backup-ready ]] || break; sleep .1; done\n"
+        "  [[ -e $PROJECT_DIR/backup-ready ]] || exit 86\n"
+        "  kill -HUP \"$remote_pid\" || exit 87\n"
+        "  exit 255\n"
+        "fi\n"
         "(( TRANSPORT_STATUS == 0 )) || exit \"$TRANSPORT_STATUS\"\n"
         "bash \"$REMOTE_HOME/remote-runner.sh\" \"$REMOTE_HOME/.topsbottg-deploy-42-1.sh\" \"$REMOTE_SHA\"\n",
         encoding="utf-8",
@@ -755,7 +856,24 @@ def test_ci_bootstraps_deploy_script_on_first_run_with_strict_host_checking(
     result = subprocess.run(
         ["bash", str(CI_DEPLOY_SCRIPT), sha], env=env, text=True, capture_output=True, timeout=40
     )
-    assert result.returncode == transport_status, result.stderr + result.stdout
+    expected_status = 255 if transport_status == "late255" else transport_status
+    assert result.returncode == expected_status, result.stderr + result.stdout
+    if transport_status == "late255":
+        try:
+            assert "outcome unknown" in result.stderr
+            assert "deploy completed" not in result.stdout
+            assert not (project / ".deployed-sha").exists()
+            assert _run_deploy(tmp_path, project, sha, bin_dir).returncode == 75
+        finally:
+            (project / "backup-resume").touch()
+        import time
+
+        deadline = time.monotonic() + 15
+        while remote_script.exists() and time.monotonic() < deadline:
+            time.sleep(.1)
+        assert not remote_script.exists()
+        assert (project / ".deployed-sha").read_text().strip() == sha
+        return
     if transport_status:
         assert "outcome unknown" in result.stderr
         assert "deploy completed" not in result.stdout

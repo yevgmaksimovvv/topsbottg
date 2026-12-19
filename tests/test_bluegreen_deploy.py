@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -72,6 +73,26 @@ api.check_telegram_ready = ready
 AiohttpSession.make_request = local
 main.main()
 """
+
+
+def test_phase_budget_after_python_subprocess_timeout(tmp_path, monkeypatch):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEPLOY_STOP_AT", str(int(time.time()) + 4))
+    deploy = namespace["Deployment"]("test", tmp_path / ("a" * 40))
+    deploy.start_phase("replace-worker")
+    pid_file = tmp_path / "child-pid"
+    with pytest.raises(subprocess.TimeoutExpired):
+        namespace["run"]("bash", "-c", 'sleep 60 & echo "$!" > child-pid; wait', timeout=4)
+    stat = Path("/proc", pid_file.read_text().strip(), "stat")
+    deadline = time.monotonic() + 2
+    while stat.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    if stat.exists():
+        # PID 1 may not have reaped the plugin yet, but it no longer runs.
+        assert stat.read_text().split(") ", 1)[1][0] == "Z"
+    with pytest.raises(namespace["PhaseBudgetExceeded"], match="before route-switch"):
+        deploy.start_phase("route-switch")
 
 
 def test_role_dependencies():

@@ -53,10 +53,10 @@ timeout -k 5s 90s scp -q "${ssh_options[@]}" -P "$DEPLOY_PORT" \
   "$SCRIPT_DIR/deploy-production.sh" "$target:$remote_script"
 echo "Deploy script transferred in $((SECONDS - copy_started))s."
 
-echo "Starting production deploy for $DEPLOY_SHA (host limit 75m plus 60s for termination; SSH limit 78m)."
+echo "Starting production deploy for $DEPLOY_SHA (host phase budget 75m; SSH limit 88m)."
 deploy_started=$SECONDS
 deploy_status=0
-timeout -k 5s 78m ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" \
+timeout -k 5s 88m ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$target" \
   "bash -s -- '$remote_script' '$DEPLOY_SHA'" <<'REMOTE_SCRIPT' || deploy_status=$?
 set +e
 umask 077
@@ -65,7 +65,7 @@ trap '' HUP
 log_file="$(mktemp)" || exit 1
 trap 'rm -f -- "$log_file" "$1"' EXIT
 chmod 700 -- "$1" || exit 1
-timeout -k 60s 75m bash "$1" "$2" </dev/null >"$log_file" 2>&1
+DEPLOY_PHASE_BUDGET_SECONDS=4500 bash "$1" "$2" </dev/null >"$log_file" 2>&1
 deploy_status=$?
 cat -- "$log_file" || exit 255
 exit "$deploy_status"
@@ -73,6 +73,7 @@ REMOTE_SCRIPT
 elapsed=$((SECONDS - deploy_started))
 case "$deploy_status" in
   0) echo "Production deploy completed for $DEPLOY_SHA in ${elapsed}s." ;;
+  76) echo "Production deploy stopped at a phase boundary after ${elapsed}s; check the host failure journal and live route." >&2 ;;
   75) echo "Production deploy blocked after ${elapsed}s: another host deployment holds the lock." >&2 ;;
   124|137|129|130|141|143|255)
     echo "Production deploy outcome unknown after ${elapsed}s (exit $deploy_status). Check the host lock, release markers and live route before retrying." >&2 ;;

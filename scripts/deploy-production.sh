@@ -11,6 +11,7 @@ PROJECT_NAME=""
 RELEASE_ROOT="${DEPLOY_RELEASE_ROOT:-$(dirname "$PROJECT_DIR")/.topsbottg-deploy/releases}"
 DEPLOY_PHASE="preflight"
 PHASE_STARTED=$SECONDS
+DEPLOY_PHASE_BUDGET_SECONDS="${DEPLOY_PHASE_BUDGET_SECONDS:-0}"
 FAILURE_LOG="$PROJECT_DIR/.deploy-failures.log"
 DEPLOY_LOCKED=0
 STATE_DIR=""
@@ -22,6 +23,10 @@ finish_phase() {
   log "phase=$DEPLOY_PHASE elapsed_s=$((SECONDS - PHASE_STARTED))"
 }
 start_phase() {
+  if [[ "$1" != release-cleanup ]] && (( DEPLOY_STOP_AT && EPOCHSECONDS >= DEPLOY_STOP_AT )); then
+    log "ERROR: phase=$DEPLOY_PHASE Time budget exhausted before $1." >&2
+    exit 76
+  fi
   finish_phase
   DEPLOY_PHASE="$1"
   PHASE_STARTED=$SECONDS
@@ -68,6 +73,13 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+[[ "$DEPLOY_PHASE_BUDGET_SECONDS" =~ ^(0|[1-9][0-9]{0,4})$ ]] || fail "Invalid deploy phase budget."
+DEPLOY_STOP_AT=0
+if (( DEPLOY_PHASE_BUDGET_SECONDS )); then
+  DEPLOY_STOP_AT=$((EPOCHSECONDS + DEPLOY_PHASE_BUDGET_SECONDS))
+fi
+export DEPLOY_STOP_AT
+
 [[ $# -le 2 && ( -z "$DEPLOY_MODE" || "$DEPLOY_MODE" == "--recover-blue-green" ) ]] \
   || fail "Expected a release SHA and optional --recover-blue-green."
 [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Expected a full 40-character lowercase commit SHA."
@@ -99,7 +111,7 @@ fi
 
 check_latest_main() {
   local latest_main
-  git fetch --quiet origin main || fail "Could not fetch origin/main."
+  timeout -k 5s 60s git fetch --quiet origin main || fail "Could not fetch origin/main."
   latest_main="$(git rev-parse refs/remotes/origin/main)"
   [[ "$latest_main" == "$DEPLOY_SHA" ]] || fail "Refusing stale deploy: requested $DEPLOY_SHA, current origin/main is $latest_main."
 }
@@ -117,7 +129,7 @@ STATE_DIR="$(mktemp -d)"
 git show "$DEPLOY_SHA:scripts/deploy-state.py" >"$STATE_DIR/deploy-state.py"
 current_compose=(docker compose --project-directory "$PROJECT_DIR" --env-file "$PROJECT_DIR/.env"
   --file "$PROJECT_DIR/docker-compose.yml")
-timeout 30s "${current_compose[@]}" config --format json >"$STATE_DIR/current.json" 2>/dev/null \
+timeout -k 5s 30s "${current_compose[@]}" config --format json >"$STATE_DIR/current.json" 2>/dev/null \
   || fail "Unable to resolve the existing production Compose project configuration."
 PROJECT_NAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])' <"$STATE_DIR/current.json" 2>/dev/null)" \
   || fail "Compose did not report the existing production project name."
@@ -168,11 +180,11 @@ release_compose=(docker compose --project-name "$PROJECT_NAME" --project-directo
 
 start_phase compose-validation
 log "Validating Docker Compose configuration from the isolated release."
-timeout 30s "${release_compose[@]}" config --format json >"$STATE_DIR/candidate.json" 2>/dev/null \
+timeout -k 5s 30s "${release_compose[@]}" config --format json >"$STATE_DIR/candidate.json" 2>/dev/null \
   || fail "Unable to resolve the release Compose configuration."
 
 check_postgres_config() {
-  if ! timeout 30s "${release_compose[@]}" config --hash postgres >"$STATE_DIR/postgres.hash" 2>/dev/null \
+  if ! timeout -k 5s 30s "${release_compose[@]}" config --hash postgres >"$STATE_DIR/postgres.hash" 2>/dev/null \
     || ! python3 "$STATE_DIR/deploy-state.py" postgres "$PROJECT_NAME" "$STATE_DIR/current.json" \
       "$STATE_DIR/candidate.json" "$STATE_DIR/postgres.hash"; then
     fail "PostgreSQL Compose configuration differs or could not be verified. Manual PostgreSQL operation required before deploy."
@@ -185,12 +197,14 @@ start_phase postgres-readiness
 log "Checking PostgreSQL readiness."
 # The environment variables are expanded inside the postgres container.
 # shellcheck disable=SC2016
-timeout 20s "${current_compose[@]}" exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+timeout -k 5s 20s "${current_compose[@]}" exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
   >/dev/null 2>&1 || fail "PostgreSQL readiness check failed."
 
 start_phase backup
 log "Creating a database backup before any code update or migration."
-backup_output="$(timeout 120s ./scripts/backup.sh 2>/dev/null)" || fail "Backup script failed; migration and deploy were not started."
+# The installed backup has its own lock, dump and validation deadlines. Let it finish
+# under the deploy lock instead of interrupting its shell while a nested timeout runs.
+backup_output="$(./scripts/backup.sh 2>/dev/null)" || fail "Backup script failed; migration and deploy were not started."
 backup_path="$(printf '%s\n' "$backup_output" | sed -n 's/^Backup completed: //p' | tail -n 1)"
 [[ -n "$backup_path" && -s "$backup_path" ]] || fail "Backup script did not produce a non-empty database backup."
 log "Verified non-empty database backup."
@@ -230,8 +244,11 @@ if [[ -f "$mode_file" && ! -L "$mode_file" && "$(<"$mode_file")" == "enabled" ]]
   check_postgres_config
   check_latest_main
   write_marker .deploy-in-progress "$DEPLOY_SHA"
-  python3 -B "$RELEASE_DIR/scripts/deploy-bluegreen.py" "${bluegreen_args[@]}" \
-    || fail "Blue-green deployment failed. Check the serving slot and background services."
+  python3 -B "$RELEASE_DIR/scripts/deploy-bluegreen.py" "${bluegreen_args[@]}" || {
+    status=$?
+    (( status != 76 )) || exit 76
+    fail "Blue-green deployment failed. Check the serving slot and background services."
+  }
 elif [[ -n "$DEPLOY_MODE" || -e "$mode_file" || -L "$mode_file" || -e "$PROJECT_DIR/.deploy/bluegreen/current.conf" ]]; then
   fail "Ambiguous deployment mode. Confirm the active route before switching modes."
 else
@@ -239,7 +256,7 @@ else
     || fail "Could not exclude running split roles. Check active services before starting app."
   start_phase app-build
   log "Building app image from the isolated release."
-  timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
+  timeout -k 5s "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" build app >/dev/null 2>&1 \
     || fail "App build failed."
 
   start_phase postgres-configuration
@@ -249,7 +266,7 @@ else
   start_phase app-replacement-and-health
   write_marker .deploy-in-progress "$DEPLOY_SHA"
   log "Replacing the app container and waiting for health; this Compose project runs one app/polling instance."
-  timeout "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" \
+  timeout -k 5s "$COMPOSE_TIMEOUT_SECONDS"s "${release_compose[@]}" \
     up -d --no-deps --no-build --scale app=1 --wait --wait-timeout "$HEALTH_TIMEOUT_SECONDS" app >/dev/null 2>&1 \
     || fail "App replacement or health check failed."
   verify_runtime() {
@@ -260,12 +277,12 @@ else
 
   start_phase alembic-verification
   log "Verifying Alembic reached head."
-  timeout 30s "${release_compose[@]}" exec -T app alembic current 2>/dev/null \
+  timeout -k 5s 30s "${release_compose[@]}" exec -T app alembic current 2>/dev/null \
     | grep '(head)' >/dev/null || fail "Alembic is not at head. Do not run downgrade automatically."
 
   log "Recreating only the Compose nginx service after the new app passed health checks."
   start_phase nginx-recreate
-  timeout 90s "${release_compose[@]}" up -d --no-deps --force-recreate --wait \
+  timeout -k 5s 90s "${release_compose[@]}" up -d --no-deps --force-recreate --wait \
     --wait-timeout "$HEALTH_TIMEOUT_SECONDS" nginx >/dev/null 2>&1 || fail "Nginx replacement or health check failed."
 
   start_phase endpoint-verification
@@ -333,11 +350,10 @@ else
 
 fi
 
-start_phase checkout-fast-forward
+start_phase publish-release
 log "Fast-forwarding the production checkout after both services and endpoints passed health checks."
 git merge --ff-only "$DEPLOY_SHA"
 
-start_phase record-release
 if [[ -n "$DEPLOYED_SHA" && "$DEPLOYED_SHA" != "$DEPLOY_SHA" ]]; then
   previous_sha="$DEPLOYED_SHA"
   write_marker .previous-deployed-sha "$previous_sha"
@@ -346,11 +362,16 @@ write_marker .deployed-sha "$DEPLOY_SHA"
 DEPLOYED_SHA="$DEPLOY_SHA"
 rm -f -- .deploy-in-progress
 
+# The revision is committed. A depleted budget may skip best-effort retention cleanup.
+if (( DEPLOY_STOP_AT && EPOCHSECONDS >= DEPLOY_STOP_AT )); then
+  log "WARNING: skipping release cleanup after the deploy phase budget was exhausted." >&2
+  log "SUCCESS: deployed $DEPLOY_SHA"
+  exit 0
+fi
 start_phase release-cleanup
 if [[ -z "$previous_sha" ]]; then
   log "WARNING: skipping release cleanup until a previous successful release is recorded." >&2
 elif ! python3 "$STATE_DIR/deploy-state.py" "$cleanup_mode" "$PROJECT_NAME" "$RELEASE_ROOT" "$DEPLOY_SHA" "$previous_sha"; then
   log "WARNING: release worktree cleanup skipped or stopped; container references or worktree state could not be verified." >&2
 fi
-start_phase complete
 log "SUCCESS: deployed $DEPLOY_SHA"
