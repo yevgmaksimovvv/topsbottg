@@ -3,7 +3,7 @@ import { setToast, state } from "./store.js";
 import { telegramWebApp } from "./telegram.js";
 import { escapeHtml } from "./utils.js";
 import {
-  bindCampaignControls, campaignsActive, leaveCampaignScreens,
+  backFromCampaignReview, bindCampaignControls, campaignsActive, leaveCampaignScreens,
   openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent,
 } from "./campaigns.js";
 
@@ -392,7 +392,8 @@ function showNewDialog() {
   el("inbox-new-screen").hidden = false;
   el("inbox-new").hidden = true;
   el("inbox-back").hidden = false;
-  el("inbox-title").textContent = "Новый диалог";
+  el("inbox-back").setAttribute("aria-label", "Назад к диалогам");
+  el("inbox-title").textContent = "Выберите собеседника";
   el("inbox-new-search").value = "";
   renderGroups();
   void loadNewUsers(true);
@@ -999,6 +1000,7 @@ async function openConversation(conversation) {
   el("inbox-history-screen").hidden = false;
   el("inbox-new").hidden = true;
   el("inbox-back").hidden = false;
+  el("inbox-back").setAttribute("aria-label", "Назад к диалогам");
   el("inbox-title").textContent = label(conversation.user);
   el("inbox-text").value = "";
   resizeComposer();
@@ -1220,6 +1222,7 @@ function openInbox() {
 }
 
 function navigateBack() {
+  if (backFromCampaignReview()) return;
   if (!el("inbox-list-screen")?.hidden) closeInbox();
   else showList();
 }
@@ -1299,7 +1302,7 @@ export function bindInbox() {
   el("inbox-campaign-history")?.addEventListener("click", () =>
     openCampaignHistory(inbox.client, handleRequestError));
   el("inbox-close")?.addEventListener("click", closeInbox);
-  el("inbox-back")?.addEventListener("click", showList);
+  el("inbox-back")?.addEventListener("click", navigateBack);
   el("inbox-new")?.addEventListener("click", showNewDialog);
   el("inbox-new-search")?.addEventListener("input", (event) => {
     inbox.newQuery = event.target.value;
@@ -1321,6 +1324,9 @@ export function bindInbox() {
     if (!row) return;
     const user = inbox.newUsers.find((item) => Number(item.id) === Number(row.dataset.inboxNewUser));
     if (user) void openForUser(user.id, user);
+  });
+  dialog()?.addEventListener("cancel", (event) => {
+    if (backFromCampaignReview()) event.preventDefault();
   });
   dialog()?.addEventListener("close", cleanup);
   el("inbox-search")?.addEventListener("input", (event) => {
