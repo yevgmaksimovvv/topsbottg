@@ -45,6 +45,7 @@ export const state = {
   expandedRecipients: new Set(),
   recipientOperationError: {},
   recipientRefreshRequired: {},
+  recipientSnapshotChecks: new Map(),
   loading: {
     users: false,
     payouts: false,

@@ -1,4 +1,4 @@
-import { extractPaymentSnapshotPhone } from "./payment-details.js";
+import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
 import { renderActionState } from "./render-common.js";
@@ -29,6 +29,7 @@ import {
   loadStudyGroups,
   loadUsers,
   markPaid,
+  refreshSelectedPayout,
   clearPayoutSelection,
   deleteSelectedPayout,
   selectPayout,
@@ -102,7 +103,15 @@ async function copyRecipientPhone(recipientId, payoutId) {
       setToast("Найдено несколько номеров. Выберите нужный вручную", "warning");
     } else {
       try {
+        const snapshotVersion = Number(recipient.payment_snapshot_version || 0);
+        const initData = state.initData;
         await navigator.clipboard.writeText(result.phone);
+        if (state.initData !== initData) return;
+        const check = state.recipientSnapshotChecks.get(id);
+        state.recipientSnapshotChecks.set(id, {
+          ...(check?.comparedVersion === snapshotVersion ? check : {}),
+          copiedVersion: snapshotVersion,
+        });
         setToast("Номер телефона скопирован", "success");
       } catch {
         setToast("Не удалось скопировать. Выделите данные вручную.", "warning");
@@ -110,6 +119,28 @@ async function copyRecipientPhone(recipientId, payoutId) {
     }
   }
   renderApp();
+}
+
+async function checkRecipientSnapshot(recipientId) {
+  const id = Number(recipientId);
+  const recipient = state.recipients.find((item) => Number(item.id) === id);
+  if (!recipient || state.loading.recipients || recipient.status !== "payment_received") return;
+
+  const selectionRevision = state.payoutSelectionRevision;
+  const initData = state.initData;
+  const version = Number(recipient.payment_snapshot_version || 0);
+  const refreshed = await refreshSelectedPayout({ silent: true });
+  if (state.payoutSelectionRevision !== selectionRevision || state.initData !== initData) return;
+  const check = state.recipientSnapshotChecks.get(id);
+  const current = state.recipients.find((item) => Number(item.id) === id);
+  if (!current || current.status !== "payment_received") return;
+  state.recipientSnapshotChecks.set(id, {
+    ...check,
+    checkedVersion: refreshed ? Number(current.payment_snapshot_version || 0) : undefined,
+    comparedVersion: check?.copiedVersion ?? version,
+    failed: !refreshed,
+  });
+  renderRecipients();
 }
 
 function showConfirmation({
@@ -423,6 +454,9 @@ function bindEvents() {
           clearNotification();
           renderApp();
           return;
+        case "check-recipient-snapshot":
+          await checkRecipientSnapshot(action.dataset.recipientId);
+          return;
         case "mark-paid": {
           const recipient = state.recipients.find(
             (item) => Number(item.id) === Number(action.dataset.recipientId),
@@ -430,14 +464,19 @@ function bindEvents() {
           const payout = state.selectedPayoutDetail?.payout;
           if (
             !recipient || !payout || state.loading.markPaid ||
+            state.recipientRefreshRequired[Number(recipient.id)] ||
             recipient.status !== "payment_received" ||
             ["draft", "completed", "cancelled"].includes(payout.status)
           ) return;
           const confirmedPayoutId = Number(payout.id);
+          const details = paymentSnapshotText(recipient.payment_profile_snapshot);
           showConfirmation({
-            title: "Подтвердить выплату?",
-            content: `${recipient.full_name}\nВыплата #${payout.id} · ${payoutPeriodLabel(payout)}`,
-            confirmLabel: "Подтвердить оплату",
+            title: "Отметить выполненный перевод?",
+            content: `${recipient.full_name}\nВыплата #${payout.id} · ${payoutPeriodLabel(payout)}${details ? `\n\n${details}` : ""}`,
+            warning: details
+              ? "Отметьте только перевод, уже выполненный вне бота по показанным реквизитам."
+              : "Отметьте только перевод, уже выполненный вне бота для этого получателя.",
+            confirmLabel: "Отметить выплаченным",
             focusFallback: `[data-expand-recipient="${Number(recipient.id)}"]`,
             onConfirm: () => markPaid(
               Number(recipient.id),
