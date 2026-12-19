@@ -10,14 +10,25 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi.responses import Response
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from topsbottg import attachment_api
 from topsbottg.api import create_app
 from topsbottg.attachment_staging import cleanup_staging, staging_path
 from topsbottg.chat_outbox import claim_chat_outbox, settle_chat_outbox
-from topsbottg.models import Base, ChatAttachment, ChatMessage, ChatMessageOutbox, Conversation, Payout, User
+from topsbottg.models import (
+    Base,
+    ChatAttachment,
+    ChatMessage,
+    ChatMessageOutbox,
+    Conversation,
+    DocumentDownloadTicket,
+    Payout,
+    User,
+)
 from topsbottg.worker import deliver_chat_outbox
 
 PDF = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
@@ -267,3 +278,56 @@ async def test_pg_slow_media_upload_cannot_be_claimed_while_sending(
         assert row.status == "sent" and row.attempts == 1
         att = await session.scalar(select(ChatAttachment))
         assert att.staging_key is None and att.telegram_file_id == "private903"
+
+
+@pytest.mark.postgres
+async def test_pg_concurrent_document_redemption_commits_before_delivery(
+    postgres_attachment_client, admin_init_data, monkeypatch,
+):
+    client, factory, cid = postgres_attachment_client
+    async with factory() as session:
+        message = ChatMessage(conversation_id=cid, kind="document", direction="outgoing")
+        message.attachment = ChatAttachment(
+            kind="document", mime_type="application/pdf", size=len(PDF),
+            telegram_file_id="test-document-id", available=True,
+        )
+        session.add(message)
+        await session.commit()
+        message_id = message.id
+
+    issued = await client.post(
+        f"/api/admin/chat-messages/{message_id}/download-ticket",
+        headers={"X-Telegram-Init-Data": admin_init_data},
+    )
+    assert issued.status_code == 200 and issued.json()["expires_in"] == 60
+    ticket_header = {"X-Download-Ticket": issued.json()["ticket"]}
+
+    delivery_started = asyncio.Event()
+    release_delivery = asyncio.Event()
+
+    async def stalled_delivery(_request, _session, attachment):
+        assert attachment.chat_message_id == message_id
+        assert not delivery_started.is_set()
+        delivery_started.set()
+        await release_delivery.wait()
+        return Response(PDF, media_type="application/octet-stream")
+
+    monkeypatch.setattr(attachment_api, "_serve_attachment", stalled_delivery)
+    requests = [
+        asyncio.create_task(client.post("/api/admin/document-download", headers=ticket_header))
+        for _ in range(2)
+    ]
+    try:
+        await asyncio.wait_for(delivery_started.wait(), timeout=5)
+        done, pending = await asyncio.wait(requests, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        assert len(done) == len(pending) == 1
+        (rejected,) = done
+        assert rejected.result().status_code == 403
+        assert rejected.result().json() == {"detail": "invalid download ticket"}
+        async with factory() as session:
+            assert await session.scalar(select(func.count()).select_from(DocumentDownloadTicket)) == 0
+    finally:
+        release_delivery.set()
+        responses = await asyncio.gather(*requests, return_exceptions=True)
+    successes = [response for response in responses if response.status_code == 200]
+    assert len(successes) == 1 and successes[0].content == PDF

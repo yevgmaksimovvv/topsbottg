@@ -60,6 +60,12 @@ server {
         proxy_set_header X-Forwarded-Proto https;
     }
 
+    location = /miniapp/download.html {
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header Cache-Control "no-store" always;
+        alias /usr/share/nginx/html/miniapp/download.html;
+    }
+
     location /miniapp/ {
         include /etc/nginx/snippets/security-headers.conf;
         add_header Cache-Control "no-store" always;

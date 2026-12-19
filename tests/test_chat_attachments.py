@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -14,9 +15,10 @@ from aiogram.types import Update
 from httpx import AsyncClient
 from sqlalchemy import select
 
+from topsbottg.attachments import MAX_ATTACHMENT_BYTES
 from topsbottg.bot import CHANGE_PAYMENT_DETAILS_BUTTON_TEXT
 from topsbottg.main import create_bot_dispatcher
-from topsbottg.models import AdminGrant, ChatAttachment, ChatMessage, Conversation
+from topsbottg.models import AdminGrant, ChatAttachment, ChatMessage, Conversation, DocumentDownloadTicket
 from topsbottg.services import get_admin_events_broadcaster, get_or_create_user
 
 
@@ -379,3 +381,166 @@ async def test_truncated_download_rejected_before_success_response(
     assert success.status_code == 200
     assert success.content == b"%PDF-1.7\nprivate content"
     assert success.headers["content-length"] == "24"
+
+
+async def _document_for_download(session_factory):
+    user_id = await _registered_user(session_factory)
+    async with session_factory() as session:
+        session.add(AdminGrant(
+            telegram_id=555, granted_by_telegram_id=123, granted_at=datetime.now(UTC),
+        ))
+        conversation = Conversation(user_id=user_id)
+        session.add(conversation)
+        await session.flush()
+        message = ChatMessage(conversation_id=conversation.id, direction="incoming", kind="document")
+        message.attachment = ChatAttachment(
+            kind="document", telegram_file_id="private-file-id",
+            filename="../отчёт.pdf", size=24, mime_type="application/pdf", available=True,
+        )
+        session.add(message)
+        await session.commit()
+        return message.id
+
+
+_DOWNLOAD_PATH = "/api/admin/document-download"
+_DENIED_DOWNLOAD = {"detail": "invalid download ticket"}
+
+
+@pytest.mark.asyncio
+async def test_document_download_ticket_once_with_safe_headers(
+    session_factory, app, client, admin_init_data, non_admin_init_data, caplog,
+):
+    message_id = await _document_for_download(session_factory)
+    issue_path = f"/api/admin/chat-messages/{message_id}/download-ticket"
+    fake = MockBot()
+    app.state.bot = fake
+
+    assert (await client.post(issue_path)).status_code == 401
+    assert (await client.post(issue_path, headers={"X-Telegram-Init-Data": non_admin_init_data})).status_code == 403
+    before_issue = datetime.now(UTC)
+    issued = await client.post(issue_path, headers={"X-Telegram-Init-Data": admin_init_data})
+    assert issued.status_code == 200 and issued.headers["cache-control"] == "no-store"
+    token = issued.json()["ticket"]
+    assert issued.json() == {"ticket": token, "expires_in": 60}
+    assert len(token) == 43 and fake.get_file_calls == 0
+    async with session_factory() as session:
+        stored = (await session.scalars(select(DocumentDownloadTicket))).one()
+        assert stored.token_hash == hashlib.sha256(token.encode()).hexdigest()
+        assert stored.telegram_id == 123 and stored.message_id == message_id
+        assert before_issue <= stored.expires_at.replace(tzinfo=UTC) - timedelta(seconds=60) <= datetime.now(UTC)
+
+    invalid_requests = (
+        {},
+        {"params": {"ticket": token}},
+        {"json": {"ticket": token}},
+        {"headers": {"X-Telegram-Init-Data": admin_init_data}},
+        {"headers": {"X-Download-Ticket": "malformed"}},
+        {"headers": {"X-Download-Ticket": "a" * 43}},
+    )
+    for kwargs in invalid_requests:
+        response = await client.post(_DOWNLOAD_PATH, **kwargs)
+        assert response.status_code == 403 and response.json() == _DENIED_DOWNLOAD
+    assert fake.get_file_calls == 0
+
+    headers = {"X-Download-Ticket": token}
+    downloaded = await client.post(_DOWNLOAD_PATH, headers=headers)
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"%PDF-1.7\nprivate content"
+    assert downloaded.headers["content-disposition"] == (
+        "attachment; filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.pdf"
+    )
+    assert downloaded.headers["content-type"] == "application/octet-stream"
+    assert downloaded.headers["content-length"] == "24"
+    assert downloaded.headers["content-security-policy"] == "sandbox"
+    assert downloaded.headers["cache-control"] == "no-store"
+    assert downloaded.headers["pragma"] == "no-cache"
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    replay = await client.post(_DOWNLOAD_PATH, headers=headers)
+    assert replay.status_code == 403 and replay.json() == _DENIED_DOWNLOAD
+    assert fake.get_file_calls == 1
+    assert token not in caplog.text and token not in replay.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("changes", "status_code"), [
+    ({"kind": "photo", "mime_type": "image/jpeg"}, 415),
+    ({"kind": "voice", "mime_type": "audio/ogg"}, 415),
+    ({"mime_type": "image/svg+xml"}, 415),
+    ({"size": MAX_ATTACHMENT_BYTES + 1}, 413),
+    ({"available": False}, 404),
+    ({"telegram_file_id": None}, 404),
+])
+async def test_document_download_requires_current_downloadable_document(
+    session_factory, app, client, admin_init_data, changes, status_code,
+):
+    message_id = await _document_for_download(session_factory)
+    issue_path = f"/api/admin/chat-messages/{message_id}/download-ticket"
+    admin_headers = {"X-Telegram-Init-Data": admin_init_data}
+    fake = MockBot()
+    app.state.bot = fake
+
+    issued = await client.post(issue_path, headers=admin_headers)
+    assert issued.status_code == 200
+    async with session_factory() as session:
+        attachment = await session.get(ChatAttachment, message_id)
+        previous = {field: getattr(attachment, field) for field in changes}
+        for field, value in changes.items():
+            setattr(attachment, field, value)
+        await session.commit()
+
+    assert (await client.post(issue_path, headers=admin_headers)).status_code == status_code
+    headers = {"X-Download-Ticket": issued.json()["ticket"]}
+    rejected = await client.post(_DOWNLOAD_PATH, headers=headers)
+    assert rejected.status_code == 403 and rejected.json() == _DENIED_DOWNLOAD
+
+    async with session_factory() as session:
+        attachment = await session.get(ChatAttachment, message_id)
+        for field, value in previous.items():
+            setattr(attachment, field, value)
+        await session.commit()
+
+    assert (await client.post(_DOWNLOAD_PATH, headers=headers)).status_code == 403
+    assert fake.get_file_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_document_download_expiry_cleanup_revocation_and_delivery_failure(
+    session_factory, app, client, dynamic_admin_init_data, admin_init_data, caplog,
+):
+    message_id = await _document_for_download(session_factory)
+    issue_path = f"/api/admin/chat-messages/{message_id}/download-ticket"
+    owner_headers = {"X-Telegram-Init-Data": admin_init_data}
+    dynamic_headers = {"X-Telegram-Init-Data": dynamic_admin_init_data}
+    fake = MockBot()
+    app.state.bot = fake
+
+    expired = (await client.post(issue_path, headers=owner_headers)).json()["ticket"]
+    expired_hash = hashlib.sha256(expired.encode()).hexdigest()
+    async with session_factory() as session:
+        row = await session.get(DocumentDownloadTicket, expired_hash)
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+    response = await client.post(_DOWNLOAD_PATH, headers={"X-Download-Ticket": expired})
+    assert response.status_code == 403 and response.json() == _DENIED_DOWNLOAD
+
+    revoked = (await client.post(issue_path, headers=dynamic_headers)).json()["ticket"]
+    async with session_factory() as session:
+        assert await session.get(DocumentDownloadTicket, expired_hash) is None
+        grant = await session.scalar(select(AdminGrant).where(AdminGrant.telegram_id == 555))
+        grant.revoked_at = datetime.now(UTC)
+        await session.commit()
+    response = await client.post(_DOWNLOAD_PATH, headers={"X-Download-Ticket": revoked})
+    assert response.status_code == 403 and response.json() == _DENIED_DOWNLOAD
+    assert (await client.post(issue_path, headers=dynamic_headers)).status_code == 403
+    assert fake.get_file_calls == 0
+
+    token = (await client.post(issue_path, headers=owner_headers)).json()["ticket"]
+    headers = {"X-Download-Ticket": token}
+    fake.session.raise_download = True
+    failed = await client.post(_DOWNLOAD_PATH, headers=headers)
+    assert failed.status_code == 502 and failed.json() == {"detail": "attachment unavailable"}
+    fake.session.raise_download = False
+    replayed = await client.post(_DOWNLOAD_PATH, headers=headers)
+    assert replayed.status_code == 403 and replayed.json() == _DENIED_DOWNLOAD
+    assert fake.get_file_calls == 1
+    assert token not in caplog.text and "SECRET-FILE-URL" not in caplog.text
