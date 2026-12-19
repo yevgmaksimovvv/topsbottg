@@ -91,20 +91,39 @@ BEGIN READ ONLY;
 SET LOCAL statement_timeout = '15s';
 SELECT version_num FROM alembic_version;
 SELECT o.id, o.status, o.attempts, o.retry_at, o.claimed_until, o.error_code,
-       o.reply_to_message_id, m.kind, a.staging_key, a.size,
+       m.kind, a.staging_key, a.size,
        (o.telegram_message_id > 0 AND o.telegram_message_id = m.telegram_message_id
-        AND m.telegram_chat_id IS NOT NULL
+        AND m.conversation_id = o.conversation_id AND m.telegram_chat_id = u.telegram_id
         AND (m.kind = 'text' OR (a.available AND a.telegram_file_id IS NOT NULL))) IS TRUE
-         AS recorded_delivery
+         AS recorded_delivery,
+       o.reply_to_message_id, parent.direction AS reply_direction,
+       parent_outbox.status AS reply_outbox_status,
+       CASE
+         WHEN o.reply_to_message_id IS NULL THEN 'none'
+         WHEN parent.id IS NULL THEN 'missing'
+         WHEN parent.conversation_id <> o.conversation_id OR m.conversation_id <> o.conversation_id
+           THEN 'different_conversation'
+         WHEN (parent.telegram_message_id > 0 AND parent.telegram_chat_id = u.telegram_id
+               AND (parent.direction = 'incoming'
+                    OR (parent_outbox.status = 'sent'
+                        AND parent_outbox.conversation_id = parent.conversation_id
+                        AND parent_outbox.telegram_message_id = parent.telegram_message_id))) IS TRUE
+           THEN 'recorded'
+         ELSE 'unconfirmed'
+       END AS reply_target
 FROM chat_message_outbox AS o
 JOIN chat_messages AS m ON m.id = o.message_id
+JOIN conversations AS c ON c.id = o.conversation_id
+JOIN users AS u ON u.id = c.user_id
 LEFT JOIN chat_attachments AS a ON a.chat_message_id = m.id
+LEFT JOIN chat_messages AS parent ON parent.id = o.reply_to_message_id
+LEFT JOIN chat_message_outbox AS parent_outbox ON parent_outbox.message_id = parent.id
 WHERE o.status IN ('queued', 'sending') OR o.updated_at >= :'snapshot_from'::timestamptz
 ORDER BY o.id;
 ROLLBACK;
 ```
 
-В `psql -X -v ON_ERROR_STOP=1` передайте `-v snapshot_from=...` со временем начала снимка в UTC. Включите в сверку все живые задания, конечные результаты в рассматриваемом интервале и записи, на которые они отвечают. Для связанных кампаний сверяйте статусы `campaign_recipients` по `outbox_id`. Если запрос не завершился в лимит, остановитесь и согласуйте ограниченные диапазоны ключей один раз, с консолидированным итогом.
+Передайте SQL-блок на стандартный ввод локальной команды `psql -X -v ON_ERROR_STOP=1 -v snapshot_from="$snapshot_from" -f -`, подключённой к изолированной копии. В `snapshot_from` укажите время начала снимка в UTC. Запрос включает родительское сообщение ответа независимо от его возраста. `reply_target=recorded` означает, что исходящее задание и родитель связаны с одним диалогом и у родителя есть достаточные для ответа Telegram-идентификаторы. Проверьте остальные значения вручную до допуска зависимого ответа. Для связанных кампаний сверяйте статусы `campaign_recipients` по `outbox_id`. Если запрос не завершился в лимит, остановитесь и согласуйте ограниченные диапазоны ключей один раз, с консолидированным итогом.
 
 | Наблюдение | Ручное решение |
 | --- | --- |

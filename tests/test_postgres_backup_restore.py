@@ -72,10 +72,11 @@ def isolated_postgres(tmp_path: Path, socket: Path):
             capture_output=True, check=True, timeout=timeout,
         ).stdout
 
-    def sql(database, statement):
+    def sql(database, statement, *variables):
         return run(
             "docker", "compose", "exec", "-T", "postgres", "psql", "-X", "-v", "ON_ERROR_STOP=1",
-            "-U", "backup_test", "-d", database, "-qAt", "-c", statement,
+            "-U", "backup_test", "-d", database, "-qAt", *variables, "-f", "-",
+            input_data=statement.encode(),
         ).decode().strip()
 
     def dump_and_restore():
@@ -123,6 +124,8 @@ def test_backup_restore_postgres16(backup_postgres):
 
 def test_restore_chat_staging_postgres16(tmp_path: Path, backup_postgres):
     sql, dump_and_restore, socket = backup_postgres
+    backups_doc = (ROOT / "docs" / "backups.md").read_text(encoding="utf-8")
+    inventory_query = backups_doc.split("```sql\n", 1)[1].split("\n```", 1)[0]
     shutil.copytree(ROOT / "migrations", tmp_path / "migrations")
     shutil.copy2(ROOT / "alembic.ini", tmp_path / "alembic.ini")
     socket_query = urlencode({"host": str(socket)})
@@ -139,8 +142,9 @@ def test_restore_chat_staging_postgres16(tmp_path: Path, backup_postgres):
     sql(
         "source_db",
         """
-        INSERT INTO users (id, telegram_id, full_name) VALUES (1, 10001, 'Synthetic user');
-        INSERT INTO conversations (id, user_id) VALUES (1, 1);
+        INSERT INTO users (id, telegram_id, full_name)
+        VALUES (1, 10001, 'Synthetic user'), (2, 10003, 'Synthetic other user');
+        INSERT INTO conversations (id, user_id) VALUES (1, 1), (2, 2);
         INSERT INTO chat_messages (id, conversation_id, direction, kind, source)
         SELECT id, 1, 'outgoing', 'document', 'admin' FROM generate_series(1, 6) AS id;
         UPDATE chat_messages SET telegram_message_id = 501, telegram_chat_id = 10001 WHERE id = 6;
@@ -148,6 +152,13 @@ def test_restore_chat_staging_postgres16(tmp_path: Path, backup_postgres):
         SELECT id, CASE WHEN id < 6 THEN repeat(id::text, 48) END, 'document', 9,
                id = 6, CASE WHEN id = 6 THEN 'synthetic-file-id' END
         FROM chat_messages;
+        INSERT INTO chat_messages (id, conversation_id, direction, kind, text, source,
+                                   telegram_chat_id, telegram_message_id)
+        VALUES
+            (7, 1, 'outgoing', 'text', 'Synthetic parent', 'admin', 10001, 502),
+            (8, 1, 'outgoing', 'text', 'Synthetic reply', 'admin', NULL, NULL),
+            (9, 2, 'incoming', 'text', 'Synthetic other parent', 'telegram', 10003, 503),
+            (10, 1, 'outgoing', 'text', 'Synthetic unsettled parent', 'admin', NULL, NULL);
         INSERT INTO chat_message_outbox (
             message_id, conversation_id, admin_telegram_id, idempotency_key, payload_fingerprint,
             status, attempts, claimed_until, claim_token, retry_at, error_code, telegram_message_id
@@ -160,7 +171,14 @@ def test_restore_chat_staging_postgres16(tmp_path: Path, backup_postgres):
                 now() + interval '1 day', 'synthetic-active-claim', NULL, NULL, NULL),
             (5, 1, 10002, 'unknown',   repeat('e', 64), 'queued',  1, NULL, NULL,
                 now() + interval '1 day', 'timeout', NULL),
-            (6, 1, 10002, 'confirmed', repeat('f', 64), 'sent',    1, NULL, NULL, NULL, NULL, 501);
+            (6, 1, 10002, 'confirmed', repeat('f', 64), 'sent',    1, NULL, NULL, NULL, NULL, 501),
+            (7, 1, 10002, 'old-parent', repeat('a', 64), 'sent',    1, NULL, NULL, NULL, NULL, 502),
+            (8, 1, 10002, 'text-reply', repeat('b', 64), 'queued',  0, NULL, NULL, NULL, NULL, NULL),
+            (10, 1, 10002, 'unsettled-parent', repeat('c', 64), 'failed', 1, NULL, NULL, NULL, 'timeout', NULL);
+        UPDATE chat_message_outbox SET updated_at = '2020-01-01T00:00:00Z' WHERE message_id IN (7, 10);
+        UPDATE chat_message_outbox SET reply_to_message_id = 7 WHERE message_id IN (1, 8);
+        UPDATE chat_message_outbox SET reply_to_message_id = 9 WHERE message_id = 5;
+        UPDATE chat_message_outbox SET reply_to_message_id = 10 WHERE message_id = 2;
         """,
     )
     source_files = tmp_path / "source-staging"
@@ -191,43 +209,44 @@ def test_restore_chat_staging_postgres16(tmp_path: Path, backup_postgres):
         )
     ]
     baseline = [sql("source_db", query) for query in snapshots]
-    inventory_query = """
-        BEGIN READ ONLY;
-        SELECT o.idempotency_key, o.status, o.attempts,
-               CASE WHEN o.claimed_until <= now() THEN 'expired'
-                    WHEN o.claimed_until > now() THEN 'active' ELSE '-' END,
-               COALESCE(o.error_code, '-'), a.staging_key,
-               (o.telegram_message_id > 0 AND o.telegram_message_id = m.telegram_message_id
-                AND m.telegram_chat_id IS NOT NULL AND a.available
-                AND a.telegram_file_id IS NOT NULL) IS TRUE
-        FROM chat_message_outbox AS o
-        JOIN chat_messages AS m ON m.id = o.message_id
-        JOIN chat_attachments AS a ON a.chat_message_id = m.id
-        ORDER BY m.id;
-        COMMIT;
-    """
     expected = [
-        ("present", "queued", "0", "-", "-", True, "f"),
-        ("lost", "queued", "0", "-", "-", False, "f"),
-        ("expired", "sending", "1", "expired", "-", True, "f"),
-        ("active", "sending", "1", "active", "-", True, "f"),
-        ("unknown", "queued", "1", "-", "timeout", True, "f"),
-        ("confirmed", "sent", "1", "-", "-", False, "t"),
+        # State and staging, followed by the evidence for the reply target.
+        ("queued", "0", "document", True, "f", "7", "outgoing", "sent", "recorded"),
+        ("queued", "0", "document", False, "f", "10", "outgoing", "failed", "unconfirmed"),
+        ("sending", "1", "document", True, "f", "", "", "", "none"),
+        ("sending", "1", "document", True, "f", "", "", "", "none"),
+        ("queued", "1", "document", True, "f", "9", "incoming", "", "different_conversation"),
+        ("sent", "1", "document", False, "t", "", "", "", "none"),
+        ("queued", "0", "text", False, "f", "7", "outgoing", "sent", "recorded"),
     ]
-    # A repeat inventory must finish with the same evidence and no state changes.
+    snapshot_from = sql("source_db", "SELECT now() - interval '1 hour';")
+    # Run the operator's query twice. Its own output excludes old parents, but
+    # responses to them must still carry the evidence that the worker needs.
     for _ in range(2):
+        output = sql("restored_db", inventory_query, "-v", f"snapshot_from={snapshot_from}").splitlines()
+        assert output[0] == revision
         actual = []
-        for line in sql("restored_db", inventory_query).splitlines():
-            case, status, attempts, lease, error, key, confirmed = line.split("|")
+        timing = []
+        for line in output[1:]:
+            (
+                _id, status, attempts, retry_at, claimed_until, error, kind, key, size,
+                confirmed, reply_id, direction, reply_status, reply_target,
+            ) = line.split("|")
             file = staging_path(restored_files, key) if key else None
             present = file is not None and file.is_file() and not file.is_symlink()
             if present:
                 assert file.read_bytes() == b"synthetic"
-            actual.append((case, status, attempts, lease, error, present, confirmed))
+                assert file.stat().st_size == int(size)
+            actual.append((status, attempts, kind, present, confirmed, reply_id, direction, reply_status, reply_target))
+            timing.append((retry_at, claimed_until, error))
         assert actual == expected
+        as_of = sql("restored_db", "SELECT now();")
+        assert timing[2][1] < as_of < timing[3][1]
+        assert timing[4][0] > as_of
+        assert timing[4][2] == "timeout"
         assert [sql("restored_db", query) for query in snapshots] == baseline
     print(
         f"PG {sql('restored_db', 'SHOW server_version')}, Alembic {revision}: "
         "present, missing, expired lease, active lease, unknown delivery, confirmed delivery; "
-        "two matching inventories, unchanged rows, 0 sends"
+        "old reply targets checked for text and media, two matching inventories, unchanged rows, 0 sends"
     )
