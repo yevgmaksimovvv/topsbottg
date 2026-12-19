@@ -39,6 +39,7 @@ async function browserFixture(role, run) {
         { telegram_id: 555, role: "admin", full_name: "Администратор" },
       ],
       invitations: [],
+      ownerAccess: role === "owner",
       requests: [],
       directoryFailures: 0,
       searchFailures: 0,
@@ -98,13 +99,13 @@ async function browserFixture(role, run) {
         data = { items: [{ id: 1, full_name: "Тестовый получатель", study_group: null }],
           offset: 0, has_more: false };
       else if (path === "/api/admin/admin-directory" && method === "GET") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (state.directoryFailures > 0) {
           state.directoryFailures--;
           code = 503;
         } else data = state.members;
       } else if (path === "/api/admin/admin-invitations" && method === "GET")
-        role === "owner" ? data = state.invitations : code = 403;
+        state.ownerAccess ? data = state.invitations : code = 403;
       else if (path === "/api/admin/admin-candidates" && method === "GET") {
         state.candidateRequests.push(req.url());
         if (state.delayedCandidate?.name === search.get("search")) {
@@ -113,7 +114,7 @@ async function browserFixture(role, run) {
           await pending.response;
           headers = { "x-test-checkpoint": "stale-candidate" };
         }
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (state.searchFailures > 0) {
           state.searchFailures--;
           code = 503;
@@ -137,7 +138,7 @@ async function browserFixture(role, run) {
         }
       } else if (path === "/api/admin/admin-invitations" && method === "POST") {
         const payload = req.postDataJSON();
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (payload.target_telegram_id !== 777 ||
           Object.hasOwn(payload, "expected_username")) code = 409;
         else {
@@ -149,13 +150,13 @@ async function browserFixture(role, run) {
           code = 201;
         }
       } else if (path === "/api/admin/admin-invitations/42/cancel" && method === "POST") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else {
           state.invitations = [];
           data = { status: "cancelled" };
         }
       } else if (path === "/api/admin/admin-grants/555" && method === "DELETE") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else {
           state.members = state.members.filter((member) => member.telegram_id !== 555);
           code = 204;
@@ -223,7 +224,7 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
     assert.equal(await page.getByRole("button", { name: "Найти", exact: true }).count(), 0);
     state.searchFailures = 1;
     await page.locator("#admins-search-input").fill("Анна");
-    await page.waitForFunction(() => document.querySelector("#admins-search-error")?.textContent.includes("Backend"));
+    await page.waitForFunction(() => document.querySelector("#admins-search-error")?.textContent.includes("Не удалось получить данные"));
     await page.locator("#admins-search-input").fill("Анн");
     await page.locator("#admins-search-input").fill("Анна");
     await page.locator("#admins-candidate").getByText("Анна Петрова").waitFor();
@@ -265,9 +266,10 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
 
     state.directoryFailures = 1;
     await page.locator("#admins-refresh").click();
-    await page.waitForFunction(() => document.querySelector("#admins-status")?.textContent.includes("Backend"));
+    await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
+    assert.equal(await page.locator("#admins-members [data-admin-action='revoke']").isDisabled(), true);
     await page.locator("#admins-refresh").click();
-    await page.waitForFunction(() => !document.querySelector("#admins-status")?.textContent.includes("Backend"));
+    await page.locator("#admins-members [data-admin-action='revoke']:enabled").waitFor();
 
     await page.locator("#admins-members [data-admin-action='revoke']").click();
     assert.equal(state.members.length, 3, "A single click must not revoke");
@@ -388,5 +390,120 @@ test("regular admin cannot access owner controls or owner-only endpoints", async
     });
     assert.equal(status, 403);
     assert.equal(await page.locator('[data-mobile-view]').count(), 4);
+  });
+});
+
+test("directory refresh error fits both themes at all supported widths", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    state.members = [
+      { telegram_id: 123, role: "owner", full_name: "Тестовый владелец" },
+      { telegram_id: 555, role: "admin", full_name: "Тестовый администратор" },
+    ];
+    await page.locator("#admins-open").click();
+    await page.locator("#admins-members .admins-member").first().waitFor();
+    await mkdir(evidence, { recursive: true });
+    const modal = page.locator("#admins-dialog");
+    const shots = process.env.BROWSER_EVIDENCE_DIR;
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        const webApp = window.Telegram.WebApp;
+        webApp.colorScheme = theme;
+        for (const cb of webApp.__callbacks.themeChanged || []) cb();
+      }, theme);
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 844 });
+        if (shots) await page.screenshot({ path: resolve(evidence, `115-current-${theme}-${width}.png`) });
+        state.directoryFailures = 1;
+        await page.locator("#admins-refresh").click();
+        await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
+        const box = await modal.boundingBox();
+        assert.ok(box && box.x >= -1 && box.x + box.width <= width + 1);
+        assert.equal(await modal.evaluate((el) => el.scrollWidth > el.clientWidth), false);
+        if (shots) await page.screenshot({ path: resolve(evidence, `115-error-${theme}-${width}.png`) });
+        await page.locator("#admins-refresh").click();
+        await page.locator("#admins-members [data-admin-action='revoke']:enabled").waitFor();
+      }
+    }
+  });
+});
+
+test("permission refresh discards a late snapshot and clears owner content after access denial", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    const refresh = page.locator("#admins-refresh");
+    const directory = page.locator("#admins-members");
+    const revoke = directory.getByRole("button", { name: "Отозвать", exact: true });
+    const path = "**/api/admin/admin-directory";
+    await page.locator("#admins-open").click();
+    await revoke.waitFor();
+    const held = Promise.withResolvers();
+    await page.route(path, async (route) => {
+      await page.unroute(path);
+      await held.promise;
+      return route.fulfill({
+        json: [{ telegram_id: 555, role: "admin", full_name: "Прошлый снимок" }],
+        headers: { "x-test-checkpoint": "old-directory" },
+      });
+    });
+    try {
+      await refresh.click();
+      await page.locator("#admins-status").getByText(/Сверяем права/).waitFor();
+      assert.equal(await revoke.isDisabled(), true);
+      state.members[2].full_name = "Актуальное имя";
+      await refresh.click();
+      await directory.getByText("Актуальное имя").waitFor();
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "old-directory");
+    assert.equal(await directory.getByText("Прошлый снимок").count(), 0);
+
+    await revoke.click();
+    state.ownerAccess = false;
+    await directory.getByRole("button", { name: "Да, отозвать" }).click();
+    await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+    assert.equal(await directory.locator(".admins-member").count(), 0);
+    assert.equal(await page.locator("#admins-open").isVisible(), false);
+    assert.equal(state.members.length, 3, "Revoked owner cannot change grants");
+    assert.equal(state.requests.filter((req) => req === "DELETE /api/admin/admin-grants/555").length, 1);
+    await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+  });
+});
+
+test("permission writes distinguish validation, conflict and lost response", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    const directory = page.locator("#admins-members");
+    const revoke = directory.getByRole("button", { name: "Отозвать", exact: true });
+    const status = page.locator("#admins-status");
+    const refresh = page.locator("#admins-refresh");
+    let responseStatus = 422;
+    let attempts = 0;
+    await page.route("**/api/admin/admin-grants/555", (route) => {
+      attempts++;
+      if (responseStatus !== null) {
+        return route.fulfill({
+          status: responseStatus,
+          json: { detail: [{ msg: "synthetic-exception", input: "synthetic-session" }] },
+        });
+      }
+      state.members.pop();
+      return route.abort("connectionreset");
+    });
+    await page.locator("#admins-open").click();
+    for (const [result, message] of [
+      [422, /Проверьте выбранного пользователя/],
+      [409, /Права или приглашение изменились/],
+      [null, /Результат действия неизвестен/],
+    ]) {
+      responseStatus = result;
+      await revoke.click();
+      await directory.getByRole("button", { name: "Да, отозвать" }).click();
+      await status.getByText(message).waitFor();
+      assert.doesNotMatch(await status.innerText(), /synthetic|connectionreset/i);
+      assert.equal(await revoke.isDisabled(), result !== 422);
+      if (result !== 422) await refresh.click();
+    }
+    await revoke.waitFor({ state: "hidden" });
+    assert.equal(attempts, 3, "Refreshing permission reads never retries writes");
+    assert.equal(state.members.length, 2);
   });
 });

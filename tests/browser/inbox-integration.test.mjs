@@ -547,9 +547,12 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
     await page.locator("#inbox-text").fill("Повтор с тем же ключом");
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-history").getByText("Повтор с тем же ключом").waitFor();
-    await page.locator("#inbox-history").getByText("Ошибка отправки").waitFor();
+    await page.locator("#inbox-history").getByText("Результат неизвестен").waitFor();
+    const check = page.waitForRequest((req) => req.method() === "GET" &&
+      new URL(req.url()).pathname === "/api/admin/conversations/11/messages");
     await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
-      .locator("[data-inbox-retry]").click();
+      .getByRole("button", { name: "Сверить и повторить" }).click();
+    await check;
     await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
       .filter({ hasText: "В очереди" }).waitFor();
     const attempts = db.requests.filter((req) =>
@@ -622,7 +625,7 @@ test("Failed or superseded history cannot use fresh list data to advance the mar
     await page.route(historyUrl, failHistory);
     db.messages.push(incoming(212));
     await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
-    await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "История недоступна");
+    await page.locator("#inbox-history-status").getByText(/Повторите загрузку/).waitFor();
     await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
     assert.equal(unreadFor(123, 11), 2);
     assert.equal(db.requests.filter((entry) => entry.path.endsWith("/11/read")).length, 0);
@@ -1411,7 +1414,7 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.set(205, 502);
     await page.keyboard.press("Space");
-    await voiceMessage.getByText(/Backend временно недоступен/).waitFor();
+    await voiceMessage.getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
     await page.keyboard.press("Enter");
@@ -1632,7 +1635,7 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     });
     await page.locator("#inbox-text").fill("Подпись к PDF");
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-history").getByText("Ошибка отправки").waitFor();
+    await page.locator("#inbox-history").getByText("Результат неизвестен").waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     assert.equal(await page.locator("#inbox-text").inputValue(), "Подпись к PDF");
     assert.equal(db.uploadByKey.size, 1);
@@ -1645,7 +1648,8 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     assert.ok(db.requests.find((r) => r.path.endsWith("/attachments")).contentType.includes("boundary="));
 
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-history").getByText("Подпись к PDF").waitFor();
+    assert.equal(db.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length, 1);
+    await page.locator("#inbox-history").getByRole("button", { name: "Сверить и повторить" }).click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     const attempts = db.requests.filter((r) => r.method === "POST" &&
       r.path === "/api/admin/conversations/11/attachments");
@@ -1674,10 +1678,13 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     db.uploadFault = 415;
     await page.locator("#inbox-text").fill("Неправильная фотография");
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-compose-status").getByText("file_signature_mismatch").waitFor();
+    await page.locator("#inbox-compose-status").getByText("Формат файла не поддерживается.", { exact: false }).waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     assert.equal(await page.locator("#inbox-text").inputValue(), "Неправильная фотография");
     db.uploadFault = null;
+    await page.locator("#inbox-file").setInputFiles({
+      name: "other-image.jpg", mimeType: "image/jpeg", buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    });
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     const photo = [...db.uploadByKey.values()].find((entry) => entry.kind === "photo");
@@ -1688,9 +1695,12 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     });
     db.uploadFault = 413;
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-compose-status").getByText("file_too_large").waitFor();
+    await page.locator("#inbox-compose-status").getByText("Файл слишком большой.", { exact: false }).waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     db.uploadFault = null;
+    await page.locator("#inbox-file").setInputFiles({
+      name: "other-voice.ogg", mimeType: "audio/ogg", buffer: Buffer.from("OggS..OpusHead"),
+    });
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     assert.ok([...db.uploadByKey.values()].some((entry) => entry.kind === "voice"));
@@ -1834,7 +1844,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     await page.locator("#campaign-text").fill("Важная информация");
     db.previewFailure = true;
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-compose-error").getByText(/Backend временно недоступен|preview unavailable/).waitFor();
+    await page.locator("#campaign-compose-error").getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.previewFailure = false;
     await page.locator("#campaign-preview-button").click();
@@ -1842,7 +1852,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
 
     db.createFailureAfterCommit = true;
     await page.locator("#campaign-confirm-button").click();
-    await page.locator("#campaign-compose-error").getByText(/не удалось|Ошибка|недоступен|Failed to fetch|fetch/i).waitFor();
+    await page.locator("#campaign-compose-error").getByText(/Результат действия неизвестен.*Проверьте рассылку в истории/).waitFor();
     assert.equal(await page.locator("#campaign-preview").isVisible(), true);
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.users[2].study_group = { id: 9, code: "Г-9" };
@@ -1958,7 +1968,7 @@ test("Late retry of campaign A must not override selected campaign B or expose s
 
     db.detailFailureIds.add(2);
     await page.locator('[data-campaign-id="2"]').click();
-    await page.locator("#campaign-detail-status").getByText(/Backend временно недоступен/).waitFor();
+    await page.locator("#campaign-detail-status").getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2");
     assert.equal(await page.locator("#campaign-detail-recipients").innerText(), "",
       "A's details must be cleared immediately when B is selected");

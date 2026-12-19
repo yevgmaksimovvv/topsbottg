@@ -129,7 +129,8 @@ function renderRow(recipient, payoutStatus, copiedVersion) {
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
       </div>
       ${canCheckSnapshot ? `<p id="snapshot-check-${id}" role="status">${state.loading.recipients ? "Загрузка реквизитов…" : escapeHtml(checkMessage)}</p>` : ""}
-      ${canMarkPaid ? `<div class="recipient-mark-paid"><button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button></div>` : ""}
+      ${canMarkPaid ? `<div class="recipient-mark-paid"><button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${(state.loading.markPaid && state.loadingRecipientId === id) || state.loading.recipients ||
+        state.recipientsLoadError ? "disabled" : ""}>Отметить выплаченным</button></div>` : ""}
     </div>
   </article>`;
 }

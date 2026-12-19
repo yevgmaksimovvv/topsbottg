@@ -573,7 +573,7 @@ test("additional payout rechecks changed confirmations and reconciles ambiguous 
       await route.abort("connectionreset");
     });
     await confirm(page).click();
-    await page.getByText(/Не удалось запустить рассылку для выплаты #72/).waitFor();
+    await page.getByText(/Рассылка для выплаты #72. Результат действия неизвестен/).waitFor();
     assert.equal(await checkbox(page, 1).isDisabled(), true);
     assert.equal(await checkbox(page, 2).isChecked(), true);
     await sendButton(page).click();

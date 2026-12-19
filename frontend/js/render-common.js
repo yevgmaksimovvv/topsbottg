@@ -19,7 +19,7 @@ export function renderPayoutsInto(id = "payouts-list") {
     : state.loading.payouts
       ? "Загрузка выплат…"
       : state.payoutsLoadError
-        ? `Не удалось загрузить историю: ${state.payoutsLoadError}. Повторите попытку.`
+        ? `Не удалось загрузить историю выплат. ${state.payoutsLoadError}`
         : list.length
           ? ""
           : "Выплат пока нет.";
@@ -127,8 +127,8 @@ export function renderActionState() {
     $("create-uncertain").classList.toggle("hidden", !intent || loading);
     $("create-uncertain-note").textContent = intent?.rejected
       ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
-      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
-    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
+      : "Сервер не подтвердил результат. Проверьте историю. Если выплаты нет, повторите прежний запрос.";
+    $("create-check-history").classList.toggle("hidden", !intent);
     for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
       $(id).readOnly = Boolean(intent) || completed;
     }

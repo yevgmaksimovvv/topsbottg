@@ -13,7 +13,7 @@ import {
   $,
 } from "./store.js";
 import {
-  api, applySelectedPayoutSnapshot, loadPayouts, prunePayoutSelection,
+  api, applySelectedPayoutSnapshot, isUnconfirmedWrite, loadPayouts, prunePayoutSelection,
   reconcileAdditionalPayout, refreshSelectedPayout, scheduleAdminStateRefresh, upsertPayoutInList,
 } from "./api.js";
 import { renderApp } from "./render-app.js";
@@ -129,11 +129,14 @@ export async function createPayout() {
     });
   } catch (e) {
     if (state.initData !== initData) return;
-    if (e.status === 422) {
+    if (e.payoutCompatibilityRejected) {
       intent.rejected = true;
-    } else if ([400, 409, 410].includes(e.status)) {
+    } else if (isUnconfirmedWrite(e) || intent.uncertain) {
+      intent.uncertain = true;
+      await loadPayouts({ silent: true });
+    } else {
       state.payoutCreateIntent = null;
-      if (isStartingContextCurrent()) setError(`Не удалось создать выплату: ${e.message}`);
+      if (isStartingContextCurrent()) setError(`Не удалось создать выплату. ${e.message}`);
     }
   } finally {
     const canRestoreFocus =
@@ -178,7 +181,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
     const recipients = snapshot?.recipients;
     if (Number(payout?.id) !== id || !Array.isArray(recipients) ||
         (additional && !Number.isInteger(snapshot.added_count))) {
-      throw new Error("Сервер вернул неполный снимок выплаты.");
+      throw new Error("Результат действия неизвестен. Откройте выплату в истории и проверьте её состояние.");
     }
     if ((state.selectionGenerationByPayout.get(id) || 0) === selectionGeneration) {
       prunePayoutSelection(id, additional ? payoutMemberIds(recipients) : ids);
@@ -204,7 +207,13 @@ export async function sendPayout(selectedIds, confirmedIds) {
       if (isSelected()) return error.conflictPreview;
       return;
     }
-    if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
+    const uncertain = isUnconfirmedWrite(error);
+    if (!additional && (uncertain || error.status === 409)) {
+      if (isSelected()) await refreshSelectedPayout({ silent: true });
+      if (!isSameSession()) return;
+      void loadPayouts({ silent: true });
+    }
+    if (additional && (uncertain || error.status === 409)) {
       let members = null;
       try {
         members = await reconcileAdditionalPayout(id, initData);
@@ -225,7 +234,9 @@ export async function sendPayout(selectedIds, confirmedIds) {
         : additional && error.conflictType === "payout_cancelled"
           ? "Выплата отменена."
           : error.message;
-    setError(`Не удалось запустить рассылку для выплаты #${id}: ${message}`);
+    setError(uncertain
+      ? `Рассылка для выплаты #${id}. ${message}`
+      : `Не удалось запустить рассылку для выплаты #${id}. ${message}`);
   } finally {
     sendInFlight = false;
     setLoading("sendPayout", false);

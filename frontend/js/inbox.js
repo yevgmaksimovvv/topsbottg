@@ -1,3 +1,5 @@
+import { disableAdminControls } from "./admins.js";
+import { isUnconfirmedWrite } from "./api.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { setToast, state } from "./store.js";
 import { telegramWebApp } from "./telegram.js";
@@ -83,6 +85,7 @@ const statusText = {
   sending: "Отправляется",
   sent: "Отправлено",
   failed: "Ошибка отправки",
+  unconfirmed: "Результат неизвестен",
 };
 const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
 const MAX_ATTACHMENT_BYTES = 20_000_000;
@@ -219,8 +222,7 @@ function cancelRequests() {
 export function disableInboxAccess() {
   if (!inbox.client) return;
   configureInboxClient(null);
-  state.adminRole = null;
-  el("admins-open")?.classList.add("hidden");
+  disableAdminControls();
   setToast("Доступ к переписке прекращён. Откройте Mini App заново после проверки прав.", "warning");
 }
 
@@ -821,7 +823,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       '<article class="inbox-message ' + (outgoing ? "is-outgoing" : "is-incoming") +
       (message.kind === "photo" && message.attachment?.available ? " has-photo" : "") +
       (message.kind === "voice" && message.attachment?.available ? " has-voice" : "") +
-      (delivery === "failed" ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
+      (["failed", "unconfirmed"].includes(delivery) ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
       '" tabindex="0">' +
       (showAuthor ? '<span class="inbox-message-author" title="Telegram ID: ' + text(authorId) +
         '">' + text(inbox.authorLabels.get(String(authorId))) + '</span>' : "") +
@@ -829,15 +831,19 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       mediaMarkup(message) +
       (body ? '<span class="inbox-message-body">' + text(body) + '</span>' : "") +
       '<span class="inbox-message-meta"><time>' + text(messageClock(message.created_at)) + '</time>' +
-      (delivery ? '<span class="inbox-delivery' + (delivery === "failed" ? ' inbox-failed' : "") +
+      (delivery ? '<span class="inbox-delivery' + (["failed", "unconfirmed"].includes(delivery) ? ' inbox-failed' : "") +
         '">' + text(statusText[delivery] || delivery) + '</span>' : "") +
       '</span>' +
-      '<span class="inbox-message-actions">' +
-      '<button type="button" data-inbox-reply="' + text(message.id) +
-        '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +
-      (delivery === "failed" ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
-        text(message.id) + '">' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
-      '</span></article>';
+      (delivery === "unconfirmed"
+        ? '<button type="button" class="button button-quiet inbox-check-send" data-inbox-retry="' +
+          text(message.id) + '">Сверить и повторить</button>'
+        : message._sendRequest ? ""
+          : '<span class="inbox-message-actions">' +
+            '<button type="button" data-inbox-reply="' + text(message.id) +
+            '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +
+            (delivery === "failed" ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
+              text(message.id) + '">Отправить заново</button>' : "") + '</span>') +
+      '</article>';
   }).join("");
   reconcileHistory(list, markup, focusFrom);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
@@ -874,7 +880,8 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     const page = response.items || [];
     // Only overlap with confirmed history proves there is no unseen interval.
     const continuous = !refresh || page.some((item) => item.id === inbox.historyNewestId);
-    const preserved = older || (refresh && continuous) ? inbox.messages : [];
+    const preserved = older || (refresh && continuous) ? inbox.messages
+      : inbox.messages.filter((item) => item._sendRequest);
     const byId = new Map(preserved.map((item) => [item.id, item]));
     for (const item of page) byId.set(item.id, item);
     inbox.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
@@ -898,6 +905,7 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
     else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
     else list.scrollTop = oldTop;
+    return true;
   } catch (error) {
     if (generation === inbox.historyRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.historyError = error?.message || "Не удалось загрузить сообщения.";
@@ -1061,21 +1069,36 @@ async function openForUser(userId, user) {
 
 async function deliverPending(pending) {
   if (!inbox.client || !inbox.current || inbox.sending ||
-    !pending._sendRequest || pending.delivery_status === "sending" ||
+    !pending._sendRequest || !["queued", "unconfirmed"].includes(pending.delivery_status) ||
     Number(pending.conversation_id) !== Number(inbox.current.id)) return;
 
   const id = inbox.current.id;
   const client = inbox.client;
+  const generation = inbox.openRequest;
+  const isCurrent = () => client === inbox.client && inbox.openRequest === generation &&
+    inbox.current?.id === id && isOpen();
+  const needsCheck = pending.delivery_status === "unconfirmed";
   const send = el("inbox-send");
   inbox.sending = true;
   send.disabled = true;
   pending.delivery_status = "sending";
   renderHistory();
   try {
+    if (needsCheck) {
+      const loaded = await loadMessages({ refresh: true });
+      if (!isCurrent()) return;
+      if (!loaded) {
+        pending.delivery_status = "unconfirmed";
+        status("inbox-compose-status", "Не удалось сверить историю. Проверьте соединение и повторите сверку.");
+        renderHistory();
+        return;
+      }
+    }
     const { message } = pending._sendRequest.file
       ? await client.upload(id, pending._sendRequest)
       : await client.send(id, pending._sendRequest);
-    if (client !== inbox.client || inbox.current?.id !== id) return;
+    if (!isCurrent()) return;
+    if (!Number.isSafeInteger(message?.id)) throw new Error();
     if (pending._sendRequest.file && inbox.draftPending === pending) {
       const { file, caption } = pending._sendRequest;
       if (inbox.draftFile?.file === file && el("inbox-text").value === caption) {
@@ -1096,9 +1119,12 @@ async function deliverPending(pending) {
     status("inbox-compose-status", "");
     renderHistory();
   } catch (error) {
-    if (client === inbox.client && inbox.current?.id === id && !handleRequestError(error)) {
-      pending.delivery_status = "failed";
-      status("inbox-compose-status", error?.message || "Не удалось отправить. Сообщение можно повторить.");
+    if (isCurrent() && !handleRequestError(error)) {
+      const uncertain = isUnconfirmedWrite(error);
+      pending.delivery_status = uncertain ? "unconfirmed" : "failed";
+      status("inbox-compose-status", uncertain
+        ? "Сервер не подтвердил отправку. Сверьте историю через кнопку под этим сообщением."
+        : error.message);
       renderHistory();
     }
   } finally {
@@ -1172,7 +1198,11 @@ function sendAttachment(caption, replyTo = null) {
   if (old && old._sendRequest?.file === file &&
       old._sendRequest.caption === caption &&
       old._sendRequest.reply_to_message_id === replyTo) {
-    void deliverPending(old);
+    if (old.delivery_status === "unconfirmed") {
+      status("inbox-compose-status", "Сверьте историю через кнопку под этим вложением.");
+    } else {
+      status("inbox-compose-status", "Проверьте подпись, вложение или цитату перед отправкой.");
+    }
     return;
   }
   const request = Object.freeze({
@@ -1204,6 +1234,12 @@ function sendAttachment(caption, replyTo = null) {
 
 function sendMessage(textValue, replyTo = null) {
   if (!inbox.client || !inbox.current || inbox.sending || !textValue.trim()) return;
+  if (inbox.messages.some((item) => item.delivery_status === "unconfirmed" &&
+      item._sendRequest?.text === textValue &&
+      (item._sendRequest.reply_to_message_id ?? null) === replyTo)) {
+    status("inbox-compose-status", "Сверьте историю через кнопку под этим сообщением.");
+    return;
+  }
   const messageKey = key();
   const request = Object.freeze({
     text: textValue,
@@ -1293,6 +1329,13 @@ export function configureInboxClient(client) {
     inbox.messages = [];
     inbox.draftFile = null;
     inbox.draftPending = null;
+    inbox.sending = false;
+    el("inbox-send").disabled = false;
+    el("inbox-text").value = "";
+    el("inbox-file").value = "";
+    status("inbox-compose-status", "");
+    resizeComposer();
+    renderFilePreview();
     inbox.newUsers = [];
     inbox.seenIncoming.clear();
     inbox.authorLabels.clear();
@@ -1429,9 +1472,9 @@ export function bindInbox() {
     }
     if (retry) {
       const message = inbox.messages.find((item) => String(item.id) === retry.dataset.inboxRetry);
-      if (message?.delivery_status === "failed") {
-        if (message._sendRequest) void deliverPending(message);
-        else if (message.kind === "text" && message.text) sendMessage(message.text);
+      if (message?.delivery_status === "unconfirmed") void deliverPending(message);
+      else if (message?.delivery_status === "failed" && !message._sendRequest) {
+        if (message.kind === "text" && message.text) sendMessage(message.text);
         else status("inbox-compose-status", "Для повторной отправки вложения выберите исходный файл.");
       }
     }

@@ -1492,8 +1492,8 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(() =>
       document.querySelector("#toast")?.classList.contains("toast-error"),
     );
-    assert.match(await page.locator("#toast").innerText(), /Backend временно недоступен/);
-    assert.match(await page.locator("#recipients-state").innerText(), /Backend временно недоступен/);
+    assert.match(await page.locator("#toast").innerText(), /Приложение временно недоступно/);
+    assert.match(await page.locator("#recipients-state").innerText(), /Приложение временно недоступно/);
 
     // SSE refreshes the selected payout, while an older payout response is still pending.
     const staleForSse = delayNextRequest("/api/admin/payouts/38");
@@ -1696,7 +1696,7 @@ test("Mini App send and payment confirmation", async (t) => {
     latePaymentFailure.release({ status: 503, detail: "payment failed" });
     await paymentFailureResponse;
     await page.waitForFunction(() =>
-      document.querySelector("#toast")?.textContent.includes("Не удалось отметить оплату в выплате #38"),
+      document.querySelector("#toast")?.textContent.includes("Не удалось подтвердить отметку оплаты в выплате #38"),
     );
     assert.doesNotMatch(await page.locator("#toast").innerText(), /выплате #40/);
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);

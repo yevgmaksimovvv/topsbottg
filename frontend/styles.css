@@ -978,6 +978,10 @@ textarea::placeholder {
   border: 0;
   background: transparent;
 }
+.admins-text-button:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
 .admins-danger {
   color: var(--danger);
 }
@@ -1027,6 +1031,9 @@ textarea::placeholder {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--danger);
+}
+.admins-feedback[data-state="loading"] {
+  color: var(--muted);
 }
 .admins-feedback:empty {
   display: none;
@@ -1605,6 +1612,13 @@ textarea::placeholder {
   color: var(--danger);
 }
 .inbox-message.has-failure .inbox-message-actions { opacity: 1; }
+.inbox-check-send {
+  align-self: flex-end;
+  min-height: 36px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
 .inbox-unread-divider {
   align-self: center;
   margin: 8px 0;

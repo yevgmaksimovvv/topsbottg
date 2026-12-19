@@ -1,3 +1,4 @@
+import { disableAdminControls } from "./admins.js";
 import { clearConfirmation } from "./confirmation-dialog.js";
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
@@ -27,11 +28,6 @@ import {
   sendPayout as renderSendPayout,
 } from "./render-payouts.js";
 
-const TEMPORARY_BACKEND_ERROR =
-  "Backend временно недоступен. Проверьте сервер приложения.";
-const AUTH_REQUIRED_ERROR = "Требуется вход через Telegram.";
-const FORBIDDEN_ERROR = "Недостаточно прав администратора.";
-
 let adminEventsSource = null;
 let adminEventsStartPromise = null;
 let adminEventsRetryTimer = null;
@@ -49,90 +45,84 @@ function isJsonResponse(response) {
   return contentType.includes("application/json");
 }
 
-function isHtmlText(text, contentType = "") {
-  const trimmed = text.trimStart();
-  return (
-    contentType.includes("text/html") ||
-    trimmed.startsWith("<!doctype html") ||
-    trimmed.startsWith("<html")
-  );
+const SESSION_ERROR = "Требуется вход через Telegram. Откройте Mini App заново.";
+const ACCESS_ERROR = "Недостаточно прав администратора. Проверьте доступ и откройте Mini App заново.";
+const PAYOUT_CONFLICTS = new Map([
+  ["payout_create_key_conflict", "Этот запрос уже использован для других данных. Проверьте историю выплат."],
+  ["payout_create_hidden", "Созданная ранее выплата скрыта."],
+  ["payout_closed", "Выплата закрыта. Отметка оплаты недоступна."],
+  ["payout_cancelled", "Выплата отменена. Отметка оплаты недоступна."],
+  ["payout_sending", "Дождитесь завершения рассылки, чтобы скрыть выплату."],
+  ["payout_status_changed", "Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново."],
+  ["payout_recipient_set_changed", "Состав получателей изменился. Проверьте обновлённый список."],
+  ["payout_recipients_unregistered", "Проверьте регистрацию получателей."],
+  ["payment_details_changed", "Реквизиты изменились. Проверьте актуальные данные перед подтверждением оплаты."],
+]);
+
+export function isUnconfirmedWrite(error) {
+  return !error.status || error.status === 408 || error.status >= 500;
 }
 
-function safeDetailMessage(detail) {
-  if (typeof detail === "string") return detail.trim();
-  if (Array.isArray(detail)) {
-    return detail
-      .map((item) => (typeof item === "string" ? item.trim() : ""))
-      .filter(Boolean)
-      .join(" ");
-  }
-  if (detail && typeof detail === "object") return JSON.stringify(detail);
-  return "";
-}
+function requestErrorMessage(path, method, status, code) {
+  if (status === 401) return SESSION_ERROR;
+  if (status === 403) return ACCESS_ERROR;
 
-async function readErrorMessage(response) {
-  const contentType = response.headers.get("content-type") || "";
-  if (
-    response.status === 502 ||
-    response.status === 503 ||
-    response.status === 504
-  ) {
-    return TEMPORARY_BACKEND_ERROR;
+  const rights = path.startsWith("/admin/admin-");
+  const payouts = path.startsWith("/admin/payouts");
+  const chat = path.startsWith("/admin/conversations") || path.startsWith("/admin/chat-messages");
+  const campaign = path.startsWith("/admin/message-campaigns");
+  const readOnly = method === "GET" || path.endsWith("/preview") ||
+    path.endsWith("/send-preview") || path.endsWith("/download-ticket");
+  const check = rights ? "Обновите список прав и приглашений и проверьте, применилось ли изменение."
+    : payouts ? "Откройте выплату в истории и проверьте её состояние."
+      : chat ? "Обновите диалог и проверьте, появилось ли сообщение."
+        : campaign ? "Проверьте рассылку в истории." : "Обновите данные и проверьте состояние.";
+
+  if (isUnconfirmedWrite({ status })) {
+    if (!readOnly) return `Результат действия неизвестен. ${check}`;
+    return rights
+      ? "Не удалось получить данные. Повторите поиск или обновите список."
+      : "Приложение временно недоступно. Повторите загрузку.";
   }
-  if (response.status === 401) return AUTH_REQUIRED_ERROR;
-  if (response.status === 403) return FORBIDDEN_ERROR;
-  if (response.status === 409) {
-    if (isJsonResponse(response)) {
-      try {
-        const detail = (await response.json())?.detail;
-        if (detail === "payout_create_key_conflict") return "Этот запрос уже использован для других данных. Проверьте историю выплат.";
-        if (detail === "payout_closed") return "Выплата закрыта. Отметка оплаты недоступна.";
-        if (detail === "payout_cancelled") return "Выплата отменена. Отметка оплаты недоступна.";
-        if (detail === "payout_sending") return "Дождитесь завершения рассылки, чтобы скрыть выплату.";
-        if (detail === "payout_status_changed") return "Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.";
-        if (detail?.code === "payout_recipient_set_changed") return "Состав получателей изменился.";
-        if (detail?.code === "payout_recipients_unregistered") return "Проверьте регистрацию получателей.";
-        if (detail && detail !== "payment_details_changed")
-          return safeDetailMessage(detail);
-      } catch {
-        // Fall back to the snapshot conflict message.
-      }
-    }
-    return "Реквизиты изменились. Проверьте актуальные данные перед подтверждением оплаты.";
+
+  if (payouts && PAYOUT_CONFLICTS.has(code)) return PAYOUT_CONFLICTS.get(code);
+  if (status === 409) {
+    return rights ? "Права или приглашение изменились. Обновите список перед новым действием."
+      : payouts ? "Данные выплаты изменились. Откройте её в истории и подтвердите действие заново."
+        : chat ? "Не удалось подтвердить отправку. Обновите диалог и проверьте сообщение."
+          : "Данные изменились. Обновите их и проверьте действие.";
   }
-  if (isJsonResponse(response)) {
-    try {
-      const data = await response.json();
-      if (data?.detail === "payout_create_hidden") return "Созданная ранее выплата скрыта.";
-      const detail = safeDetailMessage(data?.detail);
-      if (detail) return detail;
-      return "Запрос не выполнен.";
-    } catch {
-      return "Запрос не выполнен.";
-    }
+  if (status === 400 || status === 422) {
+    return rights ? readOnly
+      ? "Проверьте имя, Telegram ID или выбранную группу."
+      : "Проверьте выбранного пользователя или приглашение."
+      : path === "/admin/payouts" ? "Проверьте даты и текст уведомления о выплате."
+        : payouts ? "Проверьте данные выплаты и выбранных получателей."
+          : chat ? "Проверьте текст сообщения, вложение или цитату."
+            : campaign ? "Проверьте текст рассылки и получателей." : "Проверьте введённые данные.";
   }
-  try {
-    const text = await response.text();
-    if (isHtmlText(text, contentType)) {
-      return response.status >= 500
-        ? TEMPORARY_BACKEND_ERROR
-        : "Сервер вернул некорректный ответ.";
-    }
-    const trimmed = text.trim();
-    return trimmed || "Запрос не выполнен.";
-  } catch {
-    return "Запрос не выполнен.";
+  if (status === 404 || status === 410) {
+    return rights ? "Запись больше недоступна. Обновите список прав и приглашений."
+      : payouts ? "Выплата или получатель больше недоступны. Обновите историю выплат."
+        : chat ? "Проверьте, доступны ли диалог, сообщение и цитата."
+          : "Данные больше недоступны. Обновите список.";
   }
+  if (status === 413) return "Файл слишком большой. Выберите файл меньшего размера.";
+  if (status === 415) return "Формат файла не поддерживается. Выберите другой файл.";
+  if (status === 429) return "Слишком много запросов. Подождите и повторите.";
+  return readOnly ? "Не удалось загрузить данные. Повторите загрузку."
+    : `Не удалось подтвердить действие. ${check}`;
 }
 
 async function api(path, options = {}) {
   if (!canUseApi()) {
-    throw new Error("Нет доступа к данным");
+    throw Object.assign(new Error(SESSION_ERROR), { status: 401 });
   }
   const initData = state.initData;
   const controller = new AbortController();
   const { responseType, timeoutMs, ...fetchOptions } = options;
   const externalSignal = options.signal;
+  const method = options.method || "GET";
   const abortExternally = () => controller.abort();
   if (externalSignal?.aborted) abortExternally();
   else externalSignal?.addEventListener("abort", abortExternally, { once: true });
@@ -151,32 +141,32 @@ async function api(path, options = {}) {
       },
     });
     if (!response.ok) {
-      const detail = response.status === 409 && isJsonResponse(response)
-        ? (await response.clone().json().catch(() => null))?.detail
+      const { status } = response;
+      const detail = ([409, 410].includes(status) || (status === 422 && path === "/admin/payouts")) && isJsonResponse(response)
+        ? (await response.json().catch(() => null))?.detail
         : null;
-      const error = new Error(await readErrorMessage(response));
-      error.status = response.status;
-      error.conflictType = typeof detail === "string" ? detail : detail?.code ?? null;
+      const code = typeof detail === "string" ? detail : detail?.code ?? null;
+      const error = new Error(requestErrorMessage(path, method, status, code));
+      error.status = status;
+      error.conflictType = code;
       error.conflictPreview = detail?.preview;
-      if (path.startsWith("/admin/payouts") && [401, 403].includes(error.status) && state.initData === initData) {
-        clearPayoutAccess(error.message);
+      error.payoutCompatibilityRejected = status === 422 && Array.isArray(detail) &&
+        detail.some((item) => item?.type === "extra_forbidden" &&
+          item.loc?.length === 2 && item.loc[0] === "body" && item.loc[1] === "require_idempotency");
+      if (state.initData === initData && (status === 401 ||
+          (status === 403 && !path.startsWith("/admin/admin-")))) {
+        clearAdminAccess(error.message);
       }
       throw error;
     }
     if (response.status === 204) return null;
-    if (responseType === "blob") return response.blob();
-    if (isJsonResponse(response)) return response.json();
-    return response.text();
+    if (responseType === "blob") return await response.blob();
+    if (isJsonResponse(response)) return await response.json();
+    throw new Error("Unexpected API response");
   } catch (error) {
     if (externalSignal?.aborted) throw new DOMException("Запрос отменён.", "AbortError");
-    if (error?.name === "AbortError" || error === "timeout") {
-      throw new Error("Запрос превысил время ожидания.");
-    }
-    const wrapped = new Error(error?.message || "Request failed.");
-    wrapped.status = error?.status;
-    wrapped.conflictType = error?.conflictType;
-    wrapped.conflictPreview = error?.conflictPreview;
-    throw wrapped;
+    if (error.status) throw error;
+    throw new Error(requestErrorMessage(path, method));
   } finally {
     clearTimeout(timeoutId);
     externalSignal?.removeEventListener("abort", abortExternally);
@@ -429,11 +419,11 @@ export async function reconcileAdditionalPayout(id, initData) {
   return members;
 }
 
-function clearPayoutAccess(message) {
+function clearAdminAccess(message) {
   state.initData = "";
   state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
-  state.adminRole = null;
+  disableAdminControls();
   ++state.usersRequestId;
   ++state.payoutsRequestId;
   payoutsRefreshPromise = null;
@@ -739,7 +729,7 @@ export async function startAdminEvents(retryTokenRefresh = false) {
     } catch (error) {
       if (!isCurrentAttempt()) return null;
       if (error?.status === 401 || error?.status === 403) {
-        clearPayoutAccess(error.message);
+        clearAdminAccess(error.message);
         return null;
       }
       stopAdminEvents({ resetRecovery: false });
@@ -817,7 +807,9 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
 }
 
 async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) {
-  if (!canUseApi() || !state.selectedPayoutId || markPaidInFlight) return;
+  if (!canUseApi() || !state.selectedPayoutId || markPaidInFlight ||
+      state.loading.recipients || state.recipientsLoadError) return;
+  const initData = state.initData;
   const currentPayout = state.selectedPayoutDetail?.payout;
   if (
     Number(state.selectedPayoutId) !== Number(expectedPayoutId) ||
@@ -872,7 +864,31 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
     }
     await schedulePayoutsRefresh({ silent: true });
   } catch (error) {
-    const message = error?.message || "Ошибка сервера";
+    if (state.initData !== initData) return;
+    if (isUnconfirmedWrite(error)) {
+      const message = "Сервер не подтвердил отметку оплаты. Сверьте статус получателя и уже выполненный перевод. Не переводите повторно.";
+      if (isSelectedPayout()) {
+        state.recipientRefreshRequired[id] = true;
+        state.recipientOperationError[id] = message;
+        state.expandedRecipients.add(id);
+        const refreshed = await refreshSelectedPayout({ silent: true });
+        if (state.initData !== initData || !isSelectedPayout()) return;
+        const paid = refreshed && state.recipients.some((item) =>
+          Number(item.id) === id && item.status === "paid");
+        if (paid) {
+          delete state.recipientOperationError[id];
+          setToastAndRender("Статус обновлён. Получатель отмечен выплаченным.");
+        } else {
+          setErrorAndRender(message);
+        }
+      } else {
+        setToast(`Не удалось подтвердить отметку оплаты в выплате #${payoutId}. ${message}`, "warning");
+        renderApp();
+      }
+      void schedulePayoutsRefresh({ silent: true });
+      return;
+    }
+    const message = error.message;
     if (error?.status === 409) {
       const payoutClosed = ["payout_closed", "payout_cancelled"].includes(error?.conflictType);
       if (isSelectedPayout() && payoutClosed) {
