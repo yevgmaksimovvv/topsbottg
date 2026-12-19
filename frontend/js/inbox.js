@@ -17,6 +17,11 @@ const inbox = {
   listLoading: false,
   listError: "",
   listController: null,
+  listDepth: 1,
+  listRetry: null,
+  listAnchor: null,
+  listRefreshTimer: null,
+  listRefreshPending: false,
   summaryController: null,
   summaryRequest: 0,
   historyController: null,
@@ -88,6 +93,9 @@ const statusText = {
   unconfirmed: "Результат неизвестен",
 };
 const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
+// A fixed window batches a live burst without waiting for the stream to go quiet.
+const LIST_REFRESH_MS = 100;
+const CONVERSATION_PAGE_SIZE = 50;
 const MAX_ATTACHMENT_BYTES = 20_000_000;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
@@ -269,6 +277,8 @@ function renderGroups() {
 function renderConversations() {
   const list = el("inbox-conversations");
   if (!list) return;
+  const focusedId = document.activeElement?.dataset.inboxConversation;
+  const anchor = rememberListPosition();
   list.innerHTML = inbox.conversations.map((item) => {
     const user = item.user || {};
     const last = item.last_message;
@@ -283,48 +293,152 @@ function renderConversations() {
       (unread ? '<span class="inbox-count" aria-label="Непрочитанных: ' + unread + '">' + (unread > 99 ? "99+" : unread) + '</span>' : "") +
       '</span></button>';
   }).join("");
+  restoreListPosition(anchor);
+  if (focusedId) {
+    const row = list.querySelector('[data-inbox-conversation="' + focusedId + '"]');
+    const viewport = list.getBoundingClientRect();
+    const bounds = row?.getBoundingClientRect();
+    // Transfer to the list itself when retaining focus would leave Enter acting on a hidden row.
+    const target = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : list;
+    target.focus({ preventScroll: true });
+  }
+}
+
+function rememberListPosition() {
+  const list = el("inbox-conversations");
+  if (el("inbox-list-screen").hidden) return inbox.listAnchor;
+  const top = list.getBoundingClientRect().top;
+  const row = list.scrollTop > 0
+    ? [...list.children].find((item) => item.getBoundingClientRect().bottom > top)
+    : null;
+  inbox.listAnchor = {
+    id: row?.dataset.inboxConversation,
+    offset: row ? row.getBoundingClientRect().top - top : 0,
+    scrollTop: list.scrollTop,
+  };
+  return inbox.listAnchor;
+}
+
+function restoreListPosition(anchor) {
+  if (!anchor || el("inbox-list-screen").hidden) return;
+  const list = el("inbox-conversations");
+  const row = list.querySelector('[data-inbox-conversation="' + anchor.id + '"]');
+  list.scrollTop = row
+    ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset
+    : anchor.scrollTop;
+}
+
+function paintListStatus() {
   const more = el("inbox-more");
   more?.classList.toggle("hidden", !inbox.nextCursor);
   if (more) more.disabled = inbox.listLoading;
   el("inbox-list-retry")?.classList.toggle("hidden", !inbox.listError);
   status("inbox-list-status", inbox.listLoading
-    ? "Загружаем диалоги…"
+    ? (inbox.conversations.length ? "" : "Загружаем диалоги…")
     : inbox.listError || (inbox.conversations.length ? "" : "Диалогов пока нет."));
 }
 
-async function loadConversations(reset = false) {
-  if (!inbox.client || (inbox.listLoading && !reset)) return;
-  const generation = ++inbox.listRequest;
+function clearListRefresh() {
+  clearTimeout(inbox.listRefreshTimer);
+  inbox.listRefreshTimer = null;
+  inbox.listRefreshPending = false;
+}
+
+function scheduleListRefresh() {
+  inbox.listRefreshPending = true;
+  if (inbox.listLoading || inbox.listRefreshTimer !== null) return;
+  inbox.listRefreshTimer = window.setTimeout(() => {
+    inbox.listRefreshTimer = null;
+    if (inbox.listRefreshPending && (!el("inbox-list-screen")?.hidden || inbox.current)) {
+      void loadConversations();
+    }
+  }, LIST_REFRESH_MS);
+}
+
+function cancelListRequest() {
+  ++inbox.listRequest;
   inbox.listController?.abort();
+  inbox.listController = null;
+  inbox.listLoading = false;
+  clearTimeout(inbox.searchTimer);
+  clearListRefresh();
+}
+
+function resetList({ debounce = false } = {}) {
+  cancelListRequest();
+  inbox.conversations = [];
+  inbox.nextCursor = null;
+  inbox.listDepth = 1;
+  inbox.listError = "";
+  inbox.listRetry = null;
+  inbox.listAnchor = null;
+  el("inbox-conversations").replaceChildren();
+  if (debounce) {
+    inbox.listLoading = true;
+    paintListStatus();
+    inbox.searchTimer = window.setTimeout(() => {
+      inbox.listLoading = false;
+      void loadConversations();
+    }, SEARCH_DEBOUNCE_MS);
+  } else {
+    void loadConversations();
+  }
+}
+
+async function loadConversations(mode = "refresh", depth = inbox.listDepth + Number(mode === "more")) {
+  if (!inbox.client || !isOpen() || inbox.listLoading || (mode === "more" && !inbox.nextCursor)) return;
+  const generation = ++inbox.listRequest;
+  const client = inbox.client;
   const controller = new AbortController();
   inbox.listController = controller;
-  const client = inbox.client;
-  const query = inbox.query;
-  const group = inbox.group;
-  const cursor = reset ? null : inbox.nextCursor;
-  if (reset) {
-    inbox.conversations = [];
-    inbox.nextCursor = null;
-  }
+  const options = { query: inbox.query, study_group_id: inbox.group, limit: CONVERSATION_PAGE_SIZE,
+    signal: controller.signal };
+  const isCurrent = () => generation === inbox.listRequest && client === inbox.client &&
+    !controller.signal.aborted && isOpen();
+
+  if (mode === "refresh") clearListRefresh();
   inbox.listLoading = true;
   inbox.listError = "";
-  renderConversations();
+  paintListStatus();
   try {
-    const response = await client.conversations({ query, study_group_id: group, cursor, limit: 50, signal: controller.signal });
-    if (generation !== inbox.listRequest || controller.signal.aborted || client !== inbox.client || !isOpen()) return;
-    const byId = new Map((reset ? [] : inbox.conversations).map((item) => [item.id, item]));
-    for (const item of response.items || []) byId.set(item.id, item);
+    const append = mode === "more";
+    let restarted = false;
+    let cursor = append ? inbox.nextCursor : null;
+    let pagesLeft = append ? 1 : depth;
+    let byId = new Map((append ? inbox.conversations : []).map((item) => [item.id, item]));
+    do {
+      try {
+        const response = await client.conversations({ ...options, cursor });
+        if (!isCurrent()) return;
+        for (const item of response.items || []) byId.set(item.id, item);
+        cursor = response.next_cursor ?? null;
+        pagesLeft = cursor ? pagesLeft - 1 : 0;
+      } catch (error) {
+        if (!isCurrent() || restarted || !cursor ||
+            error?.status !== 422 || error.message !== "invalid cursor") throw error;
+        // An expired cursor cannot be combined with rows from a new snapshot.
+        restarted = true;
+        mode = "refresh";
+        cursor = null;
+        pagesLeft = depth;
+        byId = new Map();
+      }
+    } while (pagesLeft > 0);
     inbox.conversations = [...byId.values()];
-    inbox.nextCursor = response.next_cursor ?? null;
+    inbox.nextCursor = cursor;
+    inbox.listDepth = depth;
+    renderConversations();
   } catch (error) {
-    if (generation === inbox.listRequest && client === inbox.client && !isAbort(error)) {
-      if (!handleRequestError(error)) inbox.listError = error?.message || "Не удалось загрузить диалоги.";
+    if (isCurrent() && !isAbort(error) && !handleRequestError(error)) {
+      inbox.listError = error?.message || "Не удалось загрузить диалоги.";
+      inbox.listRetry = { mode, depth };
     }
   } finally {
-    if (inbox.listController === controller) inbox.listController = null;
-    if (generation === inbox.listRequest && client === inbox.client) {
+    if (isCurrent()) {
+      inbox.listController = null;
       inbox.listLoading = false;
-      renderConversations();
+      paintListStatus();
+      if (inbox.listRefreshPending) scheduleListRefresh();
     }
   }
 }
@@ -390,8 +504,8 @@ async function loadNewUsers(reset = false) {
 }
 
 function showNewDialog() {
-  ++inbox.listRequest;
-  inbox.listController?.abort();
+  rememberListPosition();
+  cancelListRequest();
   inbox.newQuery = "";
   inbox.newGroup = "";
   inbox.newUsers = [];
@@ -410,7 +524,7 @@ function showNewDialog() {
   el("inbox-new-search").focus();
 }
 
-function showList() {
+function showList({ reset = false } = {}) {
   leaveCampaignScreens();
   clearDocumentDownloads();
   ++inbox.historyRequest;
@@ -426,14 +540,18 @@ function showList() {
   inbox.messages = [];
   inbox.seenIncoming.clear();
   inbox.replyTo = null;
+  const anchor = inbox.listAnchor;
   el("inbox-list-screen").hidden = false;
+  restoreListPosition(anchor);
   el("inbox-history-screen").hidden = true;
   el("inbox-new-screen").hidden = true;
   el("inbox-new").hidden = false;
   el("inbox-back").hidden = true;
   el("inbox-title").textContent = "Сообщения";
   el("inbox-search")?.focus();
-  void loadConversations(true);
+  if (reset) resetList();
+  else if (inbox.listLoading) scheduleListRefresh();
+  else void loadConversations();
   void loadSummary();
 }
 
@@ -997,6 +1115,7 @@ function reconcileFocusedHistory() {
 }
 
 async function openConversation(conversation) {
+  rememberListPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
   clearTimeout(inbox.newSearchTimer);
@@ -1290,7 +1409,7 @@ function openInbox() {
   back?.onClick?.(inbox.backHandler);
   back?.show?.();
   renderGroups();
-  showList();
+  showList({ reset: true });
 }
 
 function navigateBack() {
@@ -1308,13 +1427,12 @@ function closeInbox() {
 
 function cleanup() {
   leaveCampaignScreens();
-  ++inbox.listRequest;
+  cancelListRequest();
   ++inbox.historyRequest;
   ++inbox.summaryRequest;
   ++inbox.openRequest;
   cancelRequests();
   inbox.openingUser = false;
-  clearTimeout(inbox.searchTimer);
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
   if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
@@ -1410,19 +1528,30 @@ export function bindInbox() {
   dialog()?.addEventListener("close", cleanup);
   el("inbox-search")?.addEventListener("input", (event) => {
     inbox.query = event.target.value;
-    ++inbox.listRequest;
-    clearTimeout(inbox.searchTimer);
-    inbox.searchTimer = window.setTimeout(() => void loadConversations(true), SEARCH_DEBOUNCE_MS);
+    resetList({ debounce: true });
   });
   el("inbox-group")?.addEventListener("change", (event) => {
     inbox.group = event.target.value;
-    ++inbox.listRequest;
-    clearTimeout(inbox.searchTimer);
-    void loadConversations(true);
+    resetList();
   });
-  el("inbox-more")?.addEventListener("click", () => void loadConversations());
-  el("inbox-list-retry")?.addEventListener("click", () => void loadConversations(true));
+  el("inbox-more")?.addEventListener("click", () => void loadConversations("more"));
+  el("inbox-list-retry")?.addEventListener("click", () => {
+    if (inbox.listRetry) void loadConversations(inbox.listRetry.mode, inbox.listRetry.depth);
+  });
   el("inbox-older")?.addEventListener("click", () => void loadMessages({ older: true }));
+  el("inbox-conversations")?.addEventListener("keydown", (event) => {
+    const list = event.currentTarget;
+    if (event.target !== list || event.key !== "Tab" || event.shiftKey) return;
+    const viewport = list.getBoundingClientRect();
+    const row = [...list.children].find((item) => {
+      const bounds = item.getBoundingClientRect();
+      return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
+    });
+    if (row) {
+      event.preventDefault();
+      row.focus({ preventScroll: true });
+    }
+  });
   el("inbox-conversations")?.addEventListener("click", (event) => {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;
@@ -1540,7 +1669,7 @@ export function refreshInboxFromEvent(conversationId = null, { reconnect = false
     refreshCampaignsFromEvent();
     return;
   }
-  if (!el("inbox-list-screen")?.hidden || inbox.current) void loadConversations(true);
+  if (!el("inbox-list-screen")?.hidden || inbox.current) scheduleListRefresh();
   if (el("inbox-list-screen")?.hidden && inbox.current &&
       (reconnect || conversationId == null || Number(inbox.current.id) === Number(conversationId))) {
     void loadMessages({ refresh: true });
