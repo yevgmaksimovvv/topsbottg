@@ -11,8 +11,9 @@ from test_payout_additional import FakeTelegram, make_payout
 
 import topsbottg.services as services
 from topsbottg.api import create_app
-from topsbottg.models import Base, Payout, PayoutReadyNotification
+from topsbottg.models import Base, Payout, PayoutReadyNotification, User
 from topsbottg.services import (
+    add_recipients,
     claim_pending_recipients,
     claim_ready_notifications,
     finalize_payout_after_worker,
@@ -304,3 +305,50 @@ async def test_ready_delivery_serializes_with_additional(pg_payouts, settings, m
             assert old is None
         else:
             assert old.delivered_at is not None
+
+
+@pytest.mark.parametrize("operation", ["add_recipient", "revoke_registration"])
+async def test_initial_send_rechecks_after_concurrent_edit(pg_payouts, settings, admin_headers, operation):
+    first, second, wait_locked = pg_payouts
+    payout, users, old = await make_payout(first, "draft", ("pending",))
+    path = f"/api/admin/payouts/{payout.id}"
+    a, b, c = [user.id for user in users[:3]]
+    selection = {"user_ids": [b]}
+    async with api_client(settings, second, admin_headers) as client:
+        preview = await client.post(path + "/send-preview", json=selection)
+        assert preview.status_code == 200
+        assert [row["user_id"] for row in preview.json()["recipients"]] == [a, b]
+        confirmed = selection | {"confirmed_user_ids": [a, b]}
+        async with asyncio.TaskGroup() as tasks, first() as editor:
+            if operation == "add_recipient":
+                await add_recipients(editor, await editor.get(Payout, payout.id), [c])
+                conflict = "payout_recipient_set_changed"
+            else:
+                (await editor.get(User, a)).registration_completed_at = None
+                await editor.flush()
+                conflict = "payout_recipients_unregistered"
+            launch = tasks.create_task(client.post(path + "/send-selected", json=confirmed))
+            await wait_locked()
+            await editor.commit()
+        assert launch.result().status_code == 409
+        detail = launch.result().json()["detail"]
+        assert detail["code"] == conflict
+        expected = [a, b, c] if operation == "add_recipient" else [a, b]
+        assert [row["user_id"] for row in detail["preview"]["recipients"]] == expected
+
+        async with second() as session:
+            assert not await claim_pending_recipients(session, limit=20)
+            rows = await get_payout_recipients(session, payout.id)
+            assert [row.user_id for row in rows] == ([a, c] if operation == "add_recipient" else [a])
+            assert rows[0].id == old[0].id and rows[0].status == "pending"
+            if operation == "revoke_registration":
+                (await session.get(User, a)).registration_completed_at = users[0].registration_completed_at
+                await session.commit()
+
+        confirmed["confirmed_user_ids"] = expected
+        sent = await client.post(path + "/send-selected", json=confirmed)
+        assert sent.status_code == 200
+        assert (await client.post(path + "/send-selected", json=confirmed)).status_code == 400
+        async with second() as session:
+            claimed = await claim_pending_recipients(session, limit=20)
+            assert sorted(row.user_id for row in claimed) == expected

@@ -35,7 +35,10 @@ function barrier() {
   };
 }
 
-async function withApp(theme, scenario, { layout = false } = {}) {
+async function withApp(theme, scenario, { layout = false, initial = false } = {}) {
+  const frontendRoot = initial && process.env.BROWSER_INITIAL_BASELINE_ROOT
+    ? resolve(process.env.BROWSER_INITIAL_BASELINE_ROOT)
+    : root;
   const fixtures = new Map([
     [71, {
       payout: payout(71, "partially_failed"),
@@ -51,10 +54,11 @@ async function withApp(theme, scenario, { layout = false } = {}) {
     });
     fixtures.set(73, { payout: payout(73, "draft"), recipients: [] });
   }
+  if (initial) fixtures.set(74, { payout: payout(74, "draft"), recipients: [recipient(1, "pending")] });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
-    const file = resolve(root, url.pathname.replace(/^\/miniapp\/?/, "") || "index.html");
-    if (!file.startsWith(root + sep)) return res.writeHead(403).end();
+    const file = resolve(frontendRoot, url.pathname.replace(/^\/miniapp\/?/, "") || "index.html");
+    if (!file.startsWith(frontendRoot + sep)) return res.writeHead(403).end();
     try {
       const body = await readFile(file);
       res.writeHead(200, { "Content-Type": mime[extname(file)] || "application/octet-stream" }).end(body);
@@ -78,6 +82,8 @@ async function withApp(theme, scenario, { layout = false } = {}) {
     const paid = [];
     let nextSend;
     let nextDetail;
+    let nextInitialSend;
+    let nextInitialPreview;
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript(({ colorScheme, layout }) => {
       window.Telegram = {
@@ -143,6 +149,40 @@ async function withApp(theme, scenario, { layout = false } = {}) {
         nextDetail = undefined;
         return override ? override(route, fixture) : json(fixture);
       }
+      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected"].includes(match[2])) {
+        const { user_ids: ids, confirmed_user_ids: confirmed } = route.request().postDataJSON();
+        const buildPreview = () => {
+          const saved = new Set(fixture.recipients.map((row) => row.user_id));
+          const recipients = [...new Set([...saved, ...ids])].sort((a, b) => a - b).map((uid) => ({
+            user_id: uid,
+            full_name: uid === 1 ? `Участник 1 ${"длинная фамилия ".repeat(4).trim()}` : user(uid).full_name,
+            registered: true,
+            saved: saved.has(uid),
+          }));
+          return { recipient_count: recipients.length, recipients };
+        };
+        if (match[2] === "/send-preview") {
+          const preview = buildPreview();
+          const override = nextInitialPreview;
+          nextInitialPreview = undefined;
+          if (override) await override();
+          return json(preview);
+        }
+        sent.push({ id, ids, confirmed });
+        if (nextInitialSend) {
+          const override = nextInitialSend;
+          nextInitialSend = undefined;
+          await override(fixture);
+        }
+        const preview = buildPreview();
+        const resolved = preview.recipients.map((row) => row.user_id);
+        if (JSON.stringify(confirmed) !== JSON.stringify(resolved)) {
+          return json({ detail: { code: "payout_recipient_set_changed", preview } }, 409);
+        }
+        fixture.recipients = resolved.map((uid) => recipient(uid, "pending"));
+        fixture.payout = payout(id, "sending");
+        return json(fixture);
+      }
       if (fixture && method === "POST" && match[2] === "/send-additional") {
         const { user_ids: ids } = route.request().postDataJSON();
         sent.push({ id, ids });
@@ -186,6 +226,8 @@ async function withApp(theme, scenario, { layout = false } = {}) {
       page, tab, choose, emit, fixtures, sent, paid,
       sendOverride: (override) => { nextSend = override; },
       detailOverride: (override) => { nextDetail = override; },
+      initialSendOverride: (override) => { nextInitialSend = override; },
+      initialPreviewOverride: (override) => { nextInitialPreview = override; },
     });
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
@@ -628,5 +670,162 @@ for (const status of [401, 403]) {
       assert.equal(await page.locator('.payout-row').count(), 0);
       assert.equal(await page.evaluate(() => window.testEvents.readyState), 2);
     });
+  });
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`initial payout confirmation lists saved and selected users (${theme})`, async () => {
+    await withApp(theme, async ({ page, choose, sent, initialSendOverride }) => {
+      await choose(74);
+      const dialog = page.locator("#confirm-dialog");
+      const summary = page.locator("#dialog-content");
+      const list = page.getByRole("list", { name: "Получатели рассылки" });
+      const baseline = Boolean(process.env.BROWSER_INITIAL_BASELINE_ROOT);
+      const evidence = process.env.BROWSER_EVIDENCE_DIR;
+      if (evidence) await mkdir(evidence, { recursive: true });
+      if (!baseline) {
+        const clear = page.getByRole("button", { name: "Снять выбор", exact: true });
+        assert.equal(await page.locator("#selected-count").innerText(), "1 получатель");
+        assert.equal(await clear.isDisabled(), true);
+        assert.equal(await checkbox(page, 1).isChecked(), true);
+        assert.equal(await checkbox(page, 1).isDisabled(), true);
+        assert.equal(await page.locator('[data-user-row="1"]').getByText("В черновике").isVisible(), true);
+        await sendButton(page).click();
+        await dialog.waitFor();
+        assert.match(await summary.innerText(), /Получателей: 1/);
+        assert.equal(await confirm(page).innerText(), "Разослать 1 пользователю");
+        assert.match(await list.innerText(), /#1 · в черновике/);
+        if (evidence) await page.screenshot({ path: resolve(evidence, `97-saved-only-${theme}-320.png`) });
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "hidden" });
+      }
+      await checkbox(page, 2).check();
+      if (!baseline) {
+        assert.equal(await page.locator("#selected-count").innerText(), "2 получателя");
+        assert.equal(await page.getByRole("button", { name: "Снять выбор", exact: true }).isEnabled(), true);
+      }
+      await sendButton(page).click();
+      await dialog.waitFor();
+      assert.match(await summary.innerText(), baseline ? /Получателей: 1/ : /Получателей: 2/);
+      if (!baseline) {
+        assert.match(await list.innerText(), /Участник 1 .*#1 · в черновике/);
+        assert.match(await list.innerText(), /Участник 2 · #2/);
+      }
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 740 });
+        assert.ok(await dialog.evaluate((node) =>
+          node.scrollWidth <= node.clientWidth &&
+          node.getBoundingClientRect().right <= window.innerWidth));
+        if (evidence) await page.screenshot({
+          path: resolve(evidence, `97-${baseline ? "before" : "after"}-${theme}-${width}.png`),
+        });
+      }
+      if (baseline) return;
+      assert.deepEqual(sent, []);
+      initialSendOverride((fixture) => fixture.recipients.push(recipient(3, "pending")));
+      await confirm(page).click();
+      await page.getByText("Состав изменился. Проверьте обновлённый список.").waitFor();
+      assert.match(await summary.innerText(), /Получателей: 3/);
+      assert.match(await list.innerText(), /Участник 3 · #3 · в черновике/);
+      assert.deepEqual(sent, [{ id: 74, ids: [2], confirmed: [1, 2] }]);
+      await confirm(page).click();
+      await dialog.waitFor({ state: "hidden" });
+      assert.deepEqual(sent, [
+        { id: 74, ids: [2], confirmed: [1, 2] },
+        { id: 74, ids: [2], confirmed: [1, 2, 3] },
+      ]);
+    }, { initial: true, layout: true });
+  });
+}
+
+test("a new selection can request a preview while its previous preview is waiting", async () => {
+  await withApp("light", async ({ page, choose, initialPreviewOverride }) => {
+    await choose(74);
+    await checkbox(page, 2).check();
+    const waiting = barrier();
+    initialPreviewOverride(waiting.hold);
+    await sendButton(page).click();
+    await waiting.entered;
+    try {
+      assert.equal(await sendButton(page).isDisabled(), true);
+      assert.equal(await sendButton(page).getAttribute("aria-busy"), "true");
+      assert.equal(await sendButton(page).innerText(), "Сверяем…");
+      const evidence = process.env.BROWSER_EVIDENCE_DIR;
+      if (evidence) {
+        await mkdir(evidence, { recursive: true });
+        await page.screenshot({ path: resolve(evidence, "97-preview-loading-light-320.png") });
+      }
+
+      await checkbox(page, 3).check();
+      assert.equal(await sendButton(page).isEnabled(), true);
+      await sendButton(page).click();
+      await page.locator("#confirm-dialog").waitFor();
+      assert.match(await page.locator("#dialog-content").innerText(), /Получателей: 3/);
+      assert.match(await page.locator("#dialog-recipients").innerText(), /Участник 3 · #3/);
+      await page.keyboard.press("Escape");
+      assert.equal(await sendButton(page).evaluate((element) => document.activeElement === element), true);
+    } finally {
+      waiting.release();
+    }
+  }, { initial: true, layout: true });
+});
+
+test("SSE refresh during initial send still shows the updated confirmation from 409", async () => {
+  await withApp("light", async ({ page, choose, emit, fixtures, initialSendOverride, sent }) => {
+    await choose(74);
+    await checkbox(page, 2).check();
+    await sendButton(page).click();
+    const waiting = barrier();
+    initialSendOverride(waiting.hold);
+    await confirm(page).click();
+    await waiting.entered;
+    try {
+      fixtures.get(74).recipients.push(recipient(3, "pending"));
+      await emit(74);
+      await page.locator('[data-recipient-row="103"]').waitFor({ state: "attached" });
+    } finally {
+      waiting.release();
+    }
+    await page.getByText("Состав изменился. Проверьте обновлённый список.").waitFor();
+    assert.match(await page.locator("#dialog-content").innerText(), /Получателей: 3/);
+    assert.deepEqual(sent, [{ id: 74, ids: [2], confirmed: [1, 2] }]);
+    await confirm(page).click();
+    await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
+    assert.deepEqual(sent.at(-1), { id: 74, ids: [2], confirmed: [1, 2, 3] });
+  }, { initial: true, layout: true });
+});
+
+for (const stage of ["preview", "send"]) {
+  test(`late initial payout ${stage} cannot reopen the previous payout after navigation`, async () => {
+    await withApp("light", async ({
+      page, choose, fixtures, initialPreviewOverride, initialSendOverride,
+    }) => {
+      await choose(74);
+      await checkbox(page, 2).check();
+      const waiting = barrier();
+      if (stage === "preview") initialPreviewOverride(waiting.hold);
+      else initialSendOverride(waiting.hold);
+      await sendButton(page).click();
+      if (stage === "send") await confirm(page).click();
+      await waiting.entered;
+      const response = page.waitForResponse((response) =>
+        response.url().endsWith(`/74/${stage === "preview" ? "send-preview" : "send-selected"}`)
+      );
+      try {
+        if (stage === "send") {
+          fixtures.get(74).recipients.push(recipient(3, "pending"));
+          await page.keyboard.press("Escape");
+        }
+        await choose(73);
+      } finally {
+        waiting.release();
+      }
+      assert.equal((await response).status(), stage === "preview" ? 200 : 409);
+      await checkbox(page, 4).check();
+      await sendButton(page).click();
+      await page.locator("#confirm-dialog").waitFor();
+      assert.match(await page.locator("#dialog-content").innerText(), /Выплата: #73/);
+      assert.match(await page.locator("#dialog-recipients").innerText(), /Участник 4 · #4/);
+    }, { initial: true, layout: true });
   });
 }

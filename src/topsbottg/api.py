@@ -52,6 +52,9 @@ from topsbottg.schemas import (
     PaymentProfileRevealOut,
     PayoutCreate,
     PayoutOut,
+    PayoutSendPreviewIn,
+    PayoutSendPreviewOut,
+    PayoutSendSelectedIn,
     PayoutUpdate,
     RecipientOut,
     ReplyOut,
@@ -65,6 +68,7 @@ from topsbottg.services import (
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
+    PayoutRecipientSetConflict,
     SnapshotVersionConflict,
     add_recipients,
     cancel_payout,
@@ -88,10 +92,10 @@ from topsbottg.services import (
     mark_paid,
     payout_send_lock,
     payout_workflow_state,
+    preview_payout_send,
     retry_failed_recipient,
     send_additional_payout,
     send_selected_payout,
-    set_payout_sending,
     update_payout,
 )
 from topsbottg.worker import worker_heartbeat_status
@@ -1125,40 +1129,31 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         payout_id: int,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
-    ) -> PayoutOut:
-        telegram_id = await _require_admin(x_telegram_init_data, settings, session)
-        log_event(
-            logger,
-            "INFO",
-            "payout_send_requested",
-            "Админ запросил отправку выплаты",
-            actor_telegram_id=telegram_id,
-            payout_id=payout_id,
-        )
+    ) -> None:
+        await _require_admin(x_telegram_init_data, settings, session)
+        if await get_payout(session, payout_id) is None:
+            raise HTTPException(status_code=404, detail="payout not found")
+        raise HTTPException(status_code=409, detail="Откройте актуальную версию приложения и подтвердите получателей.")
+
+    @app.post("/api/admin/payouts/{payout_id}/send-preview")
+    async def admin_preview_payout_send(
+        payout_id: int,
+        payload: PayoutSendPreviewIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> PayoutSendPreviewOut:
+        await _require_admin(x_telegram_init_data, settings, session)
         payout = await get_payout(session, payout_id)
         if payout is None:
             raise HTTPException(status_code=404, detail="payout not found")
-        try:
-            payout = await set_payout_sending(session, payout, actor_telegram_id=telegram_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await session.commit()
-        await session.refresh(payout)
-        log_event(
-            logger,
-            "INFO",
-            "payout_send_completed",
-            "Выплата отправлена",
-            actor_telegram_id=telegram_id,
-            payout_id=payout.id,
-            result_status=payout.status,
-        )
-        return serialize_payout(payout, await get_payout_recipients(session, payout_id))
+        if payout.status != PayoutStatus.draft.value:
+            raise HTTPException(status_code=409, detail="payout can only be sent from draft")
+        return await preview_payout_send(session, payout_id, payload.user_ids)
 
     @app.post("/api/admin/payouts/{payout_id}/send-selected")
     async def admin_send_selected_payout(
         payout_id: int,
-        payload: AddRecipientsIn,
+        payload: PayoutSendSelectedIn,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -1174,16 +1169,22 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             recipients_count=len(payload.user_ids),
         )
         # Idempotency-Key сейчас не дедуплицирует повторные запросы отправки.
-        payout = await get_payout(session, payout_id)
-        if payout is None:
+        if not 1 <= payout_id <= 2**31 - 1:
             raise HTTPException(status_code=404, detail="payout not found")
         try:
-            payout, recipients = await send_selected_payout(
+            payout = await send_selected_payout(
                 session,
-                payout,
+                payout_id,
                 actor_telegram_id=telegram_id,
                 user_ids=payload.user_ids,
+                confirmed_user_ids=payload.confirmed_user_ids,
             )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="payout not found") from exc
+        except PayoutRecipientSetConflict as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": str(exc), "preview": exc.preview.model_dump()}
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.commit()

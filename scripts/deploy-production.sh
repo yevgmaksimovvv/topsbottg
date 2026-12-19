@@ -4,6 +4,7 @@ umask 077
 
 PROJECT_DIR="${PROJECT_DIR:-/home/deploy/apps/topsbottg}"
 DEPLOY_SHA="${1:-}"
+DEPLOY_MODE="${2:-}"
 COMPOSE_TIMEOUT_SECONDS="${COMPOSE_TIMEOUT_SECONDS:-240}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-180}"
 PROJECT_NAME=""
@@ -55,6 +56,8 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+[[ $# -le 2 && ( -z "$DEPLOY_MODE" || "$DEPLOY_MODE" == "--recover-blue-green" ) ]] \
+  || fail "Expected a release SHA and optional --recover-blue-green."
 [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Expected a full 40-character lowercase commit SHA."
 [[ -d "$PROJECT_DIR/.git" ]] || fail "Project directory is missing its .git repository: $PROJECT_DIR"
 cd "$PROJECT_DIR"
@@ -65,6 +68,11 @@ DEPLOY_PHASE="lock"
 exec 9>"$PROJECT_DIR/.deploy.lock"
 flock -n 9 || fail "Another production deployment is active; this attempt made no changes."
 DEPLOY_LOCKED=1
+mode_file="$PROJECT_DIR/.deploy/bluegreen.enabled"
+if [[ "$DEPLOY_MODE" == "--recover-blue-green" ]]; then
+  [[ -f "$mode_file" && ! -L "$mode_file" && "$(<"$mode_file")" == "enabled" ]] \
+    || fail "API recovery requires an existing Blue-Green deployment."
+fi
 if [[ -e "$FAILURE_LOG" || -L "$FAILURE_LOG" ]]; then
   rewrite_failure_journal 2>/dev/null || fail "Could not safely limit the existing failure journal."
 fi
@@ -194,16 +202,20 @@ write_marker() {
 }
 
 cleanup_mode=cleanup
-mode_file="$PROJECT_DIR/.deploy/bluegreen.enabled"
 if [[ -f "$mode_file" && ! -L "$mode_file" && "$(<"$mode_file")" == "enabled" ]]; then
   cleanup_mode=cleanup-split
   DEPLOY_PHASE="blue-green"
+  bluegreen_args=("$PROJECT_NAME" "$RELEASE_DIR")
+  if [[ "$DEPLOY_MODE" == "--recover-blue-green" ]]; then
+    DEPLOY_PHASE="blue-green-api-recovery"
+    bluegreen_args+=("$DEPLOY_MODE")
+  fi
   check_postgres_config
   check_latest_main
   write_marker .deploy-in-progress "$DEPLOY_SHA"
-  python3 -B "$RELEASE_DIR/scripts/deploy-bluegreen.py" "$PROJECT_NAME" "$RELEASE_DIR" \
+  python3 -B "$RELEASE_DIR/scripts/deploy-bluegreen.py" "${bluegreen_args[@]}" \
     || fail "Blue-green deployment failed. Check the serving slot and background services."
-elif [[ -e "$mode_file" || -L "$mode_file" || -e "$PROJECT_DIR/.deploy/bluegreen/current.conf" ]]; then
+elif [[ -n "$DEPLOY_MODE" || -e "$mode_file" || -L "$mode_file" || -e "$PROJECT_DIR/.deploy/bluegreen/current.conf" ]]; then
   fail "Ambiguous deployment mode. Confirm the active route before switching modes."
 else
   python3 "$STATE_DIR/deploy-state.py" legacy "$PROJECT_NAME" \

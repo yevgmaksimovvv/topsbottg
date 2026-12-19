@@ -14,7 +14,7 @@ from itertools import batched
 from string import Formatter
 from uuid import uuid4
 
-from sqlalchemy import delete, event, exists, func, or_, select, text, update
+from sqlalchemy import and_, delete, event, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +53,7 @@ from topsbottg.models import (
     StudyGroup,
     User,
 )
+from topsbottg.schemas import PayoutSendPreviewOut, PayoutSendPreviewRecipientOut
 from topsbottg.study_groups import normalize_study_group_code
 
 logger = logging.getLogger(__name__)
@@ -861,7 +862,7 @@ async def update_payout(session: AsyncSession, payout: Payout, *, actor_telegram
     return payout
 
 
-async def set_payout_sending(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
+async def _set_payout_sending(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
     _log_payout_action(
         "payout_action_requested",
         "Запрошен перевод выплаты в sending",
@@ -870,16 +871,6 @@ async def set_payout_sending(session: AsyncSession, payout: Payout, *, actor_tel
         actor_telegram_id=actor_telegram_id,
     )
     try:
-        locked_payout = await session.scalar(
-            select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
-        )
-        if (
-            locked_payout is None
-            or locked_payout.status != PayoutStatus.draft.value
-            or locked_payout.deleted_at is not None
-        ):
-            raise ValueError("payout can only be sent from draft")
-        payout = locked_payout
         payout.status = PayoutStatus.sending.value
         await session.flush()
         await log_audit(
@@ -979,54 +970,71 @@ async def complete_payout(session: AsyncSession, payout: Payout, *, actor_telegr
     return payout
 
 
+class PayoutRecipientSetConflict(ValueError):
+    def __init__(self, code: str, preview: PayoutSendPreviewOut):
+        super().__init__(code)
+        self.preview = preview
+
+
+async def preview_payout_send(
+    session: AsyncSession, payout_id: int, user_ids: Sequence[int]
+) -> PayoutSendPreviewOut:
+    saved = dict((await session.execute(
+        select(PayoutRecipient.user_id, PayoutRecipient.status).where(PayoutRecipient.payout_id == payout_id)
+    )).all())
+    pending = {uid for uid, status in saved.items() if status == RecipientStatus.pending.value}
+    send_ids = sorted(pending | (set(user_ids) - saved.keys()))
+    users = {}
+    for batch in batched(send_ids, 500):
+        rows = await session.execute(
+            select(User.id, User.full_name, and_(*_REGISTERED_USER_CONDITIONS)).where(User.id.in_(batch))
+        )
+        users.update({uid: (name, bool(registered)) for uid, name, registered in rows})
+    recipients = []
+    for user_id in send_ids:
+        full_name, registered = users.get(user_id, (None, False))
+        recipients.append(PayoutSendPreviewRecipientOut(
+            user_id=user_id, full_name=full_name, saved=user_id in pending, registered=registered
+        ))
+    return PayoutSendPreviewOut(recipient_count=len(recipients), recipients=recipients)
+
+
 async def send_selected_payout(
     session: AsyncSession,
-    payout: Payout,
+    payout_id: int,
     *,
     actor_telegram_id: int,
     user_ids: Sequence[int],
-) -> tuple[Payout, list[PayoutRecipient]]:
-    normalized_user_ids = list(dict.fromkeys(user_ids))
-    _log_payout_action(
-        "payout_action_requested",
-        "Запрошена отправка выплаты с выбранными получателями",
-        action="send_selected_payout",
-        payout_id=payout.id,
-        actor_telegram_id=actor_telegram_id,
-        recipients_count=len(normalized_user_ids),
+    confirmed_user_ids: Sequence[int] | None,
+) -> Payout:
+    confirmed = set(user_ids if confirmed_user_ids is None else confirmed_user_ids)
+    # Payment operations acquire User before Payout. SHARE protects registration without blocking FK key checks.
+    locked_ids: set[int] = set()
+    for batch in batched(sorted(confirmed), 500):
+        locked_ids.update(await session.scalars(
+            select(User.id).where(User.id.in_(batch)).order_by(User.id).with_for_update(read=True)
+        ))
+    payout = await session.scalar(
+        select(Payout).where(Payout.id == payout_id).with_for_update().execution_options(populate_existing=True)
     )
-    try:
-        if payout.status != PayoutStatus.draft.value:
-            raise ValueError("payout can only be sent from draft")
-        if normalized_user_ids:
-            await add_recipients(session, payout, normalized_user_ids)
-        recipients = await get_payout_recipients(session, payout.id)
-        if not recipients:
-            raise ValueError("Нельзя отправить пустую выплату.")
-        payout = await set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
-    except Exception as exc:
-        _log_payout_action(
-            "payout_action_failed",
-            "Не удалось отправить выплату с выбранными получателями",
-            action="send_selected_payout",
-            payout_id=payout.id,
-            actor_telegram_id=actor_telegram_id,
-            recipients_count=len(normalized_user_ids),
-            reason="validation_or_db_error",
-            error_type=type(exc).__name__,
-        )
-        raise
-    recipients = await get_payout_recipients(session, payout.id)
-    _log_payout_action(
-        "payout_action_completed",
-        "Выплата отправлена с выбранными получателями",
-        action="send_selected_payout",
-        payout_id=payout.id,
-        actor_telegram_id=actor_telegram_id,
-        result_status=payout.status,
-        result_count=len(recipients),
-    )
-    return payout, recipients
+    if payout is None or payout.deleted_at is not None:
+        raise LookupError("payout not found")
+    if payout.status != PayoutStatus.draft.value:
+        raise ValueError("payout can only be sent from draft")
+
+    preview = await preview_payout_send(session, payout_id, user_ids)
+    if confirmed != {recipient.user_id for recipient in preview.recipients}:
+        raise PayoutRecipientSetConflict("payout_recipient_set_changed", preview)
+    if not preview.recipients:
+        raise ValueError("Нельзя отправить пустую выплату.")
+    if any(not recipient.registered for recipient in preview.recipients):
+        raise PayoutRecipientSetConflict("payout_recipients_unregistered", preview)
+    if locked_ids != confirmed:
+        raise PayoutRecipientSetConflict("payout_recipient_set_changed", preview)
+    new_ids = [recipient.user_id for recipient in preview.recipients if not recipient.saved]
+    if new_ids:
+        await add_recipients(session, payout, new_ids)
+    return await _set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
 
 
 async def send_additional_payout(
