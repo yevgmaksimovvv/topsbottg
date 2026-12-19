@@ -263,6 +263,20 @@ def registry_record(path):
     return content[:-1]
 
 
+def registry_link_matches(record, expected, *, prefix=b""):
+    content = registry_record(record)
+    if content is None or not content.startswith(prefix):
+        return False
+    target = Path(os.fsdecode(content[len(prefix):]))
+    if not target.is_absolute():
+        # Git writes relative links from the directory containing each record.
+        try:
+            target = (record.parent / target).resolve(strict=True)
+        except FileNotFoundError:
+            return False
+    return target == expected
+
+
 def legacy_worktrees():
     # Older Git prints paths unquoted. A newline could introduce a counterfeit porcelain record.
     common_dir = git_path("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -331,8 +345,8 @@ def worktree_problem(path, attributes):
         or admin.is_symlink()
         or (legacy_admin is not None and admin != legacy_admin)
         or git_path(*git, "--path-format=absolute", "--git-common-dir") != common_dir
-        or registry_record(admin / "gitdir") != os.fsencode(path / ".git")
-        or registry_record(path / ".git") != b"gitdir: " + os.fsencode(admin)
+        or not registry_link_matches(admin / "gitdir", path / ".git")
+        or not registry_link_matches(path / ".git", admin, prefix=b"gitdir: ")
     ):
         return "The release worktree links do not match this repository."
     try:

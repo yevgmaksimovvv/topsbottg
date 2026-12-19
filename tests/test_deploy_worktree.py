@@ -77,6 +77,35 @@ def test_linked_worktree_verification(repo_and_release, git_env, condition, diag
         assert result.returncode == 0, result.stderr + result.stdout
 
 
+def test_relative_worktree_links_must_agree(repo_and_release, tmp_path):
+    project, release = repo_and_release
+    _git(project, "config", "worktree.useRelativePaths", "true")
+    _git(project, "worktree", "add", "--detach", str(release), release.name)
+    gitfile = release / ".git"
+    if Path(gitfile.read_text().removeprefix("gitdir: ").removesuffix("\n")).is_absolute():
+        pytest.skip("Git lacks relative worktree paths")
+    admin = Path(_git(release, "rev-parse", "--absolute-git-dir"))
+    backlink = admin / "gitdir"
+    assert not Path(backlink.read_text().removesuffix("\n")).is_absolute()
+    result = _check(project, release, os.environ)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+    other = tmp_path / "other" / release.name
+    _git(project, "worktree", "add", "--detach", str(other), release.name)
+    other_admin = Path(_git(other, "rev-parse", "--absolute-git-dir"))
+    forward_link = gitfile.read_text()
+    gitfile.write_text(f"gitdir: {os.path.relpath(other_admin, release)}\n")
+    result = _check(project, release, os.environ)
+    assert result.returncode == 1
+    assert "links do not match" in result.stderr
+
+    gitfile.write_text(forward_link)
+    backlink.write_text(os.path.relpath(other / ".git", admin) + "\n")
+    result = _check(project, release, os.environ)
+    assert result.returncode == 1
+    assert "ambiguous worktree list" in result.stderr
+
+
 def test_rejects_foreign_checkout_at_registered_path(repo_and_release, git_env, tmp_path):
     project, release = repo_and_release
     _git(project, "worktree", "add", "--detach", str(release), release.name)
