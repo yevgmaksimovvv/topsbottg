@@ -17,7 +17,7 @@ REVISION = "org.opencontainers.image.revision"
 SLOTS = ("web-blue", "web-green")
 BACKGROUND = ("polling", "worker")
 MOUNT = "/srv/top"
-WORKER_SHUTDOWN = 30
+WORKER_SHUTDOWN = 125
 DRAIN_LIMIT = WORKER_SHUTDOWN + 5
 
 
@@ -262,21 +262,26 @@ class Deployment:
             drain = {}
         require(drain.get("route", list(route)) == list(route), "Unknown gateway drain route.")
         confirmed = drain.get("confirmed")
-        if confirmed is None or not 0 <= confirmed <= now:
-            confirmed = now
         previous = set(drain.get("pids", ()))
-        if now < confirmed + WORKER_SHUTDOWN:
-            print("[deploy] Waiting for old Nginx workers before reusing the web slot.", flush=True)
+        require(self.live() == route, "Gateway route changed while draining workers.")
         deadline = now + DRAIN_LIMIT
+        waiting = False
+        # A confirmed snapshot can prove that the preceding generation has exited.
+        # With no usable snapshot, wait the whole graceful shutdown window.
+        if not previous or confirmed is None or not 0 <= confirmed <= now:
+            print("[deploy] Waiting for old Nginx workers before reusing the web slot.", flush=True)
+            waiting = True
+            time.sleep(max(0, now + WORKER_SHUTDOWN - time.monotonic()))
         while time.monotonic() < deadline:
-            require(self.live() == route, "Gateway route changed while draining workers.")
             workers = self.edge_workers()
-            if (time.monotonic() >= confirmed + WORKER_SHUTDOWN
-                and previous.isdisjoint(workers)
-                and all(args == "nginx: worker process" for args in workers.values())):
+            if previous.isdisjoint(workers) and all(args == "nginx: worker process" for args in workers.values()):
+                require(self.live() == route, "Gateway route changed while draining workers.")
                 require(self.edge_instance() == instance, "Gateway restarted while draining workers.")
                 return
-            time.sleep(0.3)
+            if not waiting:
+                print("[deploy] Waiting for old Nginx workers before reusing the web slot.", flush=True)
+                waiting = True
+            time.sleep(1)
         raise ReleaseError("Old Nginx workers did not drain. The web slot was preserved.")
 
     def test_candidate(self, previous):

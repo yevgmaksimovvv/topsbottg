@@ -38,6 +38,7 @@ let adminEventsDesired = false;
 let adminEventsWarningShown = false;
 const selectedRefreshPromises = new Map();
 let payoutsRefreshPromise = null;
+let payoutsRecoveryPromise = null;
 let markPaidInFlight = false;
 
 function isJsonResponse(response) {
@@ -271,8 +272,16 @@ async function loadStudyGroups() {
   }
 }
 
-async function loadPayouts({ silent = false, loadMore = false } = {}) {
+async function loadPayouts({ silent = false, loadMore = false, resetHistory = false } = {}) {
   if (!canUseApi()) return;
+  if (!resetHistory && payoutsRecoveryPromise) {
+    // Defer cursor pagination until recovery has installed the new first page.
+    const initData = state.initData;
+    await payoutsRecoveryPromise;
+    if (loadMore && initData === state.initData && state.payoutsHasMore)
+      return loadPayouts({ silent, loadMore });
+    return;
+  }
   const requestId = ++state.payoutsRequestId;
   const limit = state.payoutsPageSize;
   const beforeId = loadMore ? Number(state.payouts.at(-1)?.id) : null;
@@ -292,7 +301,7 @@ async function loadPayouts({ silent = false, loadMore = false } = {}) {
       state.payoutsHasMore = payouts.length === limit;
     } else {
       const ids = new Set(payouts.map((item) => Number(item.id)));
-      const keepOlder = payouts.length === limit && state.payouts.length > limit;
+      const keepOlder = !resetHistory && payouts.length === limit && state.payouts.length > limit;
       state.payouts = [...payouts, ...(keepOlder
         ? state.payouts.filter((item) => !ids.has(Number(item.id)) &&
           Number(item.id) < Number(payouts.at(-1)?.id)) : [])];
@@ -421,6 +430,8 @@ function clearPayoutAccess(message) {
   state.adminRole = null;
   ++state.usersRequestId;
   ++state.payoutsRequestId;
+  payoutsRefreshPromise = null;
+  payoutsRecoveryPromise = null;
   ++state.studyGroupsRequestId;
   state.users = [];
   state.usersHasMore = false;
@@ -516,12 +527,15 @@ export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
   return entry.promise;
 }
 
-export function schedulePayoutsRefresh({ silent = true } = {}) {
+export function schedulePayoutsRefresh({ silent = true, resetHistory = false } = {}) {
   if (!state.initData) return Promise.resolve();
-  if (!payoutsRefreshPromise) {
-    payoutsRefreshPromise = loadPayouts({ silent }).finally(() => {
-      payoutsRefreshPromise = null;
+  if (resetHistory || !payoutsRefreshPromise) {
+    const refresh = loadPayouts({ silent, resetHistory }).finally(() => {
+      if (payoutsRefreshPromise === refresh) payoutsRefreshPromise = null;
+      if (payoutsRecoveryPromise === refresh) payoutsRecoveryPromise = null;
     });
+    payoutsRefreshPromise = refresh;
+    if (resetHistory) payoutsRecoveryPromise = refresh;
   }
   return payoutsRefreshPromise;
 }
@@ -649,9 +663,7 @@ export async function startAdminEvents(retryTokenRefresh = false) {
         if (retryTokenRefresh) {
           // A slot switch or listener disconnect can drop notifications.
           void scheduleSelectedPayoutRefresh({ silent: true });
-          void (payoutsRefreshPromise || Promise.resolve()).then(
-            () => schedulePayoutsRefresh({ silent: true }),
-          );
+          void schedulePayoutsRefresh({ silent: true, resetHistory: true });
           void loadUsers({ reset: true, silent: true });
           void loadStudyGroups();
         }

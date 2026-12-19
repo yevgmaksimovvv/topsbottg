@@ -222,7 +222,11 @@ async function withBackend(run) {
         });
       }
       if (path === "/api/admin/study-groups") return json(route, db.groups);
-      if (path === "/api/admin/payouts") return json(route, db.payouts);
+      if (path === "/api/admin/payouts") {
+        const before = Number(url.searchParams.get("before_id") || Infinity);
+        const limit = Number(url.searchParams.get("limit") || 100);
+        return json(route, db.payouts.filter((item) => item.id < before).slice(0, limit));
+      }
       const payoutMatch = /^\/api\/admin\/payouts\/(\d+)$/.exec(path);
       if (payoutMatch) {
         const id = Number(payoutMatch[1]);
@@ -654,6 +658,52 @@ test("SSE reconnects after short failures and refetches current admin state", as
     });
     assert.equal(await page.evaluate(() => window.__sse.at(-1).readyState), 1);
     assert.equal(db.requests.filter((r) => r.path === "/api/admin/events-token").length, 3);
+    assert.deepEqual(errors, []);
+  });
+});
+
+
+test("SSE reconnect discards stale payout pages and supports loading older payouts again", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.payouts = Array.from({ length: 201 }, (_, index) => draftPayout(201 - index));
+    const { page, errors } = await createPage(123);
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="201"]').click();
+    const currentPayout = page.locator("#history-current-context");
+    await currentPayout.getByText("Текущая: #201").waitFor();
+    const loadMore = page.getByRole("button", { name: "Загрузить ещё выплаты" });
+    const removed = page.locator('.payout-row[data-payout-id="101"]');
+    await loadMore.click();
+    await removed.waitFor();
+
+    let releaseOlder;
+    let markOlderStarted;
+    const olderStarted = new Promise((resolve) => { markOlderStarted = resolve; });
+    const olderGate = new Promise((resolve) => { releaseOlder = resolve; });
+    await page.route(/\/api\/admin\/payouts\?.*before_id=2$/, async (route) => {
+      markOlderStarted();
+      await olderGate;
+      return route.fallback();
+    }, { times: 1 });
+    const loadOlder = page.evaluate(async () => {
+      const { loadPayouts } = await import("/miniapp/js/api.js");
+      await loadPayouts({ loadMore: true });
+    });
+    try {
+      await olderStarted;
+      db.payouts = db.payouts.filter((item) => item.id !== 101);
+      await page.waitForFunction(() => window.__sse?.length === 1);
+      await page.evaluate(() => window.__sse.at(-1).onerror());
+      await removed.waitFor({ state: "detached" });
+    } finally {
+      releaseOlder();
+    }
+    await loadOlder;
+    assert.equal(await page.locator(".payout-row").count(), 100);
+    await currentPayout.getByText("Текущая: #201").waitFor();
+    await loadMore.click();
+    await page.locator('.payout-row[data-payout-id="100"]').waitFor();
+    assert.equal(await removed.count(), 0);
     assert.deepEqual(errors, []);
   });
 });

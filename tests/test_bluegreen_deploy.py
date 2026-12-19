@@ -122,12 +122,23 @@ def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
     deployment.edge_workers = lambda: {"10": "nginx: worker process", "11": "nginx: worker process"}
     with pytest.raises(namespace["ReleaseError"], match="slot was preserved"):
         deployment.wait_reusable(route)
-    assert elapsed >= 165
+    assert elapsed == 130 + namespace["DRAIN_LIMIT"]
     deployment.edge_workers = lambda: {"11": "nginx: worker process is shutting down"}
     with pytest.raises(namespace["ReleaseError"], match="slot was preserved"):
         deployment.wait_reusable(route)
-    deployment.edge_workers = lambda: {"12": "nginx: worker process"}
+    started = elapsed
+    deployment.edge_workers = lambda: (
+        {"11": "nginx: worker process is shutting down"} if elapsed < started + 32 else
+        {"12": "nginx: worker process"}
+    )
     deployment.wait_reusable(route)
+    assert elapsed == started + 32
+    deployment.wait_reusable(route)
+    assert elapsed == started + 32
+
+    deployment.drain.unlink()
+    deployment.wait_reusable(route)
+    assert elapsed == started + 32 + namespace["WORKER_SHUTDOWN"]
 
 
 @pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
@@ -323,6 +334,8 @@ def test_switch(tmp_path):
             with upload.makefile("rb") as response:
                 assert response.readline() == b"HTTP/1.1 100 Continue\r\n"
                 assert response.readline() == b"\r\n"
+                upload.sendall(b"s")
+                body_started = time.monotonic()
                 retry_result = []
                 thread_retry = threading.Thread(target=lambda: retry_result.append(deploy(retry, success=False)))
                 thread_retry.start()
@@ -333,9 +346,11 @@ def test_switch(tmp_path):
                         time.sleep(.1)
                     assert draining.exists()
                     assert route() == good_route
+                    time.sleep(32)  # Exceed the previous worker shutdown timeout after rollback.
                     assert "worker process is shutting down" in compose("exec", "-T", "edge", "ps", "-o", "args")
                     assert compose("ps", "-q", "web-green") == old_container
-                    upload.sendall(b"slow")
+                    assert time.monotonic() - body_started < 55  # Nginx allows 60 seconds between body reads.
+                    upload.sendall(b"low")
                     assert response.readline().startswith(b"HTTP/1.1 200 ")
                     payload = response.read().split(b"\r\n\r\n", 1)[1]
                     assert json.loads(payload) == {"container": old_container[:12], "body": "slow"}
