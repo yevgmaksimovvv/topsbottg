@@ -44,6 +44,7 @@ import { parsePeriodInput } from "./utils.js";
 
 let lastFocusedElement = null;
 let goSelectionInFlight = false;
+let payoutPreviewInFlight = false;
 const periodComposing = new WeakSet();
 
 function bindPeriodInput(id, stateKey) {
@@ -115,6 +116,8 @@ function showConfirmation({
   title,
   content,
   warning = "",
+  recipients = null,
+  confirmDisabled = false,
   hideClose = false,
   confirmLabel,
   focusFallback = "",
@@ -125,12 +128,23 @@ function showConfirmation({
   lastFocusedElement = document.activeElement;
   dialog.querySelector("#dialog-title").textContent = title;
   dialog.querySelector("#dialog-content").textContent = content;
+  const recipientList = dialog.querySelector("#dialog-recipients");
+  recipientList.replaceChildren();
+  recipientList.classList.toggle("hidden", !recipients?.length);
+  for (const recipient of recipients || []) {
+    const row = document.createElement("li");
+    const name = recipient.full_name || "Пользователь";
+    const note = [recipient.saved ? "в черновике" : "", recipient.registered ? "" : "без регистрации"]
+      .filter(Boolean).join(", ");
+    row.textContent = `${name} · #${recipient.user_id}${note ? ` · ${note}` : ""}`;
+    recipientList.append(row);
+  }
   const warningNode = dialog.querySelector("#dialog-warning");
   warningNode.textContent = warning;
   warningNode.classList.toggle("hidden", !warning);
   const confirmButton = dialog.querySelector("#dialog-confirm");
   confirmButton.textContent = confirmLabel;
-  confirmButton.disabled = false;
+  confirmButton.disabled = confirmDisabled;
   const closeButton = dialog.querySelector(".dialog-close");
   if (closeButton) closeButton.classList.toggle("hidden", hideClose);
   dialog.querySelectorAll("[data-dialog-cancel]").forEach((button) => {
@@ -141,8 +155,11 @@ function showConfirmation({
     state.dialogBusy = true;
     confirmButton.disabled = true;
     try {
-      await onConfirm();
-      if (dialog.open) dialog.close("confirm");
+      const reopen = await onConfirm();
+      if (dialog.open) {
+        if (typeof reopen === "function") dialog.addEventListener("close", reopen, { once: true });
+        dialog.close("confirm");
+      }
     } finally {
       state.dialogBusy = false;
       confirmButton.disabled = false;
@@ -310,23 +327,66 @@ function bindEvents() {
           const additional = mode === "additional";
           const revision = state.payoutSelectionRevision;
           const recipientIds = [...state.selectedUsers];
-          const count = recipientIds.length;
-          showConfirmation({
-            title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
-            content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
-            hideClose: true,
-            confirmLabel: additional ? additionalSendConfirmLabel(count) : `Разослать ${count} пользователям`,
-            onConfirm: () => {
-              if (!canSendPayout() || payoutSendMode() !== mode || state.payoutSelectionRevision !== revision) {
-                if (canUseApi()) {
-                  setToast("Выплата или выбор изменились. Подтвердите отправку заново.", "warning");
-                  renderApp();
+          const initData = state.initData;
+          const view = state.activeMobileView;
+          const isCurrent = () => canSendPayout() && payoutSendMode() === mode &&
+            state.payoutSelectionRevision === revision && Number(state.selectedPayoutId) === Number(payout.id) &&
+            state.initData === initData && state.activeMobileView === view;
+          const present = (preview = null, changed = false) => {
+            if (!isCurrent()) return;
+            const count = preview?.recipient_count ?? recipientIds.length;
+            const blocked = preview?.recipients.some((recipient) => !recipient.registered);
+            const warning = blocked
+              ? "Проверьте регистрацию отмеченных получателей перед отправкой."
+              : !count
+                ? "Добавьте хотя бы одного получателя."
+                : changed
+                  ? "Состав изменился. Проверьте обновлённый список."
+                  : "";
+            showConfirmation({
+              title: additional ? "Подтвердить дорассылку" : "Подтвердить рассылку",
+              content: `Выплата: #${payout.id}\nПериод: ${payoutPeriodLabel(payout)}\n${additional ? "Новых получателей" : "Получателей"}: ${count}`,
+              recipients: preview?.recipients,
+              warning,
+              hideClose: true,
+              confirmDisabled: Boolean(blocked || !count),
+              confirmLabel: additional ? additionalSendConfirmLabel(count) : `Разослать ${count} пользователям`,
+              onConfirm: async () => {
+                if (!isCurrent()) {
+                  if (canUseApi()) {
+                    setToast("Выплата или выбор изменились. Подтвердите отправку заново.", "warning");
+                    renderApp();
+                  }
+                  return;
                 }
-                return;
-              }
-              return sendPayout(recipientIds);
-            },
-          });
+                const updated = await sendPayout(recipientIds, preview?.recipients.map((recipient) => recipient.user_id));
+                if (updated) return () => present(updated, true);
+              },
+            });
+          };
+          if (additional) {
+            present();
+            return;
+          }
+          if (payoutPreviewInFlight) return;
+          payoutPreviewInFlight = true;
+          try {
+            const preview = await api(`/admin/payouts/${payout.id}/send-preview`, {
+              method: "POST",
+              body: JSON.stringify({ user_ids: recipientIds }),
+            });
+            if (!Array.isArray(preview?.recipients) || preview.recipient_count !== preview.recipients.length) {
+              throw new Error("Сервер вернул неполный список получателей.");
+            }
+            present(preview);
+          } catch (error) {
+            if (isCurrent()) {
+              setToast(`Не удалось сверить получателей: ${error.message}`, "error");
+              renderApp();
+            }
+          } finally {
+            payoutPreviewInFlight = false;
+          }
           return;
         }
         case "clear-selection":

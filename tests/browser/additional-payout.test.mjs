@@ -35,7 +35,10 @@ function barrier() {
   };
 }
 
-async function withApp(theme, scenario, { layout = false } = {}) {
+async function withApp(theme, scenario, { layout = false, initial = false } = {}) {
+  const frontendRoot = initial && process.env.BROWSER_INITIAL_BASELINE_ROOT
+    ? resolve(process.env.BROWSER_INITIAL_BASELINE_ROOT)
+    : root;
   const fixtures = new Map([
     [71, {
       payout: payout(71, "partially_failed"),
@@ -51,10 +54,11 @@ async function withApp(theme, scenario, { layout = false } = {}) {
     });
     fixtures.set(73, { payout: payout(73, "draft"), recipients: [] });
   }
+  if (initial) fixtures.set(74, { payout: payout(74, "draft"), recipients: [recipient(1, "pending")] });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
-    const file = resolve(root, url.pathname.replace(/^\/miniapp\/?/, "") || "index.html");
-    if (!file.startsWith(root + sep)) return res.writeHead(403).end();
+    const file = resolve(frontendRoot, url.pathname.replace(/^\/miniapp\/?/, "") || "index.html");
+    if (!file.startsWith(frontendRoot + sep)) return res.writeHead(403).end();
     try {
       const body = await readFile(file);
       res.writeHead(200, { "Content-Type": mime[extname(file)] || "application/octet-stream" }).end(body);
@@ -78,6 +82,7 @@ async function withApp(theme, scenario, { layout = false } = {}) {
     const paid = [];
     let nextSend;
     let nextDetail;
+    let nextInitialSend;
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript(({ colorScheme, layout }) => {
       window.Telegram = {
@@ -143,6 +148,34 @@ async function withApp(theme, scenario, { layout = false } = {}) {
         nextDetail = undefined;
         return override ? override(route, fixture) : json(fixture);
       }
+      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected"].includes(match[2])) {
+        const { user_ids: ids, confirmed_user_ids: confirmed } = route.request().postDataJSON();
+        const buildPreview = () => {
+          const saved = new Set(fixture.recipients.map((row) => row.user_id));
+          const recipients = [...new Set([...saved, ...ids])].sort((a, b) => a - b).map((uid) => ({
+            user_id: uid,
+            full_name: uid === 1 ? `Участник 1 ${"длинная фамилия ".repeat(4).trim()}` : user(uid).full_name,
+            registered: true,
+            saved: saved.has(uid),
+          }));
+          return { recipient_count: recipients.length, recipients };
+        };
+        if (match[2] === "/send-preview") return json(buildPreview());
+        sent.push({ id, ids, confirmed });
+        if (nextInitialSend) {
+          const override = nextInitialSend;
+          nextInitialSend = undefined;
+          override(fixture);
+        }
+        const preview = buildPreview();
+        const resolved = preview.recipients.map((row) => row.user_id);
+        if (JSON.stringify(confirmed) !== JSON.stringify(resolved)) {
+          return json({ detail: { code: "payout_recipient_set_changed", preview } }, 409);
+        }
+        fixture.recipients = resolved.map((uid) => recipient(uid, "pending"));
+        fixture.payout = payout(id, "sending");
+        return json(fixture);
+      }
       if (fixture && method === "POST" && match[2] === "/send-additional") {
         const { user_ids: ids } = route.request().postDataJSON();
         sent.push({ id, ids });
@@ -186,6 +219,7 @@ async function withApp(theme, scenario, { layout = false } = {}) {
       page, tab, choose, emit, fixtures, sent, paid,
       sendOverride: (override) => { nextSend = override; },
       detailOverride: (override) => { nextDetail = override; },
+      initialSendOverride: (override) => { nextInitialSend = override; },
     });
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
@@ -628,5 +662,50 @@ for (const status of [401, 403]) {
       assert.equal(await page.locator('.payout-row').count(), 0);
       assert.equal(await page.evaluate(() => window.testEvents.readyState), 2);
     });
+  });
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`initial payout confirmation lists saved and selected users (${theme})`, async () => {
+    await withApp(theme, async ({ page, choose, sent, initialSendOverride }) => {
+      await choose(74);
+      const dialog = page.locator("#confirm-dialog");
+      const summary = page.locator("#dialog-content");
+      const list = page.getByRole("list", { name: "Получатели рассылки" });
+      await checkbox(page, 2).check();
+      await sendButton(page).click();
+      await dialog.waitFor();
+      const baseline = Boolean(process.env.BROWSER_INITIAL_BASELINE_ROOT);
+      assert.match(await summary.innerText(), baseline ? /Получателей: 1/ : /Получателей: 2/);
+      if (!baseline) {
+        assert.match(await list.innerText(), /Участник 1 .*#1 · в черновике/);
+        assert.match(await list.innerText(), /Участник 2 · #2/);
+      }
+      const evidence = process.env.BROWSER_EVIDENCE_DIR;
+      if (evidence) await mkdir(evidence, { recursive: true });
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 740 });
+        assert.ok(await dialog.evaluate((node) =>
+          node.scrollWidth <= node.clientWidth &&
+          node.getBoundingClientRect().right <= window.innerWidth));
+        if (evidence) await page.screenshot({
+          path: resolve(evidence, `97-${baseline ? "before" : "after"}-${theme}-${width}.png`),
+        });
+      }
+      if (baseline) return;
+      assert.deepEqual(sent, []);
+      initialSendOverride((fixture) => fixture.recipients.push(recipient(3, "pending")));
+      await confirm(page).click();
+      await page.getByText("Состав изменился. Проверьте обновлённый список.").waitFor();
+      assert.match(await summary.innerText(), /Получателей: 3/);
+      assert.match(await list.innerText(), /Участник 3 · #3 · в черновике/);
+      assert.deepEqual(sent, [{ id: 74, ids: [2], confirmed: [1, 2] }]);
+      await confirm(page).click();
+      await dialog.waitFor({ state: "hidden" });
+      assert.deepEqual(sent, [
+        { id: 74, ids: [2], confirmed: [1, 2] },
+        { id: 74, ids: [2], confirmed: [1, 2, 3] },
+      ]);
+    }, { initial: true, layout: true });
   });
 }

@@ -194,6 +194,16 @@ test("responsive Mini App and payout workflows", async (t) => {
       const path = url.pathname;
       const method = req.method();
       if (method === "GET" && path === "/api/admin/events") return route.continue();
+      if (method === "POST" && path.endsWith("/send-preview")) {
+        const ids = req.postDataJSON().user_ids;
+        return route.fulfill({ json: {
+          recipient_count: ids.length,
+          recipients: ids.map((id) => ({
+            user_id: id, full_name: users.find((user) => user.id === id)?.full_name,
+            registered: true, saved: false,
+          })),
+        } });
+      }
       const supported =
         (method === "POST" && path === "/api/admin/events-token") ||
         (method === "GET" && path === "/api/admin/users") ||
@@ -789,7 +799,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await sendButton.getAttribute("aria-describedby"), "selected-count");
     await sendButton.click();
     const sendDialog = page.locator("#confirm-dialog");
-    assert.equal(await sendDialog.isVisible(), true);
+    await sendDialog.waitFor({ state: "visible" });
     assert.equal(await page.locator("#dialog-title").innerText(), "\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c \u0440\u0430\u0441\u0441\u044b\u043b\u043a\u0443");
     assert.equal(await page.locator("#dialog-content").innerText(), "\u0412\u044b\u043f\u043b\u0430\u0442\u0430: #39\n\u041f\u0435\u0440\u0438\u043e\u0434: 01.11 \u2013 07.11\n\u041f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439: 2");
     assert.equal(await page.locator("#dialog-warning").isVisible(), false);

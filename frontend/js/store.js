@@ -106,8 +106,12 @@ export function payoutSendMode() {
   return null;
 }
 
-export const canSendPayout = () =>
-  Boolean(payoutSendMode() && state.selectedUsers.size && !state.loading.sendPayout);
+export function canSendPayout() {
+  const mode = payoutSendMode();
+  if (!mode || state.loading.sendPayout) return false;
+  return state.selectedUsers.size > 0 ||
+    (mode === "initial" && state.recipients.some((row) => row.status === "pending"));
+}
 
 export const payoutMemberIds = (recipients = state.recipients) =>
   new Set(recipients.map((recipient) => Number(recipient.user_id)));
