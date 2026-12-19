@@ -575,6 +575,97 @@ async def test_pg_legacy_memory_fsm_never_trusts_input_without_new_start(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("inbox", [False, True])
+async def test_pg_payment_commit_and_restart(chat_stack, inbox, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    stack = chat_stack
+    telegram_id = 71007
+    await register(stack, telegram_id)
+    dispatcher = stack.dispatcher(inbox=inbox)
+    await feed(stack, dispatcher, telegram_id, "/start", 3100)
+    await feed(stack, dispatcher, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3101)
+    assert "/cancel" in message_methods(stack)[-1].text
+    await feed(stack, dispatcher, telegram_id, "/admin", 3102)
+    await feed(stack, dispatcher, telegram_id, "/unknown_command", 3103)
+    await feed(stack, dispatcher, telegram_id, CHAT_ENTRYPOINT_TEXT, 3104)
+    assert "/cancel" in message_methods(stack)[-1].text
+
+    async def interrupted_before_commit(session):
+        await session.flush()
+        raise RuntimeError("interrupted before commit")
+
+    commit = AsyncSession.commit
+
+    async def interrupted_after_commit(session):
+        await commit(session)
+        raise RuntimeError("interrupted after commit")
+
+    sensitive_text = "SYNTHETIC-PAYMENT-DETAILS-3105"
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", interrupted_before_commit)
+        with pytest.raises(RuntimeError, match="interrupted before commit"):
+            await feed(stack, dispatcher, telegram_id, sensitive_text, 3105)
+    async with stack.factory() as session:
+        assert await session.scalar(select(PaymentProfile)) is None
+        assert await session.get(BotSensitiveMessage, (telegram_id, 3105)) is None
+        context = await session.scalar(select(BotFSMState))
+        assert context.state == "RegistrationFSM:payment_details"
+        assert context.data == {"active_recipient_id": None, "confirm_active_recipient": False}
+
+    restarted = stack.dispatcher(inbox=inbox)
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", interrupted_after_commit)
+        with pytest.raises(RuntimeError, match="interrupted after commit"):
+            await feed(stack, restarted, telegram_id, sensitive_text, 3105)
+    async with stack.factory() as session:
+        profile = await session.scalar(select(PaymentProfile))
+        revision = profile.details_revision
+        assert profile.raw_payment_details == sensitive_text
+        assert await session.get(BotSensitiveMessage, (telegram_id, 3105)) is not None
+        context = await session.scalar(select(BotFSMState))
+        assert context.state is None
+        assert context.data == {}
+        assert context.inbox_trusted_after_start is True
+
+    restarted = stack.dispatcher(inbox=inbox)
+    await feed(stack, restarted, telegram_id, sensitive_text, 3105)
+    await feed(stack, restarted, telegram_id, "Сохранилось?", 3106)
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3107)
+    await feed(stack, restarted, telegram_id, sensitive_text, 3105)
+    async with stack.factory() as session:
+        assert (await session.scalar(select(BotFSMState))).state == "RegistrationFSM:payment_details"
+    await feed(stack, restarted, telegram_id, "/cancel", 3108)
+    assert message_methods(stack)[-1].text == "Ввод платёжных данных отменён."
+    await feed(stack, restarted, telegram_id, "Вопрос после отмены", 3109)
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3110)
+    await feed(stack, restarted, telegram_id, "/start", 3111)
+    await feed(stack, restarted, telegram_id, "Вопрос после /start", 3112)
+
+    async with stack.factory() as session:
+        profile = await session.scalar(select(PaymentProfile))
+        assert profile.raw_payment_details == sensitive_text
+        assert profile.details_revision == revision
+        assert await session.scalar(select(func.count(BotSensitiveMessage.telegram_message_id))) == 1
+        context = await session.scalar(select(BotFSMState))
+        assert context.state is None
+        assert context.data == {}
+        messages = (await session.scalars(select(ChatMessage).order_by(ChatMessage.id))).all()
+        assert [message.text for message in messages] == (
+            ["Сохранилось?", "Вопрос после отмены", "Вопрос после /start"] if inbox else []
+        )
+
+    await feed(stack, restarted, telegram_id, CHANGE_PAYMENT_DETAILS_BUTTON_TEXT, 3113)
+    await feed(stack, restarted, telegram_id, "SYNTHETIC-NEW-PAYMENT-DETAILS-3114", 3114)
+    async with stack.factory() as session:
+        profile = await session.scalar(select(PaymentProfile))
+        assert profile.details_revision != revision
+        assert profile.raw_payment_details == "SYNTHETIC-NEW-PAYMENT-DETAILS-3114"
+        assert (await session.scalar(select(BotFSMState))).state is None
+        assert await session.scalar(select(func.count(BotSensitiveMessage.telegram_message_id))) == 2
+    assert sensitive_text not in caplog.text
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("inbox,entrypoint", [
     (False, False), (False, True), (True, False), (True, True),
 ])

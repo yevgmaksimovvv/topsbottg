@@ -66,6 +66,11 @@ class DatabaseFSMStorage(BaseStorage):
             )
             await session.commit()
 
+    async def lock_state(self, session: AsyncSession, key: StorageKey) -> BotFSMState | None:
+        return await session.scalar(
+            select(BotFSMState).where(BotFSMState.storage_key == self._storage_key(key)).with_for_update()
+        )
+
     async def trust_after_start(self, key: StorageKey) -> None:
         """Trust only a completed /start from the current dispatcher."""
         async with self._session_factory() as session:

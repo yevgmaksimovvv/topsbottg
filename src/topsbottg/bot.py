@@ -66,7 +66,10 @@ GROUP_PROMPT = "Укажите учебную группу, например М3
 PAYMENT_DETAILS_BUTTON_TEXT = "Платёжные данные"
 PAYMENT_DETAILS_BUTTON_TEXT_ALT = "Платежные данные"
 CHANGE_PAYMENT_DETAILS_BUTTON_TEXT = "Изменить платёжные данные"
-PAYMENT_DETAILS_EDIT_PROMPT = "Введите платёжные данные одним сообщением."
+PAYMENT_DETAILS_FORM_HINT = (
+    "Открыта форма платёжных данных. После сохранения форма закроется. Для отмены отправьте /cancel."
+)
+PAYMENT_DETAILS_EDIT_PROMPT = f"{PAYMENT_DETAILS_FORM_HINT}\n\nВведите платёжные данные одним сообщением."
 PAYMENT_DETAILS_CONFIRM_TEXT = "Данные подтверждены."
 PAYMENT_DETAILS_ALREADY_CONFIRMED_TEXT = "Данные уже подтверждены."
 ADMIN_ENTRYPOINT_TEXT = "Админка"
@@ -195,6 +198,7 @@ def payment_decision_keyboard() -> ReplyKeyboardMarkup:
 
 def payment_details_message() -> str:
     return (
+        f"{PAYMENT_DETAILS_FORM_HINT}\n\n"
         "Отправьте платёжные данные одним сообщением в свободной форме.\n\n"
         "Например:\n"
         "СБП +7 999 999-99-99, Т-Банк, Иван Иванович И.\n"
@@ -302,10 +306,35 @@ async def _save_payment_details(
             reply_markup=ReplyKeyboardRemove(),
         )
         return
-    data = await state.get_data()
-    active_recipient_id = data.get("active_recipient_id")
-    confirm_active_recipient = data.get("confirm_active_recipient", True)
+    storage = state.storage
     async with session_factory() as session:
+        if isinstance(storage, DatabaseFSMStorage):
+            # Recheck the state under lock before using the step selected by the dispatcher.
+            step = await storage.lock_state(session, state.key)
+            if step is None or step.state != RegistrationFSM.payment_details.state:
+                return
+            data = step.data
+        else:
+            step = None
+            data = await state.get_data()
+
+        # Claim before changing the profile, including when a replay arrives in a new form.
+        statement = _insert_sensitive_message(session).values(
+            telegram_chat_id=message.chat.id, telegram_message_id=message.message_id
+        )
+        claimed = await session.scalar(
+            statement.on_conflict_do_nothing(
+                index_elements=[
+                    BotSensitiveMessage.telegram_chat_id,
+                    BotSensitiveMessage.telegram_message_id,
+                ],
+            ).returning(BotSensitiveMessage.telegram_message_id)
+        )
+        if claimed is None:
+            return
+
+        active_recipient_id = data.get("active_recipient_id")
+        confirm_active_recipient = data.get("confirm_active_recipient", True)
         user = await get_or_create_user(session, message.from_user.id)
         active_recipient = None
         if confirm_active_recipient and active_recipient_id is not None:
@@ -320,20 +349,12 @@ async def _save_payment_details(
             payload=raw_text,
             active_recipient=active_recipient,
         )
-        # Keep only Telegram identifiers to reject replays after FSM has been cleared.
-        statement = _insert_sensitive_message(session).values(
-            telegram_chat_id=message.chat.id, telegram_message_id=message.message_id
-        )
-        await session.execute(
-            statement.on_conflict_do_nothing(
-                index_elements=[
-                    BotSensitiveMessage.telegram_chat_id,
-                    BotSensitiveMessage.telegram_message_id,
-                ]
-            )
-        )
+        if step is not None:
+            step.state = None
+            step.data = {}
         await session.commit()
-    await state.clear()
+    if step is None:
+        await state.clear()
     log_event(
         logger,
         "INFO",
@@ -651,7 +672,29 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
             confirm_active_recipient=False,
         )
 
-    @router.message(RegistrationFSM.payment_details, F.text)
+    @router.message(RegistrationFSM.payment_details, Command("cancel"))
+    async def cancel_payment_details(message: Message, state: FSMContext):
+        if isinstance(state.storage, DatabaseFSMStorage):
+            await state.storage.set_state_and_data(state.key, None, {})
+        else:
+            await state.clear()
+        await _safe_message_answer(
+            message,
+            message.from_user.id,
+            "Ввод платёжных данных отменён.",
+            reply_markup=_main_keyboard_for(message, _settings),
+        )
+
+    @router.message(RegistrationFSM.payment_details, F.text == CHAT_ENTRYPOINT_TEXT)
+    async def chat_during_payment_details(message: Message):
+        await _safe_message_answer(
+            message,
+            message.from_user.id,
+            "Завершите ввод платёжных данных или отправьте /cancel.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+    @router.message(RegistrationFSM.payment_details, F.text, ~F.text.lstrip().startswith("/"))
     async def payment_details(message: Message, state: FSMContext):
         await _save_payment_details(message, state, session_factory, _settings)
 
