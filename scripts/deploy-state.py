@@ -86,7 +86,17 @@ def report(containers, marker, checkout):
         matches &= len(found) == 1 and revision == marker and state == "running"
         print(f"[deploy] runtime {service} count={len(found)} revision={revision} status={state} health={health}")
     if split:
-        print("[deploy] runtime split services may have different revisions. Check the serving edge route.")
+        edge = [container for container in service_containers(containers, "edge") if container["State"]["Running"]]
+        route = "unknown"
+        if len(edge) == 1 and re.fullmatch(r"[a-f0-9]{64}", edge[0]["Id"]):
+            try:
+                raw = run("docker", "exec", edge[0]["Id"], "wget", "-qO-", "http://127.0.0.1:8089/", timeout=8)
+                match = re.fullmatch(rb"(web-blue|web-green) ([a-f0-9]{40})\s*", raw)
+                if match:
+                    route = f"{match[1].decode()} {match[2].decode()}"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        print(f"[deploy] runtime live-route={route}")
     elif not matches or (marker and marker != checkout):
         print("[deploy] Runtime and recorded release could not be matched; checking the current main release.")
 
