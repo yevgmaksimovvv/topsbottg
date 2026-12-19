@@ -1044,17 +1044,20 @@ test("Authorized photo, document and voice stay in history after reload, faults 
       await audio.play();
     });
     await page.waitForFunction(() => window.__playingVoice.currentTime > 0.2);
-    const beforeVoiceRefetch = await page.evaluate(() => window.__playingVoice.currentTime);
+    const updatedText = "Уточнение от другого администратора";
+    db.messages.find((message) => message.id === 206).text = updatedText;
     const refetch = page.waitForResponse((response) =>
       response.url().includes("/api/admin/conversations/11/messages?") && response.request().method() === "GET");
     await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
     await refetch;
-    await page.waitForTimeout(140);
+    await page.locator('[data-inbox-message="206"]').getByText(updatedText, { exact: true }).waitFor();
+    const afterVoiceRefetch = await page.evaluate(() => window.__playingVoice.currentTime);
+    await page.waitForFunction((previousTime) => window.__playingVoice.currentTime > previousTime, afterVoiceRefetch);
     assert.deepEqual(await page.evaluate((previousTime) => ({
       sameElement: window.__playingVoice === document.querySelector('[data-inbox-audio-player="205"]'),
       playing: !window.__playingVoice.paused,
       progressed: window.__playingVoice.currentTime > previousTime,
-    }), beforeVoiceRefetch), { sameElement: true, playing: true, progressed: true });
+    }), afterVoiceRefetch), { sameElement: true, playing: true, progressed: true });
 
     for (const theme of ["light", "dark"]) {
       await page.evaluate((value) => {
