@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import secrets
@@ -66,7 +67,7 @@ async def _download(bot, attachment: ChatAttachment) -> tuple[BinaryIO, int]:
             raise HTTPException(status_code=502, detail="attachment download incomplete")
         buffer.seek(0)
         return buffer, total
-    except HTTPException:
+    except (HTTPException, asyncio.CancelledError):
         buffer.close()
         raise
     except Exception:
@@ -105,7 +106,7 @@ async def _serve_attachment(
     try:
         buffer, length = await _download(bot, attachment)
     except HTTPException as exc:
-        if exc.status_code == 404:
+        if exc.status_code in (404, 413):
             attachment.available = False
             await session.commit()
         raise
