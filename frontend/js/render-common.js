@@ -44,6 +44,26 @@ export function renderPayoutsInto(id = "payouts-list") {
 export function renderPayouts() {
   renderPayoutsInto();
 }
+export const PAYOUT_LIFECYCLE_ACTIONS = {
+  close: {
+    label: "Закрыть выплату",
+    allowed: ["sent", "partially_failed"],
+    result: "completed",
+    effect: "Дорассылка и отметка оплаты станут недоступны. Статусы оплаты сохранятся.",
+    progress: "Закрываем выплату…",
+    success: "закрыта",
+  },
+  cancel: {
+    label: "Отменить выплату",
+    allowed: ["draft", "sending", "sent", "partially_failed"],
+    result: "cancelled",
+    effect: "Работа с выплатой прекратится. Выплата останется в истории.",
+    warning: "Отправленные сообщения останутся в Telegram. Отметки об оплате сохранятся.",
+    progress: "Отменяем выплату…",
+    success: "отменена",
+  },
+};
+
 export function historyPayoutAction(status) {
   switch (status) {
     case "draft":
@@ -86,6 +106,8 @@ export function renderCurrentPayout() {
       if (history.dataset.payoutContext !== contextKey) {
         const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);
         const action = historyPayoutAction(p.status);
+        const transitions = Object.entries(PAYOUT_LIFECYCLE_ACTIONS)
+          .filter(([, transition]) => transition.allowed.includes(p.status));
         history.dataset.payoutContext = contextKey;
         history.innerHTML = `
           <span></span>
@@ -94,9 +116,13 @@ export function renderCurrentPayout() {
             <details class="history-payout-menu" data-payout-history-menu="${Number(p.id)}">
               <summary class="button button-quiet" aria-label="Ещё действия">Ещё</summary>
               <div class="history-payout-menu-content">
+                ${transitions.map(([operation, transition]) =>
+                  `<button type="button" class="button button-quiet" data-action="payout-lifecycle" data-operation="${operation}">${transition.label}</button>`
+                ).join("")}
+                ${!transitions.length && !action ? "<span>Действий нет.</span>" : ""}
                 ${action
                   ? `<button type="button" class="button button-quiet" data-action="delete-payout">${action.label}</button>`
-                  : "<span>Дождитесь завершения рассылки.</span>"}
+                  : ""}
               </div>
             </details>
           </div>`;
