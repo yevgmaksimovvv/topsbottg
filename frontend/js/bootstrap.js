@@ -31,6 +31,7 @@ import {
   loadStudyGroups,
   loadUsers,
   markPaid,
+  retryRecipient,
   clearPayoutSelection,
   deleteSelectedPayout,
   refreshSelectedPayout,
@@ -44,7 +45,7 @@ import { createPayout, payoutDatesValid, renderPeriodError, sendPayout } from ".
 import { bindMessageEditors } from "./message-editor.js";
 import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
-import { renderRecipients } from "./render-recipients.js";
+import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
 import { plural } from "./utils.js";
 
@@ -486,6 +487,24 @@ function bindEvents() {
         case "check-recipient-snapshot":
           await checkRecipientSnapshot(action.dataset.recipientId);
           return;
+        case "retry-recipient": {
+          const id = Number(action.dataset.recipientId);
+          const recipient = state.recipients.find((item) => Number(item.id) === id);
+          const payout = state.selectedPayoutDetail?.payout;
+          if (!canRetryRecipient(recipient, payout?.status)) return;
+          const payoutId = Number(payout.id);
+          const retryCount = recipient.delivery_retry_count;
+          const selectionRevision = state.payoutSelectionRevision;
+          showConfirmation({
+            title: "Повторить отправку уведомления в Telegram?",
+            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}\nПолучатель: ${recipient.full_name || "Пользователь"} · #${recipient.user_id}`,
+            confirmLabel: "Повторить отправку уведомления",
+            pendingMessage: "Проверяем отправку уведомления…",
+            focusFallback: `[data-expand-recipient="${id}"]`,
+            onConfirm: () => retryRecipient(payoutId, id, retryCount, selectionRevision),
+          });
+          return;
+        }
         case "mark-paid": {
           const recipient = state.recipients.find(
             (item) => Number(item.id) === Number(action.dataset.recipientId),
