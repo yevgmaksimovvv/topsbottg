@@ -854,8 +854,12 @@ textarea::placeholder {
   font-size: 13px;
 }
 .toast {
+  position: sticky;
+  top: max(8px, env(safe-area-inset-top));
+  z-index: 4;
+  width: min(calc(100% - 24px), 560px);
+  margin: 0 auto 12px;
   pointer-events: none;
-  margin-bottom: 12px;
   overflow-wrap: anywhere;
   padding: 12px;
   background: var(--surface);

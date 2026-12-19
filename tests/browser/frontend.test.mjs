@@ -2229,3 +2229,65 @@ test("Mini App payout flow across widths and themes", async () => {
     await capture("switched-payout", async () => assert.ok(await page.locator("#toast").isHidden(), "old payout toast"));
   });
 });
+
+test("Payout notifications stay visible after actions on scrolled screens", async () => {
+  await withPayoutFixture(async ({
+    page, openPayoutUsers, failedPayoutDetails, updateHistoricalRecipients, copyPhone, waitForToast,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 480 });
+    const assertVisibleToast = async (control) => {
+      const geometry = await control.evaluate((element) => {
+        const toast = document.querySelector("#toast").getBoundingClientRect();
+        const button = element.getBoundingClientRect();
+        return {
+          scroll: scrollY,
+          visible: toast.top >= 0 && toast.bottom <= innerHeight,
+          clearsAction: toast.bottom <= button.top,
+          focused: document.activeElement === element,
+        };
+      });
+      assert.ok(geometry.scroll > 0);
+      assert.ok(geometry.visible, "notification must be inside the viewport");
+      assert.ok(geometry.clearsAction, "notification must leave the triggering control visible");
+      assert.ok(geometry.focused);
+    };
+
+    await page.locator("#period-start").fill("15.11");
+    await page.locator("#period-end").fill("21.11");
+    await page.locator("#message-before").fill("Тестовая строка.\n".repeat(25));
+    await page.locator("#message-after").fill(".\n" + "Тестовая строка.\n".repeat(25));
+    await page.locator('[data-action="create-payout"]').press("Enter");
+    await page.locator("#create-success").waitFor();
+    updateHistoricalRecipients(([first, ...others]) => [
+      ...others.map((recipient) => ({ ...recipient, status: "payment_received" })), first,
+    ]);
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="composer"]').click();
+    failedPayoutDetails.add(39);
+    const action = page.getByRole("button", { name: "Выбрать получателей" });
+    await action.scrollIntoViewIfNeeded();
+    await action.press("Enter");
+    await page.locator("#toast").getByText(/Не удалось загрузить выплату #39/).waitFor();
+    await assertVisibleToast(action);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    assert.ok(await page.locator("#toast").evaluate((toast) =>
+      toast.getBoundingClientRect().top >= document.querySelector(".app-header").getBoundingClientRect().bottom,
+    ));
+
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await copyPhone.scrollIntoViewIfNeeded();
+    await copyPhone.press("Enter");
+    await waitForToast("Номер телефона скопирован");
+    await assertVisibleToast(copyPhone);
+
+    await page.locator('[data-mobile-view="composer"]').click();
+    await page.route("**/api/admin/payouts/39", (route) =>
+      route.fulfill({ status: 403, json: { detail: "admin only" } }),
+    );
+    await action.press("Enter");
+    await waitForToast("Недостаточно прав администратора.");
+    assert.ok(await page.locator("#create-success").isHidden());
+    assert.ok(await page.locator('[data-screen="users"]').isHidden());
+  });
+});

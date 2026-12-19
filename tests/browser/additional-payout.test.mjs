@@ -538,6 +538,37 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+test("Additional payout rejection is visible while the selection list is scrolled", async () => {
+  await withApp("dark", async ({ page, choose, sendOverride, sent }) => {
+    await choose(71);
+    await checkbox(page, 40).check();
+    const send = sendButton(page);
+    sendOverride((route) => route.fulfill({ status: 400, json: { detail: "Тестовый отказ" } }));
+    await send.press("Enter");
+    await confirm(page).press("Enter");
+    const toast = page.locator("#toast");
+    await toast.getByText("Не удалось запустить рассылку для выплаты #71: Тестовый отказ").waitFor();
+    await page.waitForFunction(() => document.activeElement?.dataset.action === "send-payout");
+    const geometry = await toast.evaluate((element) => {
+      const notice = element.getBoundingClientRect();
+      const action = document.activeElement.getBoundingClientRect();
+      return { scroll: scrollY, top: notice.top, bottom: notice.bottom, buttonTop: action.top, height: innerHeight };
+    });
+    assert.ok(geometry.scroll > 750);
+    assert.ok(geometry.top >= 0 && geometry.bottom <= geometry.height);
+    assert.ok(geometry.bottom <= geometry.buttonTop);
+    assert.ok(await checkbox(page, 40).isChecked());
+    assert.deepEqual(sent, [{ id: 71, ids: [40] }]);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      const dir = process.env.BROWSER_EVIDENCE_DIR;
+      await mkdir(dir, { recursive: true });
+      await page.screenshot({ path: resolve(dir, "additional-payout-rejection-scrolled.png") });
+    }
+    await choose(72);
+    assert.ok(await toast.isHidden());
+  }, { layout: true });
+});
+
 test("additional payout rechecks changed confirmations and reconciles ambiguous responses", async () => {
   await withApp("light", async ({ page, choose, emit, fixtures, sent, sendOverride, detailOverride }) => {
     await choose(71);
