@@ -909,13 +909,13 @@ test("Mini App responsive lists and recipient details", async () => {
     await checkMessage.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
 
     const replacementDetails = "Банк Пример · +79000000011";
-    historicalRecipients = historicalRecipients.map((recipient) =>
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
       recipient.id === 501 ? {
         ...recipient,
         payment_snapshot_version: 2,
         payment_profile_snapshot: { raw_payment_details: replacementDetails },
       } : recipient,
-    );
+    ));
     await verifySnapshot.click();
     await checkMessage.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
     assert.equal(await cardDetails.textContent(), replacementDetails);
