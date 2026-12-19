@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -40,6 +41,7 @@ from topsbottg.models import (
     PayoutStatus,
     RecipientStatus,
 )
+from topsbottg.payout_notice import build_payout_notice
 from topsbottg.services import (
     ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
     claim_pending_recipients,
@@ -54,8 +56,6 @@ from topsbottg.services import (
     settle_ready_notification,
 )
 
-MAX_TELEGRAM_MESSAGE_LENGTH = 4096
-
 
 class MessageSender(Protocol):
     async def send_message(
@@ -66,17 +66,41 @@ class MessageSender(Protocol):
     ) -> object: ...
 
 
-def _recipient_keyboard(recipient_id: int, *, has_profile: bool) -> InlineKeyboardMarkup:
-    if has_profile:
-        buttons = [
-            [
-                InlineKeyboardButton(text="Подтвердить данные", callback_data=f"confirm_profile:{recipient_id}"),
-                InlineKeyboardButton(text="Изменить данные", callback_data=f"fill_payment:{recipient_id}"),
-            ]
-        ]
-    else:
-        buttons = [[InlineKeyboardButton(text="Заполнить данные", callback_data=f"fill_payment:{recipient_id}")]]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+# Aiogram allows 60 seconds for these sends; allow for timeout rounding.
+WORKER_SEND_HEALTH_WINDOW = 65
+WORKER_HEARTBEAT_MAX_AGE = 30
+
+
+@dataclass
+class WorkerProgress:
+    send_deadline: float | None = None
+    last_send_finished: float | None = None
+
+
+def worker_heartbeat_status(stamp: float | None, now: float, progress: WorkerProgress | None = None) -> str:
+    if progress is not None:
+        if progress.send_deadline is not None:
+            return "ok" if now <= progress.send_deadline else "heartbeat_stale"
+        if progress.last_send_finished is not None:
+            stamp = max(stamp, progress.last_send_finished) if stamp is not None else progress.last_send_finished
+    if stamp is None:
+        return "heartbeat_missing"
+    return "heartbeat_stale" if now - stamp > WORKER_HEARTBEAT_MAX_AGE else "ok"
+
+
+class _TrackedSender:
+    def __init__(self, bot: MessageSender, progress: WorkerProgress) -> None:
+        self.bot = bot
+        self.progress = progress
+
+    async def send_message(self, chat_id: int | str, text: str, reply_markup=None) -> object:
+        loop = asyncio.get_running_loop()
+        self.progress.send_deadline = loop.time() + WORKER_SEND_HEALTH_WINDOW
+        try:
+            return await self.bot.send_message(chat_id, text, reply_markup=reply_markup)
+        finally:
+            self.progress.last_send_finished = loop.time()
+            self.progress.send_deadline = None
 
 
 async def process_recipient(
@@ -104,15 +128,10 @@ async def process_recipient(
                 recipient.status = RecipientStatus.cancelled.value
                 return
             profile = await get_payment_profile(session, recipient.user_id)
-            has_profile = profile is not None and profile.deleted_at is None
-            keyboard = _recipient_keyboard(recipient.id, has_profile=has_profile)
+            has_profile = profile is not None
             chat_id = recipient.user.telegram_id
             try:
-                text = render_message_template(payout)
-                if has_profile and profile is not None and profile.raw_payment_details is not None:
-                    text += "\n\nПлатёжные данные:\n" + profile.raw_payment_details
-                if len(text) > MAX_TELEGRAM_MESSAGE_LENGTH:
-                    raise ValueError(f"Telegram message exceeds the {MAX_TELEGRAM_MESSAGE_LENGTH}-character limit.")
+                text, keyboard = build_payout_notice(render_message_template(payout), recipient.id, profile)
                 error: Exception | None = None
             except Exception as exc:  # noqa: BLE001
                 error = exc
@@ -423,8 +442,11 @@ async def deliver_chat_outbox(
 async def run_worker(
     bot: Bot, session_factory: async_sessionmaker, settings, stop_event: asyncio.Event,
     heartbeat: Callable[[float], None] | None = None,
+    *,
+    progress: WorkerProgress | None = None,
 ) -> None:
     loop = asyncio.get_running_loop()
+    sender = _TrackedSender(bot, progress) if progress is not None else bot
     next_recovery = 0.0
     next_notification = 0.0
     next_invitations = 0.0
@@ -446,10 +468,10 @@ async def run_worker(
                     await session.commit()
                 next_recovery = loop.time() + 60
             if now >= next_notification:
-                await deliver_ready_notifications(bot, session_factory, settings, stop_event=stop_event)
+                await deliver_ready_notifications(sender, session_factory, settings, stop_event=stop_event)
                 next_notification = loop.time() + 5
             if now >= next_invitations:
-                await deliver_admin_invitations(bot, session_factory, stop_event=stop_event)
+                await deliver_admin_invitations(sender, session_factory, stop_event=stop_event)
                 next_invitations = loop.time() + 5
             if stop_event.is_set():
                 break
@@ -475,7 +497,7 @@ async def run_worker(
                 continue
             payout_ids = {row.payout_id for row in rows}
             for row in rows:
-                await process_recipient(bot, session_factory, settings, row.id)
+                await process_recipient(sender, session_factory, settings, row.id)
                 await asyncio.sleep(1 / max(1, int(settings.broadcast_rate_per_second)))
             async with session_factory() as session:
                 payouts = await session.scalars(

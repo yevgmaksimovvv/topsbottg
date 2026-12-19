@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
@@ -338,6 +339,19 @@ class BotFSMState(Base):
     inbox_trusted_after_start: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false",
     )
+    payment_message_floor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    last_payment_update_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_payment_update_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BotPaymentCallback(Base):
+    __tablename__ = "bot_payment_callbacks"
+
+    storage_key: Mapped[str] = mapped_column(
+        ForeignKey("bot_fsm_states.storage_key", ondelete="CASCADE"), primary_key=True
+    )
+    callback_query_id: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
 class BotSensitiveMessage(Base):
@@ -353,6 +367,7 @@ class PaymentProfile(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
     raw_payment_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details_revision: Mapped[str] = mapped_column(String(32), default=lambda: uuid4().hex)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="payment_profile")

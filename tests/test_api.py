@@ -16,7 +16,7 @@ import topsbottg.api as api_module
 import topsbottg.security as security_module
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
 from topsbottg.logging_utils import log_event
-from topsbottg.models import AuditLog, PayoutStatus, RecipientStatus, User
+from topsbottg.models import AuditLog, PayoutRecipient, PayoutStatus, RecipientStatus, User
 from topsbottg.services import add_recipients, create_payout, get_or_create_user, upsert_payment_profile
 
 
@@ -567,58 +567,85 @@ async def test_admin_reveal_payment_details_requires_admin(client, non_admin_ini
 
 
 @pytest.mark.asyncio
-async def test_send_marks_payout_sending(client, session_factory, admin_init_data, caplog: pytest.LogCaptureFixture):
+async def test_send_selected_confirms_full_draft_and_rejects_legacy_bypass(
+    client, session_factory, admin_init_data, caplog: pytest.LogCaptureFixture
+):
     caplog.set_level(logging.INFO)
     async with session_factory() as session:
-        await create_payout(
-            session,
-            actor_telegram_id=123,
-            payload=_payout_payload(),
-        )
+        users = [await get_or_create_user(session, i, name) for i, name in enumerate(("А", "Б", "В"), 111)]
+        for user in users:
+            user.registration_completed_at = datetime.now(UTC)
+        payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        [saved] = await add_recipients(session, payout, [users[0].id])
         await session.commit()
-    response = await client.post("/api/admin/payouts/1/send", headers={"X-Telegram-Init-Data": admin_init_data})
-    assert response.status_code == 200
-    assert response.json()["status"] == "sending"
-    events = _events(caplog)
-    assert any(event.get("event") == "payout_send_requested" for event in events)
-    completed = next(
-        event
-        for event in events
-        if event.get("event") == "payout_action_completed" and event.get("action") == "send_payout"
-    )
-    assert completed["action"] == "send_payout"
-    assert completed["payout_id"] == 1
+
+    first, second, third = [user.id for user in users]
+    path = f"/api/admin/payouts/{payout.id}"
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    selection = {"user_ids": [second, second]}
+    preview = await client.post(path + "/send-preview", headers=headers, json=selection)
+    assert preview.status_code == 200
+    assert preview.json() == {
+        "recipient_count": 2,
+        "recipients": [
+            {"user_id": first, "full_name": "А", "saved": True, "registered": True},
+            {"user_id": second, "full_name": "Б", "saved": False, "registered": True},
+        ],
+    }
+    legacy = await client.post(path + "/send", headers=headers)
+    assert legacy.status_code == 409
+    for payload in (selection, selection | {"confirmed_user_ids": [first, third]}):
+        rejected = await client.post(path + "/send-selected", headers=headers, json=payload)
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"] == {
+            "code": "payout_recipient_set_changed", "preview": preview.json(),
+        }
+
+    async with session_factory() as session:
+        (await session.get(User, first)).registration_completed_at = None
+        await session.commit()
+
+    confirmed = selection | {"confirmed_user_ids": [second, first]}
+    rejected = await client.post(path + "/send-selected", headers=headers, json=confirmed)
+    assert rejected.status_code == 409
+    detail = rejected.json()["detail"]
+    assert detail["code"] == "payout_recipients_unregistered"
+    assert detail["preview"]["recipients"][0]["registered"] is False
+    async with session_factory() as session:
+        rows = (await session.scalars(select(PayoutRecipient).where(PayoutRecipient.payout_id == payout.id))).all()
+        assert [(row.id, row.user_id, row.status) for row in rows] == [(saved.id, first, "pending")]
+        (await session.get(User, first)).registration_completed_at = datetime.now(UTC)
+        await session.commit()
+
+    sent = await client.post(path + "/send-selected", headers=headers, json=confirmed)
+    assert sent.status_code == 200
+    assert sent.json()["detail"]["payout"]["status"] == "sending"
+    assert sorted(row["user_id"] for row in sent.json()["recipients"]) == [first, second]
+    assert (await client.post(path + "/send-selected", headers=headers, json=confirmed)).status_code == 400
+    assert (await client.post(path + "/send-additional", headers=headers, json=selection)).json()["added_count"] == 0
+    completed = next(event for event in _events(caplog) if event.get("action") == "send_payout"
+                     and event.get("event") == "payout_action_completed")
+    assert completed["payout_id"] == payout.id
     assert "raw_payment_details" not in json.dumps(completed, ensure_ascii=False)
 
 
 @pytest.mark.asyncio
-async def test_send_selected_adds_missing_recipients_and_marks_sending(
-    client,
-    session_factory,
-    admin_init_data,
+async def test_send_selected_legacy_client_can_send_exact_selection_from_clean_draft(
+    client, session_factory, admin_init_data
 ):
     async with session_factory() as session:
-        first_user = await get_or_create_user(session, 111, "Иван Иванов")
-        second_user = await get_or_create_user(session, 222, "Пётр Петров")
-        payout = await create_payout(
-            session,
-            actor_telegram_id=123,
-            payload=_payout_payload(),
-        )
-        await add_recipients(session, payout, [first_user.id])
+        user = await get_or_create_user(session, 111, "Б")
+        payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        user.registration_completed_at = datetime.now(UTC)
         await session.commit()
 
-    response = await client.post(
+    sent = await client.post(
         f"/api/admin/payouts/{payout.id}/send-selected",
         headers={"X-Telegram-Init-Data": admin_init_data},
-        json={"user_ids": [first_user.id, second_user.id]},
+        json={"user_ids": [user.id]},
     )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["detail"]["payout"]["id"] == payout.id
-    assert payload["detail"]["payout"]["status"] == "sending"
-    assert len(payload["recipients"]) == 2
+    assert sent.status_code == 200
+    assert [row["user_id"] for row in sent.json()["recipients"]] == [user.id]
 
 
 @pytest.mark.asyncio

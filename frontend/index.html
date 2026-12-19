@@ -335,19 +335,13 @@
       <div class="inbox-panel">
         <header class="inbox-panel-header">
           <button type="button" id="inbox-back" class="header-icon-button" aria-label="Назад к диалогам" hidden>‹</button>
-          <h2 id="inbox-title">Сообщения</h2>
-          <button type="button" id="inbox-new" class="header-icon-button inbox-new-button" aria-label="Новый диалог" title="Новый диалог">
-            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"
-              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13 6H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-8"/>
-              <path d="m14 5 5 5M9 15l3.5-.8L21 5.7a2.1 2.1 0 0 0-3-3L9.8 11z"/>
-            </svg>
-          </button>
+          <h2 id="inbox-title" tabindex="-1">Сообщения</h2>
           <button type="button" id="inbox-close" class="header-icon-button" aria-label="Закрыть сообщения">×</button>
         </header>
         <section id="inbox-list-screen" class="inbox-screen" aria-label="Список диалогов">
           <div class="campaign-menu">
-            <button id="inbox-campaign-new" type="button" class="button campaign-menu-primary hidden">Новое сообщение</button>
+            <button id="inbox-new" type="button" class="button button-primary">Начать диалог</button>
+            <button id="inbox-campaign-new" type="button" class="button button-quiet hidden">Создать рассылку</button>
             <button id="inbox-campaign-history" type="button" class="button button-quiet hidden">История рассылок</button>
           </div>
           <div class="inbox-filters">
@@ -364,7 +358,7 @@
         <section id="inbox-new-screen" class="inbox-screen" aria-label="Новый диалог" hidden>
           <div class="inbox-filters">
             <label class="sr-only" for="inbox-new-search">Поиск зарегистрированного пользователя</label>
-            <input id="inbox-new-search" type="search" autocomplete="off" maxlength="128" placeholder="ФИО пользователя" />
+            <input id="inbox-new-search" type="search" autocomplete="off" maxlength="128" placeholder="Поиск по ФИО" />
             <label class="sr-only" for="inbox-new-group">Группа пользователя</label>
             <select id="inbox-new-group" aria-label="Группа пользователя"><option value="">Все группы</option></select>
           </div>
@@ -373,34 +367,42 @@
           <button type="button" id="inbox-new-retry" class="button button-quiet inbox-page-button hidden">Повторить поиск</button>
           <button type="button" id="inbox-new-more" class="button button-quiet inbox-page-button hidden">Загрузить ещё</button>
         </section>
-        <section id="inbox-campaign-compose-screen" class="inbox-screen" aria-label="Новая текстовая кампания" hidden>
+        <section id="inbox-campaign-compose-screen" class="inbox-screen" aria-label="Создание рассылки" hidden>
           <div class="campaign-content inbox-scroll">
-            <p class="campaign-intro">Сообщение отправляется каждому выбранному пользователю в личный диалог.</p>
-            <fieldset class="campaign-groups">
-              <legend>Группы</legend>
-              <div id="campaign-group-options" class="campaign-group-options"></div>
-            </fieldset>
-            <div class="campaign-filters">
-              <label for="campaign-user-search">Добавить пользователей вручную</label>
-              <input id="campaign-user-search" type="search" autocomplete="off" placeholder="Поиск по ФИО">
-              <label for="campaign-user-filter">Фильтр списка по группе</label>
-              <select id="campaign-user-filter"><option value="">Все группы</option></select>
-            </div>
-            <p id="campaign-user-status" class="inbox-feedback" role="status"></p>
-            <div id="campaign-users" class="campaign-users" aria-label="Поиск адресатов"></div>
-            <button type="button" id="campaign-more-users" class="button button-quiet" hidden>Ещё пользователи</button>
-            <p id="campaign-selection" class="campaign-selection" aria-live="polite"></p>
-            <label for="campaign-text" class="campaign-text-label">Текст сообщения</label>
-            <textarea id="campaign-text" rows="5" maxlength="4096" placeholder="Напишите сообщение для адресатов"></textarea>
             <p id="campaign-compose-error" class="inbox-feedback" role="alert"></p>
-            <button type="button" id="campaign-preview-button" class="button button-primary campaign-action">Предпросмотр адресатов</button>
-            <section id="campaign-preview" class="campaign-preview" aria-label="Предпросмотр кампании" hidden>
-              <h3>Перед отправкой</h3>
-              <p id="campaign-preview-count"></p>
+            <div id="campaign-editor">
+              <fieldset class="campaign-groups">
+                <legend>Включить группы целиком</legend>
+                <div id="campaign-group-options" class="campaign-group-options"></div>
+              </fieldset>
+              <div class="campaign-filters">
+                <label for="campaign-user-search">Добавить по одному</label>
+                <input id="campaign-user-search" type="search" autocomplete="off" placeholder="Поиск по ФИО">
+                <label for="campaign-user-filter">Фильтр списка</label>
+                <select id="campaign-user-filter"><option value="">Все группы</option></select>
+              </div>
+              <p id="campaign-user-status" class="inbox-feedback" role="status"></p>
+              <div id="campaign-users" class="campaign-users" aria-label="Найденные пользователи"></div>
+              <button type="button" id="campaign-more-users" class="button button-quiet" hidden>Ещё пользователи</button>
+              <div class="campaign-selection">
+                <p id="campaign-selection" aria-live="polite"></p>
+                <div id="campaign-hidden-selection" hidden>
+                  <p>Выбраны вручную и скрыты из списка</p>
+                  <ul id="campaign-hidden-users"></ul>
+                </div>
+              </div>
+              <label for="campaign-text" class="campaign-text-label">Текст рассылки</label>
+              <textarea id="campaign-text" rows="3" maxlength="4096" placeholder="Напишите сообщение для адресатов"></textarea>
+              <button type="button" id="campaign-preview-button" class="button button-primary campaign-action">Проверить адресатов</button>
+            </div>
+            <section id="campaign-preview" class="campaign-preview" aria-labelledby="campaign-review-title" hidden>
+              <h3 id="campaign-review-title" tabindex="-1">Проверьте текст и список</h3>
               <p id="campaign-preview-text" class="campaign-preview-message"></p>
-              <div id="campaign-preview-users" class="campaign-preview-users"></div>
-              <p class="campaign-warning">После подтверждения сообщение будет поставлено в очередь. Отменить доставку через этот экран нельзя.</p>
-              <button type="button" id="campaign-confirm-button" class="button button-primary campaign-action">Подтвердить и отправить</button>
+              <p id="campaign-preview-count"></p>
+              <div id="campaign-preview-users" class="campaign-preview-users" role="region" aria-label="Итоговый список адресатов" tabindex="0"></div>
+              <p id="campaign-warning" class="campaign-warning">Рассылку поставим в очередь. Отменить отправку здесь нельзя.</p>
+              <button type="button" id="campaign-confirm-button" class="button button-primary campaign-action">Отправить рассылку</button>
+              <button type="button" id="campaign-edit-button" class="button button-quiet campaign-action">Вернуться к редактированию</button>
             </section>
             <p id="campaign-send-status" class="inbox-feedback" role="status" aria-live="polite"></p>
           </div>
@@ -409,7 +411,7 @@
           <div class="campaign-content inbox-scroll">
             <div class="campaign-history-tools">
               <button type="button" id="campaign-history-refresh" class="button button-quiet">Обновить статусы</button>
-              <button type="button" id="campaign-history-new" class="button button-quiet">Новая кампания</button>
+              <button type="button" id="campaign-history-new" class="button button-quiet">Создать рассылку</button>
             </div>
             <p id="campaign-history-status" class="inbox-feedback" role="status"></p>
             <div id="campaign-history-list" class="campaign-history-list"></div>
@@ -423,7 +425,8 @@
             </section>
           </div>
         </section>
-        <section id="inbox-history-screen" class="inbox-screen" aria-label="История диалога" hidden>
+        <section id="inbox-history-screen" class="inbox-screen" aria-labelledby="inbox-conversation-name" hidden>
+          <h3 id="inbox-conversation-name" class="inbox-conversation-name" tabindex="0"></h3>
           <p id="inbox-history-status" class="inbox-feedback" role="status"></p>
           <div id="inbox-history" class="inbox-scroll inbox-history-scroll" tabindex="0" aria-label="Сообщения диалога">
             <button type="button" id="inbox-older" class="inbox-older-button hidden">Загрузить предыдущие сообщения</button>
@@ -516,6 +519,7 @@
         </button>
         <h2 id="dialog-title"></h2>
         <div id="dialog-content" class="dialog-content"></div>
+        <ul id="dialog-recipients" class="dialog-recipients hidden" tabindex="0" aria-label="Получатели рассылки"></ul>
         <p id="dialog-warning" class="dialog-warning hidden"></p>
         <div class="dialog-actions">
           <button type="button" class="button button-quiet" data-dialog-cancel>
