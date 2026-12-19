@@ -226,7 +226,8 @@ main.main()
         return output.returncode, data
 
     def wait_ok():
-        deadline = time.monotonic() + 35
+        # Allow Docker's startup healthcheck window on a loaded CI host.
+        deadline = time.monotonic() + 100
         while True:
             code, data = report()
             if code == 0:
