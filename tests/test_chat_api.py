@@ -143,6 +143,8 @@ async def test_history_message_contract_and_backwards_cursor(
     newest = await client.get(url, headers=owner, params={"limit": 2})
     assert newest.status_code == 200
     assert [msg["id"] for msg in newest.json()["items"]] == ids[3:]
+    assert newest.json()["last_read_message_id"] is None
+    assert newest.json()["first_unread_message_id"] == ids[0]
     msg = newest.json()["items"][-1]
     assert set(msg) == {
         "id", "conversation_id", "direction", "kind", "text", "caption", "created_at",
@@ -163,6 +165,13 @@ async def test_history_message_contract_and_backwards_cursor(
     })
     assert [msg["id"] for msg in oldest.json()["items"]] == ids[:1]
     assert oldest.json()["next_cursor"] is None
+    assert oldest.json()["first_unread_message_id"] == ids[0]
+    assert (await client.post(url.removesuffix("/messages") + "/read", headers=owner,
+                              json={"last_read_message_id": ids[1]})).status_code == 200
+    own = (await client.get(url, headers=owner, params={"limit": 2})).json()
+    assert own["last_read_message_id"] == ids[1]
+    assert own["first_unread_message_id"] == ids[2]
+    assert (await client.get(url, headers=admin, params={"limit": 2})).json() == newest.json()
 
 
 @pytest.mark.asyncio
@@ -235,7 +244,9 @@ async def test_conversation_auth_revocation_not_found_and_invalid_cursor(
     conv = (await client.post("/api/admin/conversations", headers=valid,
                               json={"user_id": user_ids[0]})).json()["conversation_id"]
     url = f"/api/admin/conversations/{conv}/messages"
-    assert (await client.get(url, headers=valid)).json() == {"items": [], "next_cursor": None}
+    assert (await client.get(url, headers=valid)).json() == {
+        "items": [], "next_cursor": None, "last_read_message_id": None, "first_unread_message_id": None,
+    }
     for params in ({"limit": 0}, {"limit": 101}, {"cursor": "@@bad@@"}):
         assert (await client.get("/api/admin/conversations", headers=valid, params=params)).status_code == 422
     for params in ({"limit": 0}, {"limit": 101}, {"before": "***bad***"}):

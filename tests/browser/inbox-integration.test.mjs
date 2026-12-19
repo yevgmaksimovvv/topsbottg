@@ -351,8 +351,13 @@ async function withBackend(run) {
           const all = messagesFor(cid).filter((message) => before === null ||
             message.id < Number(before)).sort((a, b) => a.id - b.id);
           const page = all.slice(-limit);
+          const through = db.seen.get(actor).get(cid) ?? null;
+          const firstUnread = messagesFor(cid).filter((message) =>
+            message.direction === "incoming" && message.id > (through ?? 0))
+            .sort((a, b) => a.id - b.id)[0]?.id ?? null;
           return json(route, { items: page,
-            next_cursor: all.length > page.length ? String(page[0].id) : null });
+            next_cursor: all.length > page.length ? String(page[0].id) : null,
+            last_read_message_id: through, first_unread_message_id: firstUnread });
         }
         if (action === "attachments" && method === "POST") {
           const rawType = req.headers()["content-type"] || "";
@@ -552,6 +557,125 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
   });
 });
 
+
+test("History advances through 201 and 212 only after both are seen while the list fails", async () => {
+  await withBackend(async ({ db, createPage, unreadFor }) => {
+    db.messages = [incoming(201), ...Array.from({ length: 10 }, (_, index) => ({
+      ...incoming(202 + index), direction: "outgoing", delivery_status: "sent",
+      text: "Строка длинного ответа\n".repeat(12),
+    }))];
+    const { page } = await createPage(123, 390);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="211"]').waitFor();
+    assert.equal(unreadFor(123, 11), 1);
+
+    db.failList = true;
+    db.messages.push(incoming(212));
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator('[data-inbox-message="212"]').waitFor();
+    assert.equal(await page.locator(".inbox-unread-divider + article").getAttribute("data-inbox-message"),
+      "201");
+    assert.equal(db.requests.filter((entry) => entry.path.endsWith("/11/read")).length, 0);
+    assert.equal(unreadFor(123, 11), 2);
+
+    const saved = page.waitForRequest((req) => req.method() === "POST" && req.url().endsWith("/11/read"));
+    await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
+    assert.equal((await saved).postDataJSON().last_read_message_id, 212);
+    await page.waitForFunction(() => document.getElementById("inbox-unread").textContent === "0");
+    assert.equal(await page.locator(".inbox-unread-divider").count(), 0);
+    assert.equal(unreadFor(123, 11), 0);
+    assert.equal(unreadFor(555, 11), 2);
+
+    db.failList = false;
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").waitFor();
+    assert.equal(await page.locator("#inbox-conversations .inbox-count").count(), 0);
+  });
+});
+
+test("Failed or superseded history cannot use fresh list data to advance the marker", async () => {
+  await withBackend(async ({ db, createPage, unreadFor }) => {
+    db.messages = [incoming(201), { ...incoming(202), direction: "outgoing",
+      delivery_status: "sent", text: "Длинный ответ\n".repeat(110) }];
+    const { page } = await createPage(123);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="202"]').waitFor();
+
+    const historyUrl = /\/api\/admin\/conversations\/11\/messages\?/;
+    const failHistory = (route) => route.fulfill({ json: { detail: "История недоступна" }, status: 500 });
+    await page.route(historyUrl, failHistory);
+    db.messages.push(incoming(212));
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "История недоступна");
+    await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
+    assert.equal(unreadFor(123, 11), 2);
+    assert.equal(db.requests.filter((entry) => entry.path.endsWith("/11/read")).length, 0);
+    await page.unroute(historyUrl, failHistory);
+
+    let releaseResponse;
+    const mayRespond = new Promise((resolve) => { releaseResponse = resolve; });
+    let notifyStarted;
+    const requested = new Promise((resolve) => { notifyStarted = resolve; });
+    const delayHistory = async (route) => {
+      notifyStarted();
+      await mayRespond;
+      await route.fulfill({ json: {
+        items: [incoming(201), incoming(212)], next_cursor: null,
+        last_read_message_id: null, first_unread_message_id: 201,
+      } }).catch(() => {});
+    };
+    await page.route(historyUrl, delayHistory);
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await requested;
+    try {
+      await page.locator("#inbox-back").click();
+      await page.locator("#inbox-conversations").getByText("Иван Иванов").click();
+      await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "Сообщений пока нет.");
+    } finally {
+      releaseResponse();
+      await page.unroute(historyUrl, delayHistory);
+    }
+    assert.equal(await page.locator("#inbox-title").textContent(), "Иван Иванов");
+    assert.equal(await page.locator("#inbox-messages article").count(), 0);
+    assert.equal(unreadFor(123, 11), 2);
+
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="212"]').waitFor();
+    await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => document.getElementById("inbox-unread").textContent === "0");
+    assert.equal(unreadFor(123, 11), 0);
+  });
+});
+
+test("A second window reconciles a newer marker for the same admin on focus", async () => {
+  await withBackend(async ({ db, createPage, unreadFor }) => {
+    db.messages = [incoming(201), { ...incoming(211), direction: "outgoing",
+      delivery_status: "sent", text: "Длинный ответ\n".repeat(110) }, incoming(212)];
+    const { page: first } = await createPage(123);
+    const { page: other } = await createPage(123);
+    for (const page of [first, other]) {
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await page.locator('[data-inbox-message="212"]').waitFor();
+      assert.equal(await page.locator("#inbox-unread").textContent(), "2");
+    }
+    await first.bringToFront();
+    await first.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
+    await first.waitForFunction(() => document.getElementById("inbox-unread").textContent === "0");
+    assert.equal(unreadFor(555, 11), 2);
+    assert.equal(await other.locator("#inbox-unread").textContent(), "2");
+
+    await other.bringToFront();
+    // Headless Chromium gives separate browser contexts focus independently.
+    await other.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await other.waitForFunction(() => document.getElementById("inbox-unread").textContent === "0");
+    assert.equal(await other.locator(".inbox-unread-divider").count(), 0);
+    assert.equal(unreadFor(555, 11), 2);
+  });
+});
 
 test("More than 50 unread messages require continuous actual viewing; other admin is independent", async () => {
   await withBackend(async ({ db, createPage, unreadFor }) => {
@@ -881,7 +1005,7 @@ test("New dialog search is paginated and isolated from payout selection", async 
     assert.equal(await page.locator(".inbox-new-user").count(), 1);
     await page.locator("[data-inbox-new-user='3']").click();
     await page.locator("#inbox-title").getByText("Новый Пользователь").waitFor();
-    await page.locator("#inbox-history-status").getByText("Сообщений пока нет.").waitFor();
+    await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "Сообщений пока нет.");
 
     assert.deepEqual(await page.evaluate(async () => {
       const { state } = await import("/miniapp/js/store.js");

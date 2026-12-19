@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from topsbottg.models import ChatMessage, Conversation, ConversationRead
 from topsbottg.services import queue_admin_event
@@ -135,9 +136,10 @@ async def record_incoming_message(
 
 
 async def list_conversation_messages(
-    session: AsyncSession, *, conversation_id: int, before_id: int | None = None, limit: int = 50
-) -> tuple[list[ChatMessage], int | None]:
-    """Page backward by internal ID; return each page in ascending ID order."""
+    session: AsyncSession, *, conversation_id: int, admin_telegram_id: int,
+    before_id: int | None = None, limit: int = 50,
+) -> tuple[list[ChatMessage], int | None, int | None, int | None]:
+    """Page backward by ID with the reader's marker and first unread incoming ID."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     if before_id is not None and before_id <= 0:
@@ -146,14 +148,38 @@ async def list_conversation_messages(
     query = select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
     if before_id is not None:
         query = query.where(ChatMessage.id < before_id)
-    rows = list((await session.scalars(query.order_by(ChatMessage.id.desc()).limit(limit + 1))).all())
-    page = list(reversed(rows[:limit]))
-    return page, page[0].id if len(rows) > limit else None
+    page = query.order_by(ChatMessage.id.desc()).limit(limit + 1).subquery()
+    message = aliased(ChatMessage, page)
+    marker = _read_marker(conversation_id, admin_telegram_id)
+    first_unread = (
+        select(func.min(ChatMessage.id))
+        .where(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.direction == "incoming",
+            ChatMessage.id > func.coalesce(marker, 0),
+        )
+        .scalar_subquery()
+    )
+    # PostgreSQL READ COMMITTED gives each statement its own snapshot. Keep the
+    # page and the read boundary in one statement, even when the page is empty.
+    boundary = select(
+        marker.label("last_read_message_id"),
+        first_unread.label("first_unread_message_id"),
+    ).subquery()
+    rows = (await session.execute(
+        select(message, boundary.c.last_read_message_id, boundary.c.first_unread_message_id)
+        .select_from(boundary)
+        .outerjoin(message, true())
+        .order_by(message.id.desc())
+    )).all()
+    _, last_read_id, first_unread_id = rows[0]
+    messages = [row[0] for row in reversed(rows[:limit]) if row[0] is not None]
+    next_id = messages[0].id if len(rows) > limit else None
+    return messages, next_id, last_read_id, first_unread_id
 
 
-async def get_unread_count(session: AsyncSession, *, conversation_id: int, admin_telegram_id: int) -> int:
-    """Count only incoming messages newer than this administrator's read marker."""
-    marker = (
+def _read_marker(conversation_id: int, admin_telegram_id: int):
+    return (
         select(ConversationRead.last_read_message_id)
         .where(
             ConversationRead.conversation_id == conversation_id,
@@ -161,6 +187,11 @@ async def get_unread_count(session: AsyncSession, *, conversation_id: int, admin
         )
         .scalar_subquery()
     )
+
+
+async def get_unread_count(session: AsyncSession, *, conversation_id: int, admin_telegram_id: int) -> int:
+    """Count only incoming messages newer than this administrator's read marker."""
+    marker = _read_marker(conversation_id, admin_telegram_id)
     count = await session.scalar(
         select(func.count(ChatMessage.id)).where(
             ChatMessage.conversation_id == conversation_id,
