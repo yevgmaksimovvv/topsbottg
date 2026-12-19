@@ -113,6 +113,8 @@ export function syncViewportVariables() {
   const visualViewport = window.visualViewport;
   const visibleHeight = visualViewport?.height || window.innerHeight;
   const height = Math.round(Math.min(webApp?.viewportHeight || visibleHeight, visibleHeight));
+  // Update the dialog's desktop height here so the inbox can read its prior scroll position.
+  root.setProperty("--app-layout-height", `${window.innerHeight}px`);
   root.setProperty("--app-viewport-height", `${height}px`);
   const keyboardInset = visualViewport
     ? Math.max(

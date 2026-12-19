@@ -2714,6 +2714,26 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
       await setHeight(844);
     }
 
+    const resizeWindow = async (height) => {
+      await page.setViewportSize({ width: 1280, height });
+      await page.waitForFunction((height) =>
+        document.documentElement.style.getPropertyValue("--app-viewport-height") === height + "px", height);
+    };
+    for (const height of [430, 844]) {
+      await resizeWindow(height);
+      assert.equal(await history.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 2), true);
+      const message = await last.boundingBox();
+      const bounds = await history.boundingBox();
+      assert.ok(message.y + message.height <= bounds.y + bounds.height + 1);
+    }
+    await history.press("Home");
+    await page.waitForFunction(() => document.getElementById("inbox-history").scrollTop === 0);
+    await page.locator("#inbox-text").focus();
+    for (const height of [430, 844]) {
+      await resizeWindow(height);
+      assert.equal(await history.evaluate((node) => node.scrollTop), 0);
+    }
+
     await page.keyboard.press("Escape");
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     await opener.press("Enter");
@@ -2783,5 +2803,41 @@ test("Telegram themeChanged keeps attachment text and action fills readable for 
       const selectedAccent = accent.slice(1).match(/../g).map((hex) => parseInt(hex, 16));
       assert.equal(pairs[2][1], "rgb(" + selectedAccent.join(", ") + ")");
     }
+  });
+});
+
+test("Photo close has its own two-color keyboard focus indicator", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL1swAAAABJRU5ErkJggg==", "base64");
+    db.messages.push({
+      ...incoming(203), kind: "photo", text: null,
+      attachment: { kind: "photo", size: image.length, mime_type: "image/png", available: true, width: 1, height: 1 },
+    });
+    db.media.set(203, { type: "image/png", content: image });
+    const { page } = await createPage(123, 390);
+    await page.evaluate(() => {
+      const app = window.Telegram.WebApp;
+      app.themeParams = { button_color: "#16191d" };
+      for (const callback of app.__callbacks.themeChanged) callback();
+    });
+
+    await page.locator("#inbox-open").press("Enter");
+    await page.locator('[data-inbox-conversation="11"]').press("Enter");
+    const photo = page.locator('[data-inbox-view-photo="203"]');
+    await photo.locator('img[src^="blob:"]').waitFor();
+    await photo.press("Enter");
+    const close = page.getByRole("button", { name: "Закрыть просмотр" });
+    await close.waitFor();
+    assert.equal(await close.evaluate((node) => node === document.activeElement), true);
+    const indicator = await close.evaluate((node) => {
+      const style = getComputedStyle(node);
+      return [node.matches(":focus-visible"), style.outline, style.boxShadow];
+    });
+    assert.deepEqual(indicator, [true, "rgb(255, 255, 255) solid 2px", "rgb(0, 0, 0) 0px 0px 0px 4px"]);
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: resolve(screenshots, "inbox-photo-close-focus-390.png") });
+    await page.keyboard.press("Enter");
+    assert.equal(await close.isVisible(), false);
+    assert.equal(await photo.evaluate((node) => node === document.activeElement), true);
   });
 });
