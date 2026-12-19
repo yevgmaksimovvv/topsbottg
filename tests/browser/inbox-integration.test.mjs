@@ -20,6 +20,12 @@ const incoming = (id, conversation_id = 11) => ({
   delivery_error_code: null, attachment: null,
 });
 
+const draftPayout = (id) => ({
+  id, status: "draft", workflow_state: "draft",
+  period_start_day: 1, period_start_month: 11,
+  period_end_day: 7, period_end_month: 11, recipient_count: 0,
+});
+
 async function withBackend(run) {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
@@ -426,6 +432,7 @@ async function withBackend(run) {
 
 test("HTTP inbox, SSE delivery, independent admin read markers, reload and navigation", async () => {
   await withBackend(async ({ db, createPage, unreadFor }) => {
+    db.payouts.push(draftPayout(71));
     const owner = await createPage(123, 390);
     const admin = await createPage(555, 1280);
     const a = owner.page, b = admin.page;
@@ -466,9 +473,11 @@ test("HTTP inbox, SSE delivery, independent admin read markers, reload and navig
     await a.locator("#inbox-history [data-inbox-message='203']").waitFor();
     assert.equal(await b.locator("#inbox-unread").innerText(), "3");
 
+    const selectedRefresh = a.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/admin/payouts/71" && response.ok(),
+    );
     await a.evaluate(() => window.__sse.at(-1).onerror());
-    await a.waitForFunction(() => window.__sse.length >= 2);
-    await a.evaluate(() => window.__sse.at(-1).emit("open", {}));
+    await selectedRefresh;
     await a.locator("#inbox-history [data-inbox-message='203']").waitFor();
     assert.deepEqual(await a.evaluate(async () => {
       const { state } = await import("/miniapp/js/store.js");
@@ -652,11 +661,7 @@ test("SSE reconnects after short failures and refetches current admin state", as
 
 test("SSE reconnect clears a selected payout deleted by another admin", async () => {
   await withBackend(async ({ db, createPage }) => {
-    db.payouts.push({
-      id: 42, status: "draft", workflow_state: "draft",
-      period_start_day: 1, period_start_month: 11,
-      period_end_day: 7, period_end_month: 11, recipient_count: 0,
-    });
+    db.payouts.push(draftPayout(42));
     const { page, errors } = await createPage(123);
     const { page: otherAdmin } = await createPage(555);
     await page.locator('[data-mobile-view="payouts"]').click();

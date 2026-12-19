@@ -14,6 +14,11 @@ const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript
 async function withPage(run) {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
+    if (path === "/api/admin/events" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": connected\n\n");
+      return;
+    }
     const file = resolve(root, path.replace(/^\/miniapp\/?/, "") || "index.html");
     if (file !== resolve(root, "index.html") && !file.startsWith(root + sep))
       return res.writeHead(403).end();
@@ -73,7 +78,7 @@ async function withPage(run) {
       else if (path === "/api/admin/events-token")
         data = { token: "fixture", expires_in: 60 };
       else if (path === "/api/admin/events")
-        return route.fulfill({ status: 200, contentType: "text/event-stream", body: ":connected\n\n" });
+        return route.continue();
       return route.fulfill({
         status: data === null ? 501 : 200,
         contentType: "application/json",
