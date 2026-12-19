@@ -121,6 +121,7 @@ function showConfirmation({
   recipients = null,
   confirmDisabled = false,
   hideClose = false,
+  pendingMessage = "",
   confirmLabel,
   focusFallback = "",
   focusOrigin = document.activeElement,
@@ -149,13 +150,25 @@ function showConfirmation({
   confirmButton.disabled = confirmDisabled;
   const closeButton = dialog.querySelector(".dialog-close");
   if (closeButton) closeButton.classList.toggle("hidden", hideClose);
-  dialog.querySelectorAll("[data-dialog-cancel]").forEach((button) => {
-    button.onclick = () => dialog.close("cancel");
-  });
+  const cancelButtons = dialog.querySelectorAll("[data-dialog-cancel]");
+  for (const button of cancelButtons) button.onclick = () => dialog.close("cancel");
+  const progress = dialog.querySelector("#dialog-progress");
+  const setPending = (pending) => {
+    dialog.toggleAttribute("data-pending", pending);
+    progress.textContent = pending ? pendingMessage : "";
+    progress.hidden = !pending;
+    if (pending) progress.focus();
+    for (const button of cancelButtons) button.disabled = pending;
+  };
+  setPending(false);
+  dialog.oncancel = (event) => {
+    if (dialog.hasAttribute("data-pending")) event.preventDefault();
+  };
   const handleConfirm = async () => {
     if (state.dialogBusy) return;
     state.dialogBusy = true;
     confirmButton.disabled = true;
+    if (pendingMessage) setPending(true);
     try {
       const reopen = await onConfirm();
       if (dialog.open && confirmButton.onclick === handleConfirm) {
@@ -164,7 +177,10 @@ function showConfirmation({
       }
     } finally {
       state.dialogBusy = false;
-      if (confirmButton.onclick === handleConfirm) confirmButton.disabled = confirmDisabled;
+      if (confirmButton.onclick === handleConfirm) {
+        confirmButton.disabled = confirmDisabled;
+        if (pendingMessage) setPending(false);
+      }
     }
   };
   confirmButton.onclick = handleConfirm;
@@ -310,6 +326,7 @@ function bindEvents() {
             warning: "Записи о получателях и выплатах сохранятся. Отправленные сообщения нельзя отозвать. Переводы не отменяются.",
             confirmLabel: historyAction.label,
             cancelLabel: historyAction.cancelLabel,
+            pendingMessage: "Скрываем выплату…",
             focusFallback: `[data-payout-history-menu="${payoutId}"] summary`,
             onConfirm: async () => {
               if (state.initData !== initData) return;
@@ -317,13 +334,19 @@ function bindEvents() {
                 await deleteSelectedPayout(payoutId, expectedStatus);
               } catch (error) {
                 if (state.initData !== initData) return;
-                setToast(error.status === 404
-                  ? "Выплата больше недоступна. История обновляется."
-                  : error.message || "Не удалось скрыть выплату.", "error");
-                renderApp();
-                if (error.status === 409 || error.status === 404) {
+                const uncertain = !error.status || error.status >= 500;
+                if (uncertain || error.status === 409 || error.status === 404) {
+                  dialog.querySelector("#dialog-progress").textContent = "Обновляем историю выплат…";
                   await scheduleAdminStateRefresh();
+                  if (state.initData !== initData) return;
                 }
+                const message = uncertain
+                  ? "Не удалось подтвердить скрытие. Проверьте историю выплат."
+                  : error.status === 404
+                    ? "Выплата больше недоступна."
+                    : error.message || "Не удалось скрыть выплату.";
+                setToast(message, "error");
+                renderApp();
               }
             },
           });

@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+
+const frontend = fileURLToPath(new URL("../../frontend/", import.meta.url));
+const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
+const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
+const payout = { id: 72, status: "sent", workflow_state: "awaiting_confirmation", period_label: "01.03–14.03" };
+
+async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width, height: 740 } });
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    const deletes = [];
+    let hidden = false;
+    let respond;
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.addInitScript((colorScheme) => {
+      window.Telegram = {
+        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {}, onEvent() {} },
+      };
+      window.EventSource = class extends EventTarget {
+        static CLOSED = 2;
+        close() {}
+      };
+    }, theme);
+    await page.route("https://telegram.org/**", (route) => route.abort());
+    await page.route("http://payout.test/miniapp/**", (route) => {
+      const file = new URL(route.request().url()).pathname.slice("/miniapp/".length) || "index.html";
+      return route.fulfill({ path: resolve(frontend, file), contentType: mime[extname(file)] });
+    });
+    await page.route("**/api/**", (route) => {
+      const { pathname, searchParams } = new URL(route.request().url());
+      if (route.request().method() === "DELETE") {
+        assert.equal(pathname, "/api/admin/payouts/72");
+        deletes.push(searchParams.get("expected_status"));
+        return respond(route);
+      }
+      const responses = {
+        "/api/admin/me": { telegram_user_id: 123, role: "owner", is_admin: true },
+        "/api/admin/events-token": { expires_in: 300 },
+        "/api/admin/study-groups": [],
+        "/api/admin/users": { items: [], offset: 0, has_more: false },
+        "/api/admin/conversations/summary": { unread_count: 0 },
+        "/api/admin/payouts": hidden ? [] : [payout],
+        "/api/admin/payouts/72": { payout, recipients: [] },
+      };
+      assert.ok(Object.hasOwn(responses, pathname), `Unexpected API route: ${pathname}`);
+      return route.fulfill({ json: responses[pathname] });
+    });
+
+    await page.goto("http://payout.test/miniapp/");
+    await page.locator('[data-mobile-view="payouts"]').click();
+    const row = page.locator('button[data-payout-id="72"]');
+    await row.click();
+    const more = page.locator('[data-payout-history-menu="72"] summary');
+    const dialog = page.locator("#confirm-dialog");
+    const back = dialog.getByRole("button", { name: "Назад" });
+    const close = dialog.getByRole("button", { name: "Закрыть" });
+    const confirm = dialog.getByRole("button", { name: "Отменить и скрыть" });
+    const open = async () => {
+      await more.click();
+      await page.getByRole("button", { name: "Отменить и скрыть", exact: true }).click();
+      await dialog.waitFor();
+    };
+    const delayDelete = () => {
+      const entered = Promise.withResolvers();
+      respond = (route) => new Promise((done, reject) => {
+        entered.resolve(async (status) => {
+          if (status === 204) hidden = true;
+          try {
+            if (status) await route.fulfill({ status, body: status === 204 ? "" : "{}" });
+            else await route.abort();
+            done();
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      return entered.promise;
+    };
+    await scenario({ page, row, more, dialog, back, close, confirm, open, delayDelete, deletes });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+
+for (const width of [320, 390, 768, 1280]) {
+  for (const theme of ["light", "dark"]) {
+    test(`hiding a payout shows progress and blocks dismissal at ${width}px ${theme}`, async () => {
+      await withHistory({ width, theme }, async ({ page, row, more, dialog, back, close, confirm, open, delayDelete, deletes }) => {
+        await open();
+        assert.equal(await back.evaluate((button) => button === document.activeElement), true);
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
+        assert.equal(await more.isVisible(), true);
+        assert.deepEqual(deletes, []);
+
+        await open();
+        const started = delayDelete();
+        await confirm.click();
+        const release = await started;
+        try {
+          const progress = dialog.getByText("Скрываем выплату…", { exact: true });
+          await progress.waitFor();
+          assert.equal(await progress.evaluate((element) => element === document.activeElement), true);
+          for (const button of [back, close, confirm]) {
+            assert.equal(await button.isDisabled(), true);
+            const { x, y, width, height } = await button.boundingBox();
+            await page.mouse.click(x + width / 2, y + height / 2);
+          }
+          await page.keyboard.press("Escape");
+          await page.keyboard.press("Enter");
+          assert.equal(await dialog.isVisible(), true);
+          assert.equal(await row.isVisible(), true);
+          assert.deepEqual(deletes, ["sent"]);
+          const box = await dialog.boundingBox();
+          assert.ok(box.x >= 0 && box.x + box.width <= width + 1);
+          assert.ok(box.y >= 0 && box.y + box.height <= 741);
+          await mkdir(evidence, { recursive: true });
+          await page.screenshot({ path: resolve(evidence, `payout-hide-pending-${theme}-${width}.png`) });
+        } finally {
+          await release(204);
+        }
+        await dialog.waitFor({ state: "hidden" });
+        await row.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
+        assert.deepEqual(deletes, ["sent"]);
+      });
+    });
+  }
+}
+
+for (const failure of [401, 403, 503, "timeout"]) {
+  test(`payout hide recovers after ${failure}`, async () => {
+    await withHistory({}, async ({ page, row, dialog, back, close, confirm, open, delayDelete, deletes }) => {
+      if (failure === "timeout") await page.clock.install();
+      await open();
+      const started = delayDelete();
+      await confirm.click();
+      const release = await started;
+      const accessLost = failure === 401 || failure === 403;
+      const refreshed = !accessLost && page.waitForResponse(
+        (response) => new URL(response.url()).pathname === "/api/admin/payouts" && response.ok(),
+      );
+      if (failure === "timeout") {
+        await page.clock.fastForward(15001);
+        await dialog.waitFor({ state: "hidden" });
+        await release();
+      } else {
+        await release(failure);
+      }
+      await dialog.waitFor({ state: "hidden" });
+      assert.deepEqual(deletes, ["sent"]);
+      if (accessLost) {
+        await row.waitFor({ state: "hidden" });
+        const message = failure === 401 ? "Требуется вход через Telegram." : "Недостаточно прав администратора.";
+        await page.getByText(message, { exact: true }).waitFor();
+        return;
+      }
+      await refreshed;
+      await page.getByText("Не удалось подтвердить скрытие. Проверьте историю выплат.", { exact: true }).waitFor();
+      await open();
+      assert.equal(await back.isEnabled(), true);
+      assert.equal(await close.isEnabled(), true);
+      assert.equal(await confirm.isEnabled(), true);
+      await back.click();
+      await dialog.waitFor({ state: "hidden" });
+      assert.deepEqual(deletes, ["sent"]);
+    });
+  });
+}
