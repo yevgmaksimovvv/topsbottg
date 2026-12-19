@@ -65,6 +65,7 @@ from topsbottg.services import (
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
+    PayoutHideConflict,
     SnapshotVersionConflict,
     add_recipients,
     cancel_payout,
@@ -965,6 +966,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
     @app.delete("/api/admin/payouts/{payout_id}", status_code=204)
     async def admin_delete_payout(
         payout_id: int,
+        expected_status: PayoutStatus,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> None:
@@ -974,8 +976,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             if payout is None:
                 raise HTTPException(status_code=404, detail="payout not found")
             try:
-                await delete_payout(session, payout, actor_telegram_id=actor_id)
-            except PayoutClosedConflict as exc:
+                await delete_payout(session, payout, actor_telegram_id=actor_id, expected_status=expected_status)
+            except PayoutHideConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

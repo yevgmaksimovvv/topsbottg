@@ -380,13 +380,39 @@ textarea::placeholder {
   white-space: normal;
   overflow-wrap: normal;
 }
-.history-payout-actions [data-action="delete-payout"] {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+.history-payout-menu {
+  position: relative;
+  min-width: 90px;
 }
-.history-payout-actions .button:disabled {
-  color: var(--muted);
-  border-color: var(--border);
+.history-payout-menu summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  list-style: none;
+  cursor: pointer;
+}
+.history-payout-menu summary::-webkit-details-marker {
+  display: none;
+}
+.history-payout-menu-content {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0;
+  top: calc(100% + 4px);
+  display: grid;
+  width: max-content;
+  max-width: 220px;
+  padding: 6px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.history-payout-menu-content .button {
+  background: var(--surface);
+}
+.history-payout-menu-content span {
+  padding: 8px;
 }
 .snapshot-updated {
   margin: 0 0 8px;

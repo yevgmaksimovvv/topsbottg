@@ -84,7 +84,8 @@ async function readErrorMessage(response) {
         const detail = (await response.json())?.detail;
         if (detail === "payout_closed") return "Выплата закрыта. Отметка оплаты недоступна.";
         if (detail === "payout_cancelled") return "Выплата отменена. Отметка оплаты недоступна.";
-        if (detail === "payout_sending") return "Нельзя удалить выплату до завершения рассылки.";
+        if (detail === "payout_sending") return "Дождитесь завершения рассылки, чтобы скрыть выплату.";
+        if (detail === "payout_status_changed") return "Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.";
         if (detail && detail !== "payment_details_changed")
           return safeDetailMessage(detail);
       } catch {
@@ -449,12 +450,16 @@ function clearPayoutAccess(message) {
   clearPayoutSelection();
 }
 
-export async function deleteSelectedPayout(payoutId) {
+export async function deleteSelectedPayout(payoutId, expectedStatus) {
   const id = Number(payoutId);
   if (!canUseApi() || !Number.isInteger(id) || id < 1) return false;
-  await api(`/admin/payouts/${id}`, { method: "DELETE" });
+  const initData = state.initData;
+  await api(`/admin/payouts/${id}?${new URLSearchParams({ expected_status: expectedStatus })}`, {
+    method: "DELETE",
+  });
+  if (state.initData !== initData) return false;
   removePayoutFromHistory(id);
-  setToast(`Выплата #${id} удалена из истории.`, "success");
+  setToast(`Выплата #${id} скрыта из истории.`, "success");
   renderApp();
   void schedulePayoutsRefresh({ silent: true });
   return true;

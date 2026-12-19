@@ -11,7 +11,7 @@ from test_payout_additional import FakeTelegram, make_payout
 
 import topsbottg.services as services
 from topsbottg.api import create_app
-from topsbottg.models import Base, Payout, PayoutReadyNotification
+from topsbottg.models import AuditLog, Base, Payout, PayoutReadyNotification
 from topsbottg.services import (
     claim_pending_recipients,
     claim_ready_notifications,
@@ -160,7 +160,9 @@ async def test_additional_races_lifecycle_actions(
     path = f"/api/admin/payouts/{payout.id}"
 
     def lifecycle(client):
-        return client.delete(path) if operation == "delete" else client.post(f"{path}/{operation}")
+        if operation == "delete":
+            return client.delete(path, params={"expected_status": "sent"})
+        return client.post(f"{path}/{operation}")
 
     def additional(client):
         return client.post(f"{path}/send-additional", json={"user_ids": [users[1].id]})
@@ -304,3 +306,28 @@ async def test_ready_delivery_serializes_with_additional(pg_payouts, settings, m
             assert old is None
         else:
             assert old.delivered_at is not None
+
+
+async def test_hide_checks_status_after_acquiring_payout_row_lock(pg_payouts, settings, admin_headers):
+    first, second, wait_locked = pg_payouts
+    payout, _, _ = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+
+    async with first() as session, api_client(settings, second, admin_headers) as client:
+        changed = await session.get(Payout, payout.id)
+        changed.status = "completed"
+        await session.flush()
+        async with asyncio.TaskGroup() as tasks:
+            response = tasks.create_task(client.delete(path, params={"expected_status": "sent"}))
+            try:
+                await wait_locked()
+            finally:
+                await session.commit()
+        assert response.result().status_code == 409
+        assert response.result().json()["detail"] == "payout_status_changed"
+
+    async with second() as session:
+        current = await session.get(Payout, payout.id)
+        assert current.status == "completed"
+        assert current.deleted_at is None
+        assert await session.scalar(select(AuditLog.id).where(AuditLog.action == "delete_payout")) is None

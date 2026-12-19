@@ -121,7 +121,7 @@ async def test_notification_is_revalidated_after_claim_before_send_on_postgres(s
         async with sessions() as session:
             payout = await session.get(Payout, payout_id)
             assert payout is not None
-            await delete_payout(session, payout, actor_telegram_id=1)
+            await delete_payout(session, payout, actor_telegram_id=1, expected_status=PayoutStatus.sent)
             await session.commit()
 
         class NeverSend:
@@ -272,7 +272,7 @@ async def test_postgres_delete_waits_for_inflight_ready_notification(settings):
             async with factories[1]() as session, payout_send_lock(payout_id, session):
                 payout = await session.get(Payout, payout_id)
                 assert payout is not None
-                await delete_payout(session, payout, actor_telegram_id=2)
+                await delete_payout(session, payout, actor_telegram_id=2, expected_status=PayoutStatus.sent)
 
         tasks = [asyncio.create_task(send_notice()), asyncio.create_task(delete_after_send_started())]
         await asyncio.wait_for(entered.wait(), timeout=5)

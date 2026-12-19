@@ -37,7 +37,7 @@ async def test_delete_hides_payout_but_keeps_financial_and_audit_records(session
         payout_id, recipient_id = payout.id, recipient.id
     async with session_factory() as session:
         payout = await session.get(Payout, payout_id)
-        await delete_payout(session, payout, actor_telegram_id=123)
+        await delete_payout(session, payout, actor_telegram_id=123, expected_status=PayoutStatus.completed)
         await session.commit()
         assert await get_payout(session, payout_id) is None
         assert all(item.id != payout_id for item in await list_payouts(session))
@@ -222,3 +222,64 @@ async def test_add_recipients_rejected_after_payout_sent(client, session_factory
     assert response.status_code == 409
     async with session_factory() as session:
         assert await session.scalar(select(PayoutRecipient.id).where(PayoutRecipient.payout_id == payout_id)) is None
+
+
+@pytest.mark.parametrize(
+    ("reviewed", "current", "result", "conflict"),
+    [
+        ("draft", "draft", "draft", None),
+        ("sent", "sent", "cancelled", None),
+        ("partially_failed", "partially_failed", "cancelled", None),
+        ("completed", "completed", "completed", None),
+        ("cancelled", "cancelled", "cancelled", None),
+        ("sending", "sending", "sending", "payout_sending"),
+        ("draft", "sent", "sent", "payout_status_changed"),
+        ("sent", "completed", "completed", "payout_status_changed"),
+        ("sent", "sending", "sending", "payout_sending"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hide_payout_effect_and_preserved_snapshot(
+    client, session_factory, admin_init_data, non_admin_init_data, reviewed, current, result, conflict
+):
+    snapshot = {"raw_payment_details": "Синтетический снимок"}
+    async with session_factory() as session:
+        payout = await create_payout(
+            session,
+            actor_telegram_id=123,
+            payload={"period_start_day": 1, "period_start_month": 3, "period_end_day": 14, "period_end_month": 3},
+        )
+        user = await get_or_create_user(session, 10001, "Тестовый получатель")
+        [recipient] = await add_recipients(session, payout, [user.id])
+        payout.status = current
+        recipient.payment_profile_snapshot = snapshot
+        recipient.payment_snapshot_version = 3
+        await session.commit()
+        payout_id, recipient_id = payout.id, recipient.id
+
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    path = f"/api/admin/payouts/{payout_id}"
+    for params in ({}, {"expected_status": "unknown"}):
+        assert (await client.delete(path, headers=headers, params=params)).status_code == 422
+    params = {"expected_status": reviewed}
+    assert (await client.delete(path, params=params)).status_code == 401
+    assert (await client.delete(
+        path, headers={"X-Telegram-Init-Data": non_admin_init_data}, params=params
+    )).status_code == 403
+    response = await client.delete(path, headers=headers, params=params)
+    if conflict:
+        assert response.status_code == 409
+        assert response.json()["detail"] == conflict
+    else:
+        assert response.status_code == 204
+
+    async with session_factory() as session:
+        payout = await session.get(Payout, payout_id)
+        recipient = await session.get(PayoutRecipient, recipient_id)
+        assert payout.status == result
+        assert (payout.deleted_at is None) == bool(conflict)
+        assert recipient.payment_profile_snapshot == snapshot
+        assert recipient.payment_snapshot_version == 3
+        audit = await session.scalar(select(AuditLog).where(AuditLog.action == "delete_payout"))
+        assert (audit is None) == bool(conflict)
+    assert (await client.get(path, headers=headers)).status_code == (200 if conflict else 404)

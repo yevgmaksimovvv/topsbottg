@@ -1,6 +1,7 @@
 import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
+import { historyPayoutAction } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -29,6 +30,7 @@ import {
   markPaid,
   clearPayoutSelection,
   deleteSelectedPayout,
+  scheduleAdminStateRefresh,
   selectPayout,
   isSelectedPayoutRefreshing,
   startAdminEvents,
@@ -112,6 +114,7 @@ async function copyRecipientPhone(recipientId, payoutId) {
 }
 
 function showConfirmation({
+  cancelLabel = "Отмена",
   title,
   content,
   warning = "",
@@ -166,7 +169,9 @@ function showConfirmation({
     { once: true },
   );
   dialog.showModal();
-  dialog.querySelector(".dialog-actions [data-dialog-cancel]").focus();
+  const cancelButton = dialog.querySelector(".dialog-actions [data-dialog-cancel]");
+  cancelButton.textContent = cancelLabel;
+  cancelButton.focus();
 }
 
 function bindEvents() {
@@ -206,7 +211,25 @@ function bindEvents() {
   bindPeriodInput("period-start", "periodStart");
   bindPeriodInput("period-end", "periodEnd");
 
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      const menu = document.querySelector("[data-payout-history-menu][open]");
+      if (!menu) return;
+      event.preventDefault();
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+    if (event.key === "Enter" && event.repeat && event.target.closest?.("[data-payout-history-menu]")) {
+      event.preventDefault();
+    }
+  });
+  document.getElementById("confirm-dialog").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+  });
+
   document.addEventListener("click", async (event) => {
+    const historyMenu = document.querySelector("[data-payout-history-menu][open]");
+    if (historyMenu && !historyMenu.contains(event.target)) historyMenu.open = false;
     const navigation = event.target.closest("[data-mobile-view]");
     if (navigation) {
       state.activeMobileView = navigation.dataset.mobileView;
@@ -247,19 +270,41 @@ function bindEvents() {
           return;
         case "delete-payout": {
           const payout = state.selectedPayoutDetail?.payout;
-          if (!payout || payout.status === "sending") return;
-          const payoutId = Number(payout.id);
+          const historyAction = historyPayoutAction(payout?.status);
+          const menu = action.closest("[data-payout-history-menu]");
+          const payoutId = Number(payout?.id);
+          const dialog = document.getElementById("confirm-dialog");
+          if (!historyAction || !menu?.open || Number(menu.dataset.payoutHistoryMenu) !== payoutId ||
+              dialog.open || state.dialogBusy) return;
+          if (state.recipientsLoadError) {
+            setToast("Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
+            renderApp();
+            return;
+          }
+          const expectedStatus = payout.status;
+          const initData = state.initData;
+          menu.open = false;
+          menu.querySelector("summary").focus();
           showConfirmation({
-            title: "Удалить выплату?",
-            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)} будет скрыта из истории.`,
-            warning: "История операций сохранится, уже отправленные сообщения и переводы не отменяются.",
-            confirmLabel: "Удалить выплату",
+            title: `${historyAction.label}?`,
+            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}. ${historyAction.effect}`,
+            warning: "Записи о получателях и выплатах сохранятся. Отправленные сообщения нельзя отозвать. Переводы не отменяются.",
+            confirmLabel: historyAction.label,
+            cancelLabel: historyAction.cancelLabel,
+            focusFallback: `[data-payout-history-menu="${payoutId}"] summary`,
             onConfirm: async () => {
-              try { await deleteSelectedPayout(payoutId); }
-              catch (error) {
-                setToast(error.message || "Не удалось удалить выплату.", "error");
+              if (state.initData !== initData) return;
+              try {
+                await deleteSelectedPayout(payoutId, expectedStatus);
+              } catch (error) {
+                if (state.initData !== initData) return;
+                setToast(error.status === 404
+                  ? "Выплата больше недоступна. История обновляется."
+                  : error.message || "Не удалось скрыть выплату.", "error");
                 renderApp();
-                throw error;
+                if (error.status === 409 || error.status === 404) {
+                  await scheduleAdminStateRefresh();
+                }
               }
             },
           });

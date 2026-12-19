@@ -639,15 +639,15 @@ test("responsive Mini App and payout workflows", async (t) => {
           label: rect(":scope > span"),
           actions: rect(".history-payout-actions"),
           clear: rect('[data-action="clear-payout"]'),
-          remove: rect('[data-action="delete-payout"]'),
+          more: rect(".history-payout-menu summary"),
         };
       });
       assert.ok(bounds.scrollWidth <= bounds.viewportWidth, `horizontal overflow in payout actions at ${width}px`);
       assert.ok(bounds.clear.left >= bounds.actions.left - 1, `clear button outside its container at ${width}px`);
-      assert.ok(bounds.remove.right <= bounds.actions.right + 1, `delete button outside its container at ${width}px`);
-      assert.ok(bounds.clear.right <= bounds.remove.left + 1, `payout buttons overlap at ${width}px`);
-      assert.ok(Math.abs(bounds.clear.top - bounds.remove.top) <= 1, `payout buttons not aligned at ${width}px`);
-      assert.ok(Math.abs(bounds.clear.height - bounds.remove.height) <= 1, `payout buttons have different heights at ${width}px`);
+      assert.ok(bounds.more.right <= bounds.actions.right + 1, `more button outside its container at ${width}px`);
+      assert.ok(bounds.clear.right <= bounds.more.left + 1, `payout buttons overlap at ${width}px`);
+      assert.ok(Math.abs(bounds.clear.top - bounds.more.top) <= 1, `payout buttons not aligned at ${width}px`);
+      assert.ok(Math.abs(bounds.clear.height - bounds.more.height) <= 1, `payout buttons have different heights at ${width}px`);
       assert.ok(bounds.clear.height >= 44, `payout button tap target too small at ${width}px`);
       if (width < 760) {
         assert.ok(bounds.actions.top >= bounds.label.bottom - 1, `payout actions overlap description at ${width}px`);
@@ -1722,6 +1722,63 @@ test("responsive Mini App and payout workflows", async (t) => {
         }
       }
     }
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="37"]').click();
+    const payoutToHide = payouts.find((payout) => payout.id === 37);
+    const historyMenu = page.locator('[data-payout-history-menu="37"]');
+    const more = historyMenu.locator("summary");
+    const hide = historyMenu.locator('[data-action="delete-payout"]');
+    const confirmDialog = page.locator("#confirm-dialog");
+    const confirmHide = confirmDialog.locator("#dialog-confirm");
+    const hideRequests = [];
+    await page.route(/\/api\/admin\/payouts\/37\?expected_status=/, async (route) => {
+      const expectedStatus = new URL(route.request().url()).searchParams.get("expected_status");
+      hideRequests.push([route.request().method(), expectedStatus]);
+      if (expectedStatus !== payoutToHide.status) {
+        return route.fulfill({ status: 409, json: { detail: "payout_status_changed" } });
+      }
+      payouts.splice(payouts.indexOf(payoutToHide), 1);
+      return route.fulfill({ status: 204 });
+    });
+    await more.waitFor();
+    assert.equal(await hide.isVisible(), false);
+    await more.press("Enter");
+    await hide.waitFor();
+    assert.equal(await hide.innerText(), "Отменить и скрыть");
+    await hide.press("Escape");
+    assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await hide.isVisible(), false);
+
+    await more.click();
+    await hide.click();
+    assert.equal(await confirmHide.innerText(), "Отменить и скрыть");
+    assert.match(await confirmDialog.locator("#dialog-content").innerText(), /#37.*25.10.*31.10/);
+    const cancelHide = confirmDialog.getByRole("button", { name: "Назад", exact: true });
+    assert.equal(await cancelHide.evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await confirmDialog.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
+    assert.deepEqual(hideRequests, []);
+
+    await more.click();
+    await hide.click();
+    payoutToHide.status = "completed";
+    payoutToHide.workflow_state = "closed";
+    await confirmHide.click();
+    await confirmDialog.waitFor({ state: "hidden" });
+    await waitForToast("Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.");
+    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
+    assert.deepEqual(hideRequests, [["DELETE", "sent"]]);
+    await more.click();
+    assert.equal(await hide.innerText(), "Скрыть из истории");
+    await hide.click();
+    assert.equal(await confirmDialog.getByRole("button", { name: "Отмена", exact: true }).isVisible(), true);
+    await confirmHide.click();
+    await confirmDialog.waitFor({ state: "hidden" });
+    await page.locator('.payout-row[data-payout-id="37"]').waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
+    assert.deepEqual(hideRequests, [["DELETE", "sent"], ["DELETE", "completed"]]);
+
     assert.deepEqual(unhandledApiRequests, [], `Unexpected mocked API routes: ${unhandledApiRequests.join(', ')}`);
     assert.deepEqual(pageErrors, []);
     assert.equal(sendCalls, 3);

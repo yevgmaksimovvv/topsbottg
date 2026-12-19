@@ -251,6 +251,10 @@ class PayoutClosedConflict(ValueError):
     """Payment may not be recorded for a closed or cancelled payout."""
 
 
+class PayoutHideConflict(ValueError):
+    """The payout cannot be hidden with the reviewed status."""
+
+
 class AdditionalPayoutConflict(ValueError):
     """The payout status prevents an additional delivery."""
 
@@ -1813,7 +1817,9 @@ async def finalize_payout_after_worker(session: AsyncSession, payout: Payout) ->
     return payout
 
 
-async def delete_payout(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> None:
+async def delete_payout(
+    session: AsyncSession, payout: Payout, *, actor_telegram_id: int, expected_status: PayoutStatus
+) -> None:
     locked_payout = await session.scalar(
         select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
     )
@@ -1821,7 +1827,9 @@ async def delete_payout(session: AsyncSession, payout: Payout, *, actor_telegram
         raise ValueError("payout not found")
     payout = locked_payout
     if payout.status == PayoutStatus.sending.value:
-        raise PayoutClosedConflict("payout_sending")
+        raise PayoutHideConflict("payout_sending")
+    if payout.status != expected_status:
+        raise PayoutHideConflict("payout_status_changed")
     previous = payout.status
     if payout.status not in {PayoutStatus.draft.value, PayoutStatus.completed.value}:
         payout.status = PayoutStatus.cancelled.value
