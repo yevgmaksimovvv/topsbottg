@@ -592,16 +592,21 @@ function reconcileHistory(list, markup, focusFrom) {
   const oldById = new Map([...list.querySelectorAll(":scope > [data-inbox-message]")].map(
     (node) => [node.dataset.inboxMessage, node]));
   const prepared = [];
+  const active = document.activeElement;
   let focusTo = null;
   for (const proposed of [...next.children]) {
     const previous = proposed.dataset.inboxMessage
       ? oldById.get(proposed.dataset.inboxMessage) : null;
-    const oldAudio = previous?.querySelector(".inbox-attachment [data-inbox-audio-player]");
-    const newAudio = proposed.querySelector(".inbox-attachment [data-inbox-audio-player]");
+    const oldMedia = previous?.querySelector(":scope > .inbox-attachment");
+    const newMedia = proposed.querySelector(":scope > .inbox-attachment");
+    const oldAudio = oldMedia?.querySelector("[data-inbox-audio-player]");
+    const newAudio = newMedia?.querySelector("[data-inbox-audio-player]");
+    const keepAudio = oldAudio && newAudio && oldAudio.getAttribute("src") === newAudio.getAttribute("src");
+    const keepVoiceButton = oldMedia?.contains(active) && previous.classList.contains("has-voice") &&
+      inbox.mediaRequests.has(Number(previous.dataset.inboxMessage)) &&
+      oldMedia.outerHTML === newMedia?.outerHTML;
     let node = proposed;
-    if (oldAudio && newAudio && oldAudio.getAttribute("src") === newAudio.getAttribute("src")) {
-      const oldMedia = previous.querySelector(":scope > .inbox-attachment");
-      const newMedia = proposed.querySelector(":scope > .inbox-attachment");
+    if (keepAudio || keepVoiceButton) {
       for (const child of [...previous.children]) {
         if (child !== oldMedia) child.remove();
       }

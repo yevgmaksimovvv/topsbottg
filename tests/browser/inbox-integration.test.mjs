@@ -941,6 +941,9 @@ test("Authorized photo, document and voice stay in history after reload, faults 
       mediaMessage(205, "voice", null,
         { filename: null, size: 25, mime_type: "audio/ogg", duration: 8 }),
     );
+    Object.assign(db.messages.find((message) => message.id === 205), {
+      direction: "outgoing", author_admin_telegram_id: 123, delivery_status: "sent",
+    });
     db.media.set(203, { type: "image/jpeg", content: image });
     db.media.set(204, { type: "application/octet-stream", content: Buffer.from("%PDF-1.7\nTest page\n%%EOF\n") });
     db.media.set(205, { type: "audio/ogg", content: Buffer.from("T2dnUwACAAAAAAAAAAB8rLP3AAAAAFkXjjQBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAHyss/cBAAAAgVS/aQE9T3B1c1RhZ3MMAAAATGF2ZjYxLjcuMTAzAQAAAB0AAABlbmNvZGVyPUxhdmM2MS4xOS4xMDEgbGlib3B1c09nZ1MAAEC/AAAAAAAAfKyz9wIAAAA5vckwEQ8ODg4ODg4ODg4ODg4ODg4OGAL5jsjhz5S+lx76gm6wGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAACAfgEAAAAAAHyss/cDAAAAHw7+BxEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAADAPQIAAAAAAHyss/cEAAAAjhbikhEODg4ODg4ODg4ODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENJPZ2dTAAR4kQIAAAAAAHyss/cFAAAAucVC7wgODg4ODg4ODhgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENIYAissw4zYC9cFtr0Q0hgCKyzDjNgL1wW2vRDSGAIrLMOM2AvXBba9ENI=", "base64") });
@@ -993,7 +996,29 @@ test("Authorized photo, document and voice stay in history after reload, faults 
       unloaded.push(await voiceSizes(loadVoice));
     }
     await setVoiceViewport(390);
-    await loadVoice.press("Enter");
+    let markKeyboardVoiceStarted;
+    let releaseKeyboardVoice;
+    const keyboardVoiceStarted = new Promise((resolve) => { markKeyboardVoiceStarted = resolve; });
+    const keyboardVoiceGate = new Promise((resolve) => { releaseKeyboardVoice = resolve; });
+    await page.route("**/api/admin/chat-messages/205/attachment", async (route) => {
+      markKeyboardVoiceStarted();
+      await keyboardVoiceGate;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await page.waitForFunction(() => window.__sse?.length === 1);
+      await loadVoice.press("Enter");
+      await keyboardVoiceStarted;
+      db.messages.push({
+        ...incoming(206), direction: "outgoing", author_admin_telegram_id: 555,
+        text: "Другой администратор", delivery_status: "sent",
+      });
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      await voiceMessage.getByText("Администратор 1", { exact: true }).waitFor();
+      assert.equal(await loadVoice.evaluate((node) => document.activeElement === node), true);
+    } finally {
+      releaseKeyboardVoice();
+    }
     await audio.waitFor();
     assert.equal(await audio.evaluate((node) => document.activeElement === node), true);
     assert.equal(await audio.evaluate((node) => node.paused), true);
