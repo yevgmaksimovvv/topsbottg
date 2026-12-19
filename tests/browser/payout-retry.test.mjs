@@ -13,7 +13,7 @@ const payout = { id: 72, status: "partially_failed", workflow_state: "delivery_e
 
 for (const width of [320, 390, 768, 1280]) {
   for (const theme of ["light", "dark"]) {
-    test(`addressed payout retry at ${width}px ${theme}`, async () => {
+    test(`addressed payout retry at ${width}px ${theme}`, { timeout: 15_000 }, async () => {
       const browser = await chromium.launch();
       try {
         const page = await browser.newPage({ viewport: { width, height: 820 } });
@@ -104,7 +104,19 @@ for (const width of [320, 390, 768, 1280]) {
         await dialog.waitFor({ state: "hidden" });
         assert.deepEqual(posts, []);
 
-        await retry.click();
+        if (width === 390 && theme === "dark") {
+          await retry.evaluate((button) => {
+            const dialog = document.querySelector("#confirm-dialog");
+            button.click();
+            dialog.close("cancel");
+            dialog.addEventListener("close", () => { dialog.dataset.staleCloseSeen = "true"; }, { once: true });
+            button.click();
+          });
+          await page.waitForFunction(() => document.querySelector("#confirm-dialog").dataset.staleCloseSeen);
+          assert.equal(await dialog.isVisible(), true);
+        } else {
+          await retry.click();
+        }
         const confirm = dialog.getByRole("button", { name: "Повторить отправку" });
         try {
           await confirm.evaluate((button) => { button.click(); button.click(); });

@@ -12,6 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import topsbottg.api as api_module
 from topsbottg.access import grant_admin, revoke_admin
 from topsbottg.api import create_app
 from topsbottg.models import AuditLog, Base, Payout, PayoutRecipient, PayoutStatus, RecipientStatus
@@ -228,3 +229,71 @@ async def test_pg_payout_retry_rechecks_grant_after_waiting_for_payout_lock(
         saved = await session.get(PayoutRecipient, target_id)
         assert saved.status == "failed"
         assert saved.delivery_retry_count == 0
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("first_commits", [True, False])
+async def test_pg_concurrent_create_payout_serializes_same_key(
+    postgres_api_client, admin_init_data, monkeypatch, first_commits
+):
+    client, factory = postgres_api_client
+    first_inserted = asyncio.Event()
+    release_first = asyncio.Event()
+    contender_connected = asyncio.Event()
+    payout_ids = []
+    pids = []
+    original = api_module.create_payout
+
+    async def hold_first_transaction(session, **kwargs):
+        pids.append(await session.scalar(text("SELECT pg_backend_pid()")))
+        first = len(pids) == 1
+        if not first:
+            contender_connected.set()
+        payout = await original(session, **kwargs)
+        payout_ids.append(payout.id)
+        if first:
+            first_inserted.set()
+            await release_first.wait()
+            if not first_commits:
+                raise RuntimeError("Simulated failure before commit")
+        return payout
+
+    monkeypatch.setattr(api_module, "create_payout", hold_first_transaction)
+    path = "/api/admin/payouts"
+    headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "synthetic-concurrent"}
+    payload = {"period_start_day": 1, "period_start_month": 11, "period_end_day": 7, "period_end_month": 11}
+
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(client.post(path, headers=headers, json=payload))
+        second = None
+        try:
+            await first_inserted.wait()
+            second = asyncio.create_task(client.post(path, headers=headers, json=payload))
+            await contender_connected.wait()
+            assert pids[0] != pids[1]
+            async with factory() as observer:
+                while pids[0] not in await observer.scalar(
+                    text("SELECT pg_blocking_pids(:pid)"), {"pid": pids[1]},
+                ):
+                    await asyncio.sleep(0.01)
+            assert len(payout_ids) == 1
+        finally:
+            release_first.set()
+            pending = [first] if second is None else [first, second]
+            responses = await asyncio.gather(*pending, return_exceptions=True)
+
+    first_response, second_response = responses
+    assert second_response.status_code == 200
+    committed_id = second_response.json()["id"]
+    if first_commits:
+        assert first_response.status_code == 200
+        assert first_response.json()["id"] == committed_id == payout_ids[0]
+    else:
+        assert isinstance(first_response, RuntimeError)
+        assert str(first_response) == "Simulated failure before commit"
+        assert payout_ids[0] != committed_id
+
+    async with factory() as session:
+        assert (await session.scalars(select(Payout.id))).all() == [committed_id]
+        audits = (await session.scalars(select(AuditLog.entity_id).where(AuditLog.action == "create_payout"))).all()
+        assert audits == [str(committed_id)]

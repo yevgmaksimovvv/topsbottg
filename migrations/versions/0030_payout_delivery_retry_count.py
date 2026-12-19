@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0029_payout_delivery_retry_count"
-down_revision = "0028_payout_delivery_outcomes"
+revision = "0030_payout_delivery_retry_count"
+down_revision = "0029_payout_create_idempotency"
 branch_labels = None
 depends_on = None
 

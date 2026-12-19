@@ -396,6 +396,11 @@ class Payout(Base, TimestampMixin):
         CheckConstraint("period_start_month BETWEEN 1 AND 12", name="ck_payouts_period_start_month"),
         CheckConstraint("period_end_day BETWEEN 1 AND 31", name="ck_payouts_period_end_day"),
         CheckConstraint("period_end_month BETWEEN 1 AND 12", name="ck_payouts_period_end_month"),
+        UniqueConstraint("created_by_telegram_id", "create_idempotency_key", name="uq_payouts_creator_create_key"),
+        CheckConstraint(
+            "(create_idempotency_key IS NULL) = (create_payload_digest IS NULL)",
+            name="ck_payouts_create_idempotency_pair",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -408,6 +413,8 @@ class Payout(Base, TimestampMixin):
     message_after_period: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=PayoutStatus.draft.value)
     created_by_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    create_idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    create_payload_digest: Mapped[str | None] = mapped_column(String(64))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
