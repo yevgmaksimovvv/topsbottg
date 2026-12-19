@@ -87,7 +87,8 @@ textarea {
 button {
   cursor: pointer;
 }
-button:disabled {
+button:disabled,
+[data-action="create-payout"][aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 1;
   color: var(--muted);
@@ -96,7 +97,8 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+#create-success:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

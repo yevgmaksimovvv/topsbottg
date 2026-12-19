@@ -68,6 +68,7 @@ export async function createPayout() {
   const startingPayoutId = Number(state.selectedPayoutId || 0);
   const startingRequestId = state.selectedPayoutRequestId;
   const startingView = state.activeMobileView;
+  const focusOrigin = document.activeElement;
   const isStartingContextCurrent = () =>
     Number(state.selectedPayoutId || 0) === startingPayoutId &&
     state.selectedPayoutRequestId === startingRequestId &&
@@ -135,8 +136,17 @@ export async function createPayout() {
       if (isStartingContextCurrent()) setError(`Не удалось создать выплату: ${e.message}`);
     }
   } finally {
+    const canRestoreFocus =
+      state.initData === initData && state.activeMobileView === startingView &&
+      document.activeElement === focusOrigin && focusOrigin?.closest('[data-action-form="create-payout"]');
     setLoading("createPayout", false);
     renderApp();
+    if (canRestoreFocus) {
+      const destination = state.payoutCreateCompleted
+        ? $("create-success")
+        : document.querySelector('[data-action="create-payout"]');
+      destination.focus();
+    }
   }
 }
 export async function sendPayout(selectedIds, confirmedIds) {

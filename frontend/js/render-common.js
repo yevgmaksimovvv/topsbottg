@@ -116,7 +116,11 @@ export function renderActionState() {
     const intent = state.payoutCreateIntent;
     const loading = state.loading.createPayout;
     const completed = state.payoutCreateCompleted;
-    b.disabled = !canUseApi() || loading || completed;
+    // Native disabling a pending submit would move keyboard focus to the document.
+    b.disabled = !canUseApi();
+    b.tabIndex = completed ? -1 : 0;
+    if (loading || completed) b.setAttribute("aria-disabled", "true");
+    else b.removeAttribute("aria-disabled");
     b.textContent = loading ? "Создаём…" : completed ? "Выплата создана" : intent ? "Повторить запрос" : "Создать выплату";
     if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");

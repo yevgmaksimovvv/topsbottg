@@ -261,7 +261,10 @@ function bindEvents() {
       menu.open = false;
       menu.querySelector("summary").focus();
     }
-    if (event.key === "Enter" && event.repeat && event.target.closest?.("[data-payout-history-menu]")) {
+    if (event.key === "Enter" && event.repeat && (
+      event.target.closest?.("[data-payout-history-menu]") ||
+      (event.target.matches?.("input, button") && event.target.closest('[data-action-form="create-payout"]'))
+    )) {
       event.preventDefault();
     }
   });
@@ -271,6 +274,13 @@ function bindEvents() {
       event.stopPropagation();
     }
     if (event.key === "Enter" && event.repeat) event.preventDefault();
+  });
+
+  document.addEventListener("mousedown", (event) => {
+    const create = event.target.closest('[data-action="create-payout"]');
+    if (create && (event.detail > 1 || create.getAttribute("aria-disabled") === "true")) {
+      event.preventDefault();
+    }
   });
 
   document.addEventListener("click", async (event) => {
@@ -371,11 +381,13 @@ function bindEvents() {
           renderNavigation();
           return;
         case "create-payout":
-          await createPayout();
+          event.preventDefault();
+          if (event.detail <= 1) await createPayout();
           return;
         case "review-create-history":
           state.activeMobileView = "payouts";
           renderNavigation();
+          document.querySelector('[data-mobile-view="payouts"]').focus();
           void schedulePayoutsRefresh({ silent: false });
           return;
         case "new-payout-intent": {
@@ -414,23 +426,26 @@ function bindEvents() {
               renderApp();
               return;
             }
+            const originView = state.activeMobileView;
+            const initData = state.initData;
+            const focusOrigin = document.activeElement;
             goSelectionInFlight = true;
             try {
-              if (Number(state.selectedPayoutId) !== payoutId) {
-                const selected = await selectPayout(payoutId, {
-                  requireSuccessfulLoad: true,
-                });
-                if (!selected) {
-                  setToast(
-                    `Не удалось загрузить выплату #${payoutId}. Вы остались в текущем разделе.`,
-                    "error",
-                  );
-                  renderApp();
-                  return;
-                }
+              const selected = Number(state.selectedPayoutId) === payoutId ||
+                await selectPayout(payoutId, { requireSuccessfulLoad: true });
+              if (state.initData !== initData || state.activeMobileView !== originView ||
+                  document.activeElement !== focusOrigin) return;
+              if (!selected) {
+                setToast(
+                  `Не удалось загрузить выплату #${payoutId}. Вы остались в текущем разделе.`,
+                  "error",
+                );
+                renderApp();
+                return;
               }
               state.activeMobileView = "users";
               renderNavigation();
+              document.querySelector('[data-mobile-view="users"]').focus();
             } finally {
               goSelectionInFlight = false;
             }

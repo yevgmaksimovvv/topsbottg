@@ -462,9 +462,11 @@ test("Mini App retries draft creation with the same body and key after losing th
     await page.locator("#period-start").fill("01.11");
     await page.locator("#period-end").fill("07.11");
     await before.fill("Тестовая выплата за период ");
-    await create.click();
+    await create.dblclick({ delay: 140 });
     await page.getByText("Сервер не подтвердил результат.", { exact: false }).waitFor();
+    assert.equal(attempts.length, 1);
     assert.equal(await create.innerText(), "Повторить запрос");
+    assert.equal(await create.evaluate((button) => document.activeElement === button), true);
     assert.equal(await before.evaluate((node) => node.readOnly), true);
     await before.evaluate((node) => {
       const clipboardData = new DataTransfer();
@@ -477,6 +479,7 @@ test("Mini App retries draft creation with the same body and key after losing th
     await page.locator('[data-mobile-view="composer"]').click();
     await create.dblclick({ delay: 140 });
     await page.locator("#create-success").getByText(/Выплата #41 создана/).waitFor();
+    assert.equal(await page.locator("#create-success").evaluate((node) => document.activeElement === node), true);
     assert.equal(await create.isDisabled(), true);
     assert.equal(attempts.length, 2);
     assert.equal(JSON.parse(attempts[0].body).require_idempotency, true);
@@ -518,10 +521,12 @@ test("Mini App confirms replacing an unresolved creation attempt and clears it o
     await next.click();
     await dialog.getByRole("button", { name: "Отмена" }).click();
     await next.waitFor();
+    await page.waitForFunction(() => document.activeElement?.dataset.action === "new-payout-intent");
     assert.equal(await create.innerText(), "Повторить запрос");
     await next.click();
     await dialog.getByRole("button", { name: "Начать новую", exact: true }).click();
     await next.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.id === "period-start");
     assert.equal(attempts.length, 1);
 
     await before.fill("Новый тестовый текст ");
@@ -569,11 +574,76 @@ test("Mini App keeps the original create intent when the API rejects the compati
     assert.equal(attempts.length, 3);
     assert.deepEqual(attempts[1], attempts[0]);
     assert.deepEqual(attempts[2], attempts[0]);
-    await history.click();
+    await history.press("Enter");
     await page.locator('[data-screen="payouts"]').waitFor();
+    assert.equal(await page.locator('[data-mobile-view="payouts"]').evaluate((node) => document.activeElement === node), true);
     await page.locator('[data-mobile-view="composer"]').click();
     await history.waitFor();
     assert.equal(await page.locator("#period-start").evaluate((field) => field.readOnly), true);
+  });
+});
+
+test("Mini App keeps user-moved focus and suppresses repeated Enter during creation", async () => {
+  await withPayoutFixture(async ({ page, delayNextRequest, requestLog, openPayoutUsers }) => {
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    const create = page.locator('[data-action="create-payout"]');
+    const attempts = () => requestLog.filter(({ path, method }) =>
+      path === "/api/admin/payouts" && method === "POST").length;
+    await create.focus();
+    await page.keyboard.down("Enter");
+    await page.locator("#create-success").waitFor();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    assert.equal(attempts(), 1);
+    assert.equal(await page.locator("#create-success").evaluate((node) => document.activeElement === node), true);
+
+    await page.locator("#create-success").getByRole("button", { name: "Начать новую выплату" }).press("Enter");
+    assert.equal(await page.locator("#period-start").evaluate((node) => document.activeElement === node), true);
+    const delayed = delayNextRequest("/api/admin/payouts");
+    try {
+      await create.focus();
+      await page.keyboard.down("Enter");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("aria-disabled") === "true");
+      await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      await page.keyboard.press("Shift+Tab");
+      const preview = page.locator('[data-action="toggle-preview"]');
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      delayed.release();
+      await page.locator("#create-success").waitFor();
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      assert.equal(attempts(), 2);
+    } finally {
+      delayed.release();
+    }
+
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="composer"]').click();
+    const selection = page.locator('#create-success [data-action="go-selection"]');
+    const delayedSelection = delayNextRequest("/api/admin/payouts/41");
+    const selectionRequested = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/payouts/41",
+    );
+    try {
+      await selection.press("Enter");
+      await selectionRequested;
+      const preview = page.locator('[data-action="toggle-preview"]');
+      await page.keyboard.press("Shift+Tab");
+      await preview.focus();
+      delayedSelection.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.selectedPayoutDetail?.payout?.id === 41 && !state.loading.recipients;
+      });
+      assert.equal(await preview.evaluate((node) => document.activeElement === node), true);
+      assert.equal(await page.locator('[data-screen="composer"]').isVisible(), true);
+      await selection.press("Enter");
+      const usersTab = page.locator('[data-mobile-view="users"]');
+      assert.equal(await usersTab.evaluate((node) => document.activeElement === node), true);
+    } finally {
+      delayedSelection.release();
+    }
   });
 });
 
@@ -698,13 +768,14 @@ test("Mini App editor and creation", async () => {
           path === "/api/admin/payouts/39/recipients") &&
         method === "GET",
     ).length;
-    await page.locator('[data-action="go-selection"]').click();
+    await page.locator('[data-action="go-selection"]').press("Enter");
     await page.waitForFunction(
       () =>
         document.querySelector(".nav-button.active")?.dataset.mobileView ===
         "users",
     );
 
+    assert.equal(await page.locator('[data-mobile-view="users"]').evaluate((node) => document.activeElement === node), true);
     assert.equal(
       await page
         .locator('#create-success [data-action="go-selection"]')
