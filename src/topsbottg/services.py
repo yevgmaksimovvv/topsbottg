@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import secrets
 import weakref
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from itertools import batched
 from string import Formatter
+from uuid import uuid4
 
 from sqlalchemy import delete, event, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -517,8 +521,13 @@ async def get_user_study_group(session: AsyncSession, user: User) -> StudyGroup 
     return await session.get(StudyGroup, user.study_group_id) if user.study_group_id is not None else None
 
 
-async def get_payment_profile(session: AsyncSession, user_id: int) -> PaymentProfile | None:
-    profile = await session.scalar(select(PaymentProfile).where(PaymentProfile.user_id == user_id))
+async def get_payment_profile(
+    session: AsyncSession, user_id: int, *, for_update: bool = False
+) -> PaymentProfile | None:
+    stmt = select(PaymentProfile).where(PaymentProfile.user_id == user_id)
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    profile = await session.scalar(stmt)
     if not _has_payment_details(profile):
         return None
     return profile
@@ -585,8 +594,9 @@ async def upsert_payment_profile(session: AsyncSession, user: User, payload: dic
         if profile is None:
             profile = PaymentProfile(user_id=user.id, raw_payment_details=raw_payment_details)
             session.add(profile)
-        else:
+        elif profile.raw_payment_details != raw_payment_details or profile.deleted_at is not None:
             profile.raw_payment_details = raw_payment_details
+            profile.details_revision = uuid4().hex
             profile.deleted_at = None
         await session.flush()
     except Exception as exc:
@@ -614,8 +624,9 @@ async def upsert_payment_profile(session: AsyncSession, user: User, payload: dic
 
 async def soft_delete_payment_profile(session: AsyncSession, user: User) -> None:
     profile = await session.scalar(select(PaymentProfile).where(PaymentProfile.user_id == user.id))
-    if profile:
+    if profile and profile.deleted_at is None:
         profile.deleted_at = utcnow()
+        profile.details_revision = uuid4().hex
         await session.flush()
         queue_admin_event(
             session,
@@ -1616,12 +1627,33 @@ async def save_profile_and_snapshot(
     return profile
 
 
+class ProfileConfirmationStatus(StrEnum):
+    confirmed = "confirmed"
+    already_confirmed = "already_confirmed"
+    stale = "stale"
+    invalid = "invalid"
+
+
+@dataclass(frozen=True)
+class ProfileConfirmation:
+    status: ProfileConfirmationStatus
+    payout: Payout | None = None
+    profile: PaymentProfile | None = None
+
+
+def profile_confirmation_token(recipient_id: int, profile: PaymentProfile) -> str:
+    # The revision is random and remains server-side. The token binds it to this user and recipient.
+    message = f"confirm_profile:{profile.user_id}:{recipient_id}".encode()
+    return hmac.digest(bytes.fromhex(profile.details_revision), message, "sha256")[:16].hex()
+
+
 async def confirm_saved_profile(
     session: AsyncSession,
     *,
     recipient_id: int,
     user_id: int,
-) -> PayoutRecipient | None:
+    token: str | None,
+) -> ProfileConfirmation:
     await session.scalar(select(User).where(User.id == user_id).with_for_update())
     recipient_payout_id = await session.scalar(
         select(PayoutRecipient.payout_id).where(
@@ -1648,19 +1680,23 @@ async def confirm_saved_profile(
             PayoutStatus.completed.value,
         }
     ):
-        return None
+        return ProfileConfirmation(ProfileConfirmationStatus.invalid)
     recipient = await session.scalar(
         select(PayoutRecipient)
-        .options(selectinload(PayoutRecipient.user))
         .where(PayoutRecipient.id == recipient_id, PayoutRecipient.user_id == user_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if recipient is not None and recipient.status == RecipientStatus.payment_received.value:
+        return ProfileConfirmation(ProfileConfirmationStatus.already_confirmed)
     if recipient is None or recipient.status not in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-        return None
-    profile = await get_payment_profile(session, user_id)
-    if profile is None:
-        return None
+        return ProfileConfirmation(ProfileConfirmationStatus.invalid)
+
+    profile = await get_payment_profile(session, user_id, for_update=True)
+    if profile is None or token is None or not hmac.compare_digest(
+        token, profile_confirmation_token(recipient_id, profile)
+    ):
+        return ProfileConfirmation(ProfileConfirmationStatus.stale, payout, profile)
     recipient.payment_profile_snapshot = payment_profile_snapshot(profile)
     recipient.payment_snapshot_version += 1
     recipient.payment_snapshot_updated_at = utcnow()
@@ -1673,7 +1709,7 @@ async def confirm_saved_profile(
         ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
         {"payout_id": recipient.payout_id, "reason": "confirm_saved_profile"},
     )
-    return recipient
+    return ProfileConfirmation(ProfileConfirmationStatus.confirmed)
 
 
 async def recover_stale_sending(session: AsyncSession, *, stale_after_minutes: int = 10) -> int:

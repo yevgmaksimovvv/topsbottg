@@ -71,7 +71,49 @@ def test_migration_0007_preserves_and_sends_existing_payout(tmp_path: Path) -> N
             """
         )
 
+    upgrade("0025_document_download_tickets")
+    with sqlite3.connect(tmp_path / "pre-0007.db") as connection:
+        connection.executemany(
+            """
+            INSERT INTO users (id, telegram_id, full_name, created_at, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            [(2, 12346, "Synthetic user 2"), (3, 12347, "Synthetic user 3"), (4, 12348, "Synthetic user 4")],
+        )
+        connection.executemany(
+            """
+            INSERT INTO payment_profiles (user_id, raw_payment_details, created_at, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            [(2, "Synthetic A"), (3, "Synthetic B")],
+        )
+
     upgrade("head")
+    with sqlite3.connect(tmp_path / "pre-0007.db") as connection:
+        rows = connection.execute(
+            "SELECT raw_payment_details, details_revision FROM payment_profiles ORDER BY user_id"
+        ).fetchall()
+        assert [details for details, _ in rows] == ["Synthetic A", "Synthetic B"]
+        revisions = {revision for _, revision in rows}
+        assert len(revisions) == len(rows) == 2
+
+        # Older code omits the revision when inserting and updating profiles.
+        connection.execute("""
+            INSERT INTO payment_profiles (user_id, raw_payment_details, created_at, updated_at)
+            VALUES (4, 'Synthetic A', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """)
+        (revision,) = connection.execute("SELECT details_revision FROM payment_profiles WHERE user_id = 4").fetchone()
+        assert revision not in revisions
+        revisions.add(revision)
+        for details in ("Synthetic B", "Synthetic A"):
+            connection.execute("UPDATE payment_profiles SET raw_payment_details = ? WHERE user_id = 2", (details,))
+            (revision,) = connection.execute(
+                "SELECT details_revision FROM payment_profiles WHERE user_id = 2"
+            ).fetchone()
+            assert revision not in revisions
+            revisions.add(revision)
+        assert all(len(bytes.fromhex(revision)) == 16 for revision in revisions)
+
     bot = RecordingBot()
     engine = create_async_engine(database_url, future=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)

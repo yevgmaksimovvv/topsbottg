@@ -41,6 +41,7 @@ from topsbottg.models import (
     PayoutStatus,
     RecipientStatus,
 )
+from topsbottg.payout_notice import build_payout_notice
 from topsbottg.services import (
     ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
     claim_pending_recipients,
@@ -54,8 +55,6 @@ from topsbottg.services import (
     render_message_template,
     settle_ready_notification,
 )
-
-MAX_TELEGRAM_MESSAGE_LENGTH = 4096
 
 
 class MessageSender(Protocol):
@@ -104,19 +103,6 @@ class _TrackedSender:
             self.progress.send_deadline = None
 
 
-def _recipient_keyboard(recipient_id: int, *, has_profile: bool) -> InlineKeyboardMarkup:
-    if has_profile:
-        buttons = [
-            [
-                InlineKeyboardButton(text="Подтвердить данные", callback_data=f"confirm_profile:{recipient_id}"),
-                InlineKeyboardButton(text="Изменить данные", callback_data=f"fill_payment:{recipient_id}"),
-            ]
-        ]
-    else:
-        buttons = [[InlineKeyboardButton(text="Заполнить данные", callback_data=f"fill_payment:{recipient_id}")]]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
 async def process_recipient(
     bot: MessageSender, session_factory: async_sessionmaker, settings, recipient_id: int
 ) -> None:
@@ -142,15 +128,10 @@ async def process_recipient(
                 recipient.status = RecipientStatus.cancelled.value
                 return
             profile = await get_payment_profile(session, recipient.user_id)
-            has_profile = profile is not None and profile.deleted_at is None
-            keyboard = _recipient_keyboard(recipient.id, has_profile=has_profile)
+            has_profile = profile is not None
             chat_id = recipient.user.telegram_id
             try:
-                text = render_message_template(payout)
-                if has_profile and profile is not None and profile.raw_payment_details is not None:
-                    text += "\n\nПлатёжные данные:\n" + profile.raw_payment_details
-                if len(text) > MAX_TELEGRAM_MESSAGE_LENGTH:
-                    raise ValueError(f"Telegram message exceeds the {MAX_TELEGRAM_MESSAGE_LENGTH}-character limit.")
+                text, keyboard = build_payout_notice(render_message_template(payout), recipient.id, profile)
                 error: Exception | None = None
             except Exception as exc:  # noqa: BLE001
                 error = exc
