@@ -2,11 +2,11 @@
 
 ## HTTP, TLS и продление
 
-Хостовый Nginx принимает HTTP на `80` и завершает TLS на `127.0.0.1:8443` с `ssl proxy_protocol`. Участок между публичным `443` и этим listener требует уточнения у оператора. Хостовый Nginx проксирует приложение на `http://127.0.0.1:18080`. Контейнерный Nginx обслуживает HTTP, раздаёт Mini App и проксирует API и SSE к `app:8000`.
+Хостовый Nginx принимает HTTP на `80` и завершает TLS на `127.0.0.1:8443` с `ssl proxy_protocol`. Участок между публичным `443` и этим адресом требует уточнения у оператора. Хостовый Nginx проксирует приложение на `http://127.0.0.1:18080`. Контейнерный Nginx обслуживает HTTP, раздаёт Mini App и проксирует API и SSE к `app:8000`.
 
-Хостовый Nginx читает `fullchain.pem` из Docker-тома `certbot_etc`. Для HTTP-01 используется `certbot_www`; контейнер раздаёт из него `/.well-known/acme-challenge/`. Сохраните оба тома, профиль `certbot` и обработку ACME при обновлениях.
+Хостовый Nginx читает `fullchain.pem` из Docker-тома `certbot_etc`. Для проверки HTTP-01 контейнер раздаёт `/.well-known/acme-challenge/` из тома `certbot_www`. Сохраните оба тома, профиль `certbot` и обработку ACME при обновлениях.
 
-Хостовый `topsbot-cert-renew.timer` вызывает `/usr/local/sbin/topsbot-cert-renew` в `03:00` и `15:00` по времени VPS со случайной задержкой до 30 минут. На хосте также активен `certbot.timer`; прежде чем менять расписание, оператору нужно сверить области ответственности обоих таймеров. Содержимое обёртки и root crontab через `deploy` недоступно.
+Хостовый `topsbot-cert-renew.timer` вызывает `/usr/local/sbin/topsbot-cert-renew` в `03:00` и `15:00` по времени VPS со случайной задержкой до 30 минут. На хосте также активен `certbot.timer`. Перед изменением расписания оператору нужно сверить области ответственности обоих таймеров. Содержимое обёртки и root crontab через `deploy` недоступно.
 
 Исторические `scripts/prod-bootstrap.sh`, `scripts/issue-letsencrypt-cert.sh`, `scripts/renew-letsencrypt-cert.sh` и `scripts/generate-local-certs.sh` сохранены до согласования миграции. Не используйте их для запуска текущего production. Выпуск ожидает Compose Nginx на `127.0.0.1:80`, хотя он опубликован на `18080`. Продление в скрипте перезагружает контейнерный Nginx, а сертификат загружает хостовый. Генератор записывает самоподписанный сертификат в общий том. `LETSENCRYPT_EMAIL` относится к историческому выпуску.
 
@@ -46,13 +46,21 @@ systemctl show topsbot-cert-renew.service -p Result -p ExecMainStatus
 
 ## Ручной доступ к Adminer
 
-Adminer запускают вручную в установленном Compose-проекте, когда PostgreSQL уже готов. Он публикует только `127.0.0.1:8080` на VPS.
+Штатная выкладка не пересоздаёт Adminer. После неё проверьте, что старый контейнер не работает с публикацией `0.0.0.0:8080` или `[::]:8080`.
 
 ```bash
-docker compose up -d --no-deps adminer
+docker compose --profile adminer ps --all adminer
+docker ps --filter publish=8080 --format '{{.Names}} {{.Ports}}'
 ```
 
-С рабочей машины откройте туннель и перейдите на `http://127.0.0.1:8080`.
+Существующий контейнер может сохранять старую привязку даже в остановленном состоянии. Не запускайте его через `docker start`, эта команда повторно применит старую привязку. Для согласованного ручного доступа дождитесь готовности PostgreSQL и пересоздайте только Adminer из обновлённого Compose в установленном проекте.
+
+```bash
+docker compose up -d --no-deps --force-recreate adminer
+docker compose port adminer 8080
+```
+
+Ожидаемая привязка на VPS — `127.0.0.1:8080`. При любой другой привязке остановите Adminer. После проверки с рабочей машины откройте туннель и перейдите на `http://127.0.0.1:8080`.
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 deploy@vps.example.com
