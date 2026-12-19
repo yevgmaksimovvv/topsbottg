@@ -332,6 +332,7 @@ test("payout recipient delivery outcomes stay readable in both themes", async ()
         const { state } = await import("/miniapp/js/store.js");
         const { renderApp } = await import("/miniapp/js/render-app.js");
         state.recipients = recipients;
+        state.selectedPayoutDetail.payout.status = "partially_failed";
         state.activeMobileView = "recipients";
         state.expandedRecipients = new Set(recipients.map(({ id }) => id));
         renderApp();
@@ -354,6 +355,28 @@ test("payout recipient delivery outcomes stay readable in both themes", async ()
       await cards.screenshot({
         path: resolve(evidence, `payout-delivery-${width}-${theme}.png`),
       });
+      const rateLimited = cards.locator('[data-recipient-details="94"]');
+      const setPayoutStatus = (status) => page.evaluate(async (value) => {
+        const { state } = await import("/miniapp/js/store.js");
+        const { renderApp } = await import("/miniapp/js/render-app.js");
+        state.selectedPayoutDetail.payout.status = value;
+        renderApp();
+      }, status);
+      const retryDate = await rateLimited.locator("time").innerText();
+      for (const status of ["completed", "cancelled"]) {
+        await setPayoutStatus(status);
+        const details = await rateLimited.innerText();
+        assert.match(details, /Telegram ограничил отправку/);
+        assert.match(details, /Повтор недоступен для закрытой выплаты/);
+        assert.doesNotMatch(details, /Повтор возможен/);
+        assert.equal(await rateLimited.locator("time").innerText(), retryDate);
+        assert.equal(await rateLimited.locator("time").getAttribute("datetime"), "2030-01-03T11:22:30Z");
+        await cards.locator('[data-recipient-row="94"]').screenshot({
+          path: resolve(evidence, `payout-delivery-${status}-${width}-${theme}.png`),
+        });
+      }
+      await setPayoutStatus("partially_failed");
+      assert.match(await rateLimited.innerText(), /Повтор возможен с/);
     });
   }
 });

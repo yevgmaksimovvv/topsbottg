@@ -49,7 +49,7 @@ const retryTimeFormat = new Intl.DateTimeFormat("ru-RU", {
   timeZoneName: "short",
 });
 
-function deliveryDetails(recipient) {
+function deliveryDetails(recipient, payoutIsFinal) {
   if (recipient.status === "failed") {
     switch (recipient.failure_code) {
       case "local_error":
@@ -60,7 +60,11 @@ function deliveryDetails(recipient) {
         const deadline = Date.parse(recipient.retry_not_before);
         if (Number.isFinite(deadline)) {
           const label = retryTimeFormat.format(Math.ceil(deadline / 1000) * 1000);
-          return `<p>Telegram ограничил отправку. Повтор возможен с <time datetime="${escapeHtml(recipient.retry_not_before)}">${escapeHtml(label)}</time>.</p>`;
+          const time = `<time datetime="${escapeHtml(recipient.retry_not_before)}">${escapeHtml(label)}</time>`;
+          if (payoutIsFinal) {
+            return `<p>Telegram ограничил отправку до ${time}. Повтор недоступен для закрытой выплаты.</p>`;
+          }
+          return `<p>Telegram ограничил отправку. Повтор возможен с ${time}.</p>`;
         }
         break;
       }
@@ -100,7 +104,7 @@ function renderRow(recipient, payoutStatus) {
       ${Number(recipient.payment_snapshot_version || 0) > 1 ? `<p class="snapshot-updated">\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u044b${recipient.payment_snapshot_updated_at ? ` \u00b7 ${escapeHtml(formatTime(recipient.payment_snapshot_updated_at))}` : ""}</p>` : ""}
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(payoutIsFinal ? operationError : `Не удалось отметить выплату: ${operationError}. Попробуйте ещё раз.`)}</p>` : ""}
       ${details ? `<pre>${escapeHtml(details)}</pre><button type="button" class="button button-quiet" data-copy-recipient="${id}">Копировать телефон</button>` : ""}
-      ${deliveryDetails(recipient)}${paidNote}${noSnapshot}
+      ${deliveryDetails(recipient, payoutIsFinal)}${paidNote}${noSnapshot}
       ${canMarkPaid ? `<button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button>` : ""}
     </div>
   </article>`;
