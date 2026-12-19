@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -236,6 +237,8 @@ async def measure_finalizer(url, size, scenario, variant, *, explain=False):
 
 
 async def cancel_child(schema, payout_id):
+    if re.fullmatch(r"payout_perf_[0-9a-f]{32}", schema) is None:
+        raise ValueError("Invalid payout benchmark schema")
     # The second interpreter has an independent in-memory payout lock registry.
     engine = schema_engine(os.environ["POSTGRES_TEST_URL"], schema)
     try:
@@ -353,6 +356,20 @@ async def measure_cancellation(url, delay, *, size=3):
             "cancel_total_ms": (timestamps["committed"] - timestamps["started"]) * 1000,
             "sends_after_cancel_commit": len(bot.calls) - 1,
         }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ["outside-benchmark", "payout_perf_" + "a" * 31, "payout_perf_" + "A" * 32, "payout_perf_" + "a" * 32 + "\n"],
+)
+async def test_cancel_child_rejects_non_benchmark_schema_before_engine_creation(monkeypatch, schema):
+    def unexpected_engine(*args):
+        pytest.fail("The child tried to create an engine for an invalid schema")
+
+    monkeypatch.setenv("POSTGRES_TEST_URL", "unused-synthetic-dsn")
+    monkeypatch.setattr(sys.modules[__name__], "schema_engine", unexpected_engine)
+    with pytest.raises(ValueError, match="Invalid payout benchmark schema"):
+        await cancel_child(schema, 42)
 
 
 @pytest.mark.postgres
