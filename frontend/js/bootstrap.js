@@ -1,7 +1,7 @@
 import { extractPaymentSnapshotPhone } from "./payment-details.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { renderActionState } from "./render-common.js";
+import { historyPayoutAction, renderActionState } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -31,6 +31,8 @@ import {
   markPaid,
   clearPayoutSelection,
   deleteSelectedPayout,
+  refreshSelectedPayout,
+  schedulePayoutsRefresh,
   selectPayout,
   isSelectedPayoutRefreshing,
   startAdminEvents,
@@ -113,12 +115,14 @@ async function copyRecipientPhone(recipientId, payoutId) {
 }
 
 function showConfirmation({
+  cancelLabel = "Отмена",
   title,
   content,
   warning = "",
   recipients = null,
   confirmDisabled = false,
   hideClose = false,
+  pendingMessage = "",
   confirmLabel,
   focusFallback = "",
   focusOrigin = document.activeElement,
@@ -147,13 +151,27 @@ function showConfirmation({
   confirmButton.disabled = confirmDisabled;
   const closeButton = dialog.querySelector(".dialog-close");
   if (closeButton) closeButton.classList.toggle("hidden", hideClose);
-  dialog.querySelectorAll("[data-dialog-cancel]").forEach((button) => {
-    button.onclick = () => dialog.close("cancel");
-  });
+  const cancelButtons = dialog.querySelectorAll("[data-dialog-cancel]");
+  for (const button of cancelButtons) button.onclick = () => dialog.close("cancel");
+  const progress = dialog.querySelector("#dialog-progress");
+  const setPending = (pending) => {
+    dialog.toggleAttribute("data-pending", pending);
+    if (pending) dialog.setAttribute("closedby", "none");
+    else dialog.removeAttribute("closedby");
+    progress.textContent = pending ? pendingMessage : "";
+    progress.hidden = !pending;
+    if (pending) progress.focus();
+    for (const button of cancelButtons) button.disabled = pending;
+  };
+  setPending(false);
+  dialog.oncancel = (event) => {
+    if (dialog.hasAttribute("data-pending")) event.preventDefault();
+  };
   const handleConfirm = async () => {
     if (state.dialogBusy) return;
     state.dialogBusy = true;
     confirmButton.disabled = true;
+    if (pendingMessage) setPending(true);
     try {
       const reopen = await onConfirm();
       if (dialog.open && confirmButton.onclick === handleConfirm) {
@@ -162,13 +180,20 @@ function showConfirmation({
       }
     } finally {
       state.dialogBusy = false;
-      if (confirmButton.onclick === handleConfirm) confirmButton.disabled = confirmDisabled;
+      if (confirmButton.onclick === handleConfirm) {
+        confirmButton.disabled = confirmDisabled;
+        if (pendingMessage) setPending(false);
+      }
     }
   };
   confirmButton.onclick = handleConfirm;
   dialog.addEventListener(
     "close",
     () => {
+      if (dialog.open || confirmButton.onclick !== handleConfirm) return;
+      const active = document.activeElement;
+      // The browser restores focus before dispatching close. A later Tab takes precedence.
+      if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
       if (
         focusOrigin?.isConnected &&
         !focusOrigin.closest(".hidden, [hidden]")
@@ -186,7 +211,9 @@ function showConfirmation({
   // Native Escape restores the element focused immediately before showModal().
   if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
   dialog.showModal();
-  dialog.querySelector(".dialog-actions [data-dialog-cancel]").focus();
+  const cancelButton = dialog.querySelector(".dialog-actions [data-dialog-cancel]");
+  cancelButton.textContent = cancelLabel;
+  cancelButton.focus();
 }
 
 function bindEvents() {
@@ -226,7 +253,29 @@ function bindEvents() {
   bindPeriodInput("period-start", "periodStart");
   bindPeriodInput("period-end", "periodEnd");
 
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      const menu = document.querySelector("[data-payout-history-menu][open]");
+      if (!menu) return;
+      event.preventDefault();
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+    if (event.key === "Enter" && event.repeat && event.target.closest?.("[data-payout-history-menu]")) {
+      event.preventDefault();
+    }
+  });
+  document.getElementById("confirm-dialog").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && event.currentTarget.hasAttribute("data-pending")) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+  });
+
   document.addEventListener("click", async (event) => {
+    const historyMenu = document.querySelector("[data-payout-history-menu][open]");
+    if (historyMenu && !historyMenu.contains(event.target)) historyMenu.open = false;
     const navigation = event.target.closest("[data-mobile-view]");
     if (navigation) {
       state.activeMobileView = navigation.dataset.mobileView;
@@ -267,19 +316,51 @@ function bindEvents() {
           return;
         case "delete-payout": {
           const payout = state.selectedPayoutDetail?.payout;
-          if (!payout || payout.status === "sending") return;
-          const payoutId = Number(payout.id);
+          const historyAction = historyPayoutAction(payout?.status);
+          const menu = action.closest("[data-payout-history-menu]");
+          const payoutId = Number(payout?.id);
+          const dialog = document.getElementById("confirm-dialog");
+          if (!historyAction || !menu?.open || Number(menu.dataset.payoutHistoryMenu) !== payoutId ||
+              dialog.open || state.dialogBusy) return;
+          if (state.loading.recipients || state.recipientsLoadError) {
+            setToast(state.loading.recipients
+              ? "Дождитесь обновления статуса выплаты."
+              : "Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
+            renderApp();
+            return;
+          }
+          const expectedStatus = payout.status;
+          const initData = state.initData;
+          menu.open = false;
+          menu.querySelector("summary").focus();
           showConfirmation({
-            title: "Удалить выплату?",
-            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)} будет скрыта из истории.`,
-            warning: "История операций сохранится, уже отправленные сообщения и переводы не отменяются.",
-            confirmLabel: "Удалить выплату",
+            title: `${historyAction.label}?`,
+            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}. ${historyAction.effect}`,
+            warning: "Записи о получателях и выплатах сохранятся. Отправленные сообщения нельзя отозвать. Переводы не отменяются.",
+            confirmLabel: historyAction.label,
+            cancelLabel: historyAction.cancelLabel,
+            pendingMessage: "Скрываем выплату…",
+            focusFallback: `[data-payout-history-menu="${payoutId}"] summary`,
             onConfirm: async () => {
-              try { await deleteSelectedPayout(payoutId); }
-              catch (error) {
-                setToast(error.message || "Не удалось удалить выплату.", "error");
+              if (state.initData !== initData) return;
+              try {
+                await deleteSelectedPayout(payoutId, expectedStatus);
+              } catch (error) {
+                if (state.initData !== initData) return;
+                const uncertain = !error.status || error.status >= 500;
+                if (uncertain || error.status === 409 || error.status === 404) {
+                  if (Number(state.selectedPayoutId) === payoutId) {
+                    void refreshSelectedPayout({ silent: true });
+                  }
+                  void schedulePayoutsRefresh();
+                }
+                const message = uncertain
+                  ? "Не удалось подтвердить скрытие. Проверьте историю выплат."
+                  : error.status === 404
+                    ? "Выплата больше недоступна."
+                    : error.message || "Не удалось скрыть выплату.";
+                setToast(message, "error");
                 renderApp();
-                throw error;
               }
             },
           });
