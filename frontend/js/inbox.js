@@ -1356,7 +1356,10 @@ function sendMessage(textValue, replyTo = null) {
 
 function openInbox() {
   if (!inbox.client || isOpen()) return;
-  inbox.opener = document.activeElement;
+  const opener = document.activeElement;
+  // Escape can close the dialog before the browser delivers its close event.
+  cleanupClosedInbox({ restoreFocus: false });
+  inbox.opener = opener;
   dialog().showModal();
   const back = telegramWebApp()?.BackButton;
   inbox.backHandler = navigateBack;
@@ -1375,11 +1378,16 @@ function navigateBack() {
 function closeInbox() {
   if (isOpen()) {
     dialog().close();
-    cleanup();
+    cleanupClosedInbox();
   }
 }
 
-function cleanup() {
+function cleanupClosedInbox({ restoreFocus = true } = {}) {
+  const { backHandler, opener } = inbox;
+  // A queued close event may run after the dialog has been reopened.
+  if (isOpen() || !backHandler) return;
+  inbox.backHandler = null;
+  inbox.opener = null;
   leaveCampaignScreens();
   cancelListRequest();
   ++inbox.historyRequest;
@@ -1389,13 +1397,11 @@ function cleanup() {
   inbox.openingUser = false;
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
-  if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
-  inbox.backHandler = null;
+  back?.offClick?.(backHandler);
   back?.hide?.();
-  if (inbox.opener?.isConnected && !inbox.opener.closest(".hidden, [hidden]"))
-    inbox.opener.focus();
-  inbox.opener = null;
   clearMedia();
+  if (restoreFocus && opener?.isConnected && !opener.closest(".hidden, [hidden]"))
+    opener.focus();
 }
 
 export function syncInboxViewport(updateViewport) {
@@ -1481,7 +1487,7 @@ export function bindInbox() {
   dialog()?.addEventListener("cancel", (event) => {
     if (backFromCampaignReview()) event.preventDefault();
   });
-  dialog()?.addEventListener("close", cleanup);
+  dialog()?.addEventListener("close", () => cleanupClosedInbox());
   el("inbox-search")?.addEventListener("input", (event) => {
     inbox.query = event.target.value;
     resetList({ debounce: true });

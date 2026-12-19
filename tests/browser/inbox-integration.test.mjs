@@ -143,6 +143,7 @@ async function withBackend(run) {
         BackButton: {
           onClick(handler) { backHandlers.add(handler); },
           offClick(handler) { backHandlers.delete(handler); },
+          get listenerCount() { return backHandlers.size; },
           show() {}, hide() {},
         },
       } };
@@ -2734,11 +2735,7 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
       assert.equal(await history.evaluate((node) => node.scrollTop), 0);
     }
 
-    await page.locator("#inbox-dialog").evaluate((dialog) => {
-      dialog.addEventListener("close", () => { dialog.dataset.testClosed = "true"; }, { once: true });
-    });
     await page.keyboard.press("Escape");
-    await page.locator('#inbox-dialog[data-test-closed="true"]').waitFor({ state: "attached" });
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     await opener.press("Enter");
     await page.locator("#inbox-campaign-new").press("Enter");
@@ -2756,6 +2753,41 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
     await page.keyboard.press("Space");
     assert.equal(await finalChoice.isChecked(), true);
     await page.keyboard.press("Escape");
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("A queued close preserves the reopened inbox campaign and releases its BackButton on Escape", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage();
+    const opener = page.locator("#inbox-open");
+    await opener.press("Enter");
+    await page.locator('[data-inbox-conversation="11"]').press("Enter");
+    await page.locator('[data-inbox-message="202"]').waitFor();
+
+    const reopened = await page.evaluate(() => new Promise((resolve) => {
+      const dialog = document.getElementById("inbox-dialog");
+      dialog.close();
+      document.getElementById("inbox-open").click();
+      document.getElementById("inbox-campaign-new").click();
+      dialog.addEventListener("close", () => resolve({
+        open: dialog.open,
+        active: document.activeElement?.id,
+        backListeners: window.Telegram.WebApp.BackButton.listenerCount,
+      }), { once: true });
+    }));
+
+    assert.deepEqual(reopened, { open: true, active: "inbox-title", backListeners: 1 });
+    const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
+    const first = choices.getByRole("checkbox").first();
+    await first.waitFor();
+    await first.press("Space");
+    assert.equal(await first.isChecked(), true);
+
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.Telegram.WebApp.BackButton.listenerCount === 0);
+    assert.equal(await page.locator("#inbox-dialog").isVisible(), false);
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     assert.deepEqual(errors, []);
   });
