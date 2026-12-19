@@ -170,7 +170,9 @@ export function renderRecipientsInto() {
   if (stateLabel) {
     stateLabel.classList.toggle("is-empty", noPayout);
     if (noPayout) {
-      stateLabel.innerHTML = '<button type="button" class="button button-quiet" data-action="open-history">Открыть историю</button>';
+      if (!stateLabel.firstElementChild) {
+        stateLabel.innerHTML = '<button type="button" class="button button-quiet" data-action="open-history">Открыть историю</button>';
+      }
     } else {
       stateLabel.textContent = state.loading.recipients && !state.recipients.length
         ? "\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u043f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439\u2026"

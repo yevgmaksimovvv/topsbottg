@@ -8,7 +8,7 @@ import {
 } from "./render-common.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { state, $ } from "./store.js";
+import { canUseApi, clearNotification, setToast, state, $ } from "./store.js";
 const titles = {
   composer: "Создать выплату",
   users: "Выбор пользователей",
@@ -26,11 +26,25 @@ export function renderNavigation() {
   });
   const title = $("screen-title");
   if (title) title.textContent = titles[state.activeMobileView] || "Выплаты";
+  const selectedId = Number(state.selectedPayoutId);
+  const detailId = Number(state.selectedPayoutDetail?.payout?.id);
+  const payoutId = canUseApi() && state.activeMobileView === "users" && selectedId === detailId
+    ? selectedId
+    : null;
+  const notice = state.notification;
+  if (notice?.dismissOnView === state.activeMobileView || (notice?.payoutId && notice.payoutId !== payoutId)) {
+    clearNotification();
+  }
+  const payoutNotice = state.deferredPayoutNotices.get(payoutId);
+  if (payoutNotice) {
+    state.deferredPayoutNotices.delete(payoutId);
+    setToast(payoutNotice.message, payoutNotice.kind, { payoutId });
+  }
+  renderNotifications();
   renderActionState();
 }
 export function renderApp() {
   if (!state.initData) document.querySelector("#confirm-dialog[open][data-pending]")?.close();
-  renderNotifications();
   renderAuthState();
   renderPreview();
   renderUsers();

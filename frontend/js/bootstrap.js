@@ -2,7 +2,7 @@ import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-deta
 import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { historyPayoutAction, renderActionState } from "./render-common.js";
+import { bindNotificationPosition, historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -13,6 +13,7 @@ import {
 import {
   canUseApi,
   clearNotification,
+  syncComposerFields,
   additionalSendConfirmLabel,
   canSendPayout,
   isPayoutPreviewLoading,
@@ -39,13 +40,13 @@ import {
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
-import { createPayout, sendPayout } from "./render-payouts.js";
+import { createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
 import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { parsePeriodInput, plural } from "./utils.js";
+import { plural } from "./utils.js";
 
 let goSelectionInFlight = false;
 const periodComposing = new WeakSet();
@@ -70,16 +71,12 @@ function bindPeriodInput(id, stateKey) {
     );
     input.setSelectionRange(nextCaret, nextCaret);
     state.composer[stateKey] = formatted;
-    const error = document.getElementById(`${id}-error`);
-    const validCompleteDate = formatted.length === 5 && Boolean(parsePeriodInput(formatted));
-    error.textContent = formatted.length === 5 && !validCompleteDate ? "\u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0434\u0430\u0442\u0443." : "";
-    if (!event.isComposing && !periodComposing.has(input) && validCompleteDate) input.blur();
-    document.getElementById("protected-period").textContent =
-      `${state.composer.periodStart || "ДД.ММ"} – ${state.composer.periodEnd || "ДД.ММ"}`;
-    const preview = document.getElementById("preview");
-    if (!preview.classList.contains("hidden")) {
-      preview.textContent = `${state.composer.messageBefore}${state.composer.periodStart || "ДД.ММ"} – ${state.composer.periodEnd || "ДД.ММ"}${state.composer.messageAfter}`;
-    }
+    const validation = document.getElementById("payout-validation");
+    const valid = renderPeriodError(input, { required: !validation.classList.contains("hidden") });
+    if (payoutDatesValid()) validation.classList.add("hidden");
+    if (!event.isComposing && !periodComposing.has(input) && valid) input.blur();
+    syncComposerFields();
+    renderPreview();
   });
 }
 
@@ -313,6 +310,7 @@ function bindEvents() {
         case "open-history":
           state.activeMobileView = "payouts";
           renderNavigation();
+          document.querySelector('[data-mobile-view="payouts"]').focus();
           return;
         case "create-payout":
           event.preventDefault();
@@ -591,6 +589,7 @@ export async function bootstrap() {
   bindMessageEditors();
   bindInbox();
   bindEvents();
+  bindNotificationPosition();
   bindAdminControls();
   const selectionBar = document.getElementById("selection-bar");
   const usersScreen = document.querySelector('[data-screen="users"]');

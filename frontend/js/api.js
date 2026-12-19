@@ -445,6 +445,7 @@ function clearPayoutAccess(message) {
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
   state.payoutCreateCompleted = false;
+  state.deferredPayoutNotices.clear();
   state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
   syncComposerFields();
   $("create-success")?.replaceChildren();
@@ -475,12 +476,14 @@ export async function deleteSelectedPayout(payoutId, expectedStatus) {
 }
 
 function removePayoutFromHistory(id) {
+  state.deferredPayoutNotices.delete(id);
   state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
   if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
 }
 
 export function clearPayoutSelection() {
   const payoutId = Number(state.selectedPayoutId);
+  if (payoutId && state.initData) clearError();
   const payoutIds = new Set([...state.selectedUsersByPayout.keys(), ...(payoutId ? [payoutId] : [])]);
   for (const id of payoutIds)
     state.selectionGenerationByPayout.set(id, (state.selectionGenerationByPayout.get(id) || 0) + 1);
@@ -768,6 +771,7 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     : null;
   const changed = Number(state.selectedPayoutId) !== nextId;
   if (changed) {
+    clearError();
     ++state.payoutSelectionRevision;
     if (state.selectedPayoutId)
       state.selectedUsersByPayout.set(
@@ -783,7 +787,10 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
-  const refresh = refreshSelectedPayout({ clearMissing: !requireSuccessfulLoad });
+  const refresh = refreshSelectedPayout({
+    silent: requireSuccessfulLoad,
+    clearMissing: !requireSuccessfulLoad,
+  });
   const requestId = state.selectedPayoutRequestId;
   const loaded = await refresh;
   const loadedForTarget =
