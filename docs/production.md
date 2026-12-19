@@ -2,13 +2,36 @@
 
 ## HTTP, TLS и продление
 
-Хостовый Nginx принимает HTTP на `80` и завершает TLS на `127.0.0.1:8443` с `ssl proxy_protocol`. Внешний HTTPS проходит через этот listener. Какой процесс принимает публичный `443` и передаёт соединение на `8443`, нужно уточнить у оператора. Хостовый Nginx проксирует HTTP на `127.0.0.1:18080`.
+### Маршрут запросов
 
-В текущем production на `18080` отвечает `edge`. Он раздаёт версию Mini App из активного маршрута и проксирует `/healthz`, API и SSE к `web-blue:8000` или `web-green:8000`. Telegram polling и обработка очереди работают в отдельных сервисах `polling` и `worker`. В совмещённом режиме тот же порт занимает контейнерный `nginx`, а запросы к бэкенду идут в `app:8000`.
+| Участок | Источник и способ проверки |
+| --- | --- |
+| Публичный `443` → хостовый `8443` | 19.12.2026 публичный и локальный `443` с SNI `topsbot.ru` предъявляли одинаковый сертификат со сроком действия до 05.03.2027. Это подтверждает совпадение сертификатов. Процесс на входе и его связь с `8443` ждут подтверждения оператора. [Наблюдение #126](https://github.com/yevgmaksimovvv/topsbottg/issues/126) |
+| Хостовый `8443` → `127.0.0.1:18080` | В проверенной хостовой конфигурации Nginx принимает TLS на `127.0.0.1:8443` с `ssl proxy_protocol` и проксирует HTTP на `127.0.0.1:18080`. Оператор сверяет `listen`, `ssl_certificate` и `proxy_pass` для домена. [Наблюдение #126](https://github.com/yevgmaksimovvv/topsbottg/issues/126) |
+| `127.0.0.1:18080` → `edge` → активный web | [Compose Blue-Green](../docker-compose.bluegreen.yml) публикует здесь `edge`. Он раздаёт версию Mini App из активного маршрута и проксирует `/healthz`, API и SSE к `web-blue:8000` или `web-green:8000`. Слот каждый раз определяйте по работающему `edge` по [порядку ниже](#подключение-и-диагностика). Срез #126 наблюдал `web-green`, после выкладки [#107](https://github.com/yevgmaksimovvv/topsbottg/issues/107) активным стал `web-blue`. |
 
-Хостовый Nginx читает `fullchain.pem` из Docker-тома `certbot_etc`. Для проверки HTTP-01 `edge` или `nginx` раздаёт `/.well-known/acme-challenge/` из тома `certbot_www`. Сохраните оба тома, профиль `certbot`, обработку ACME и защитные заголовки Mini App и API при обновлениях.
+Telegram polling и обработка очереди работают в отдельных сервисах `polling` и `worker`. В совмещённом режиме `18080` занимает контейнерный `nginx`, а запросы к бэкенду идут в `app:8000`. [Базовый Compose](../docker-compose.yml)
 
-Хостовый `topsbot-cert-renew.timer` вызывает `/usr/local/sbin/topsbot-cert-renew` в `03:00` и `15:00` по времени VPS со случайной задержкой до 30 минут. На хосте также активен `certbot.timer`. Перед изменением расписания оператору нужно сверить области ответственности обоих таймеров. Содержимое обёртки и root crontab через `deploy` недоступно.
+В описанной хостовой настройке `ssl_certificate` указывает на `fullchain.pem` из Docker-тома `certbot_etc`. Сверьте фактический путь из настройки виртуального хоста с точкой монтирования тома и отпечатком предъявленного сертификата. Хостовый Nginx также принимает HTTP на `80`. Для HTTP-01 `edge` или контейнерный `nginx` раздаёт `/.well-known/acme-challenge/` из `certbot_www`. В базовом Compose профиль `certbot` монтирует оба тома. Доступность HTTP-01 на рабочем домене проверялась при аудите. Проверить выдачу контрольного файла через `80` можно на изолированном стенде с синтетическим содержимым. Сохраните оба тома, профиль `certbot`, обработку ACME и защитные заголовки Mini App и API при обновлениях. [Генерация маршрута edge](../scripts/deploy-bluegreen.py), [шаблон совмещённого Nginx](../nginx/templates/default.conf.template)
+
+### Таймеры сертификатов
+
+Расписание приведено по времени VPS. Статусы относятся к наблюдению 19.12.2026 в [#126](https://github.com/yevgmaksimovvv/topsbottg/issues/126).
+
+| Таймер | Настройка | Наблюдение и открытые вопросы |
+| --- | --- | --- |
+| `topsbot-cert-renew.timer` | `03:00` и `15:00`, случайная задержка до 30 минут. Сервис вызывает `/usr/local/sbin/topsbot-cert-renew`. | Сервис завершился успешно. Доступ к обёртке требует прав оператора. Нужно подтвердить профиль рабочего домена, куда записывается сертификат, какой процесс его загружает и что выполняет reload. |
+| `certbot.timer` | `00:00` и `12:00`, случайная задержка до 12 часов. | Сервис завершился с кодом `1`. Был виден один профиль другого домена. Оператор сверяет каталог конфигурации, наличие профиля `topsbot.ru`, потребителя сертификата и hooks. Принадлежность рабочего домена системному таймеру и дублирование пока открыты. |
+
+На VPS проверьте следующий и предыдущий запуск, сервис в колонке `ACTIVATES`, фактический календарь и задержку. `Result` и `ExecMainStatus` показывают результат запуска сервиса. Для подтверждения продления нужны событие обновления, результат reload процесса TLS и совпадение нового сертификата на диске с публичным. [Календарь systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html), [коды выхода Certbot](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
+
+```bash
+systemctl list-timers --all topsbot-cert-renew.timer certbot.timer
+systemctl show topsbot-cert-renew.timer certbot.timer -p TimersCalendar -p RandomizedDelayUSec
+systemctl show topsbot-cert-renew.service certbot.service -p Result -p ExecMainStatus
+```
+
+Оператор сверяет фактические команды обоих сервисов, профиль рабочего домена, точки записи, hooks и root crontab в закрытой сессии. Для приёмки достаточно обезличенного итога с именами компонентов, принадлежностью профиля, временем, кодами выхода и результатом reload. Полные конфигурации, скрипты, журналы и ключи остаются в закрытой сессии. До сверки сохраняйте расписания. Проверки отказов проводите только на изолированном стенде.
 
 Исторические `scripts/prod-bootstrap.sh`, `scripts/issue-letsencrypt-cert.sh`, `scripts/renew-letsencrypt-cert.sh` и `scripts/generate-local-certs.sh` сохранены до согласования миграции. Не используйте их для запуска текущего production. Выпуск ожидает Compose Nginx на `127.0.0.1:80`, хотя он опубликован на `18080`. Продление в скрипте перезагружает контейнерный Nginx, а сертификат загружает хостовый. Генератор записывает самоподписанный сертификат в общий том. `LETSENCRYPT_EMAIL` относится к историческому выпуску.
 
@@ -25,6 +48,21 @@ curl -fsSI --max-time 10 "https://$domain/miniapp/"
 ssh deploy@vps.example.com
 ```
 
+Для сверки сертификатов используйте Bash и OpenSSL 3 (`openssl version`). В LibreSSL на macOS может отсутствовать `s_client -verify_hostname`. Выполните блок с рабочей машины с `endpoint="$domain:443"`, затем на VPS с `endpoint=127.0.0.1:443`. Сохраните одинаковый публичный `domain` для SNI и проверки имени. Сравните отпечатки SHA-256 и даты при успешном завершении обеих проверок. Прямому подключению к `8443` требуется отправитель PROXY protocol. [OpenSSL s_client](https://docs.openssl.org/3.0/man1/openssl-s_client/), [параметры Nginx listen](https://nginx.org/en/docs/http/ngx_http_core_module.html#listen)
+
+```bash
+domain=bot.example.com
+endpoint="$domain:443"
+(
+  set -o pipefail
+  openssl s_client -connect "$endpoint" -servername "$domain" \
+    -verify_hostname "$domain" -verify_return_error -showcerts </dev/null |
+    openssl x509 -noout -sha256 -fingerprint -dates
+)
+```
+
+Оператор с нужными правами проверяет слушатели командой `sudo ss -ltnp '( sport = :443 or sport = :8443 )'` и сверяет адрес назначения и использование PROXY protocol по настройке входного процесса. Отсутствие строки для `443` оставляет вопрос открытым. Настройку Nginx из `sudo nginx -T` оператор просматривает в закрытой сессии. Для сравнения сертификата используйте `sudo openssl x509 -in "$fullchain" -noout -sha256 -fingerprint -dates`, где `fullchain` — фактический путь из `ssl_certificate`. В отчёт достаточно включить имена процессов, порты, результат сверки маршрута, отпечатки и даты. [Параметры Nginx](https://nginx.org/en/docs/switches.html)
+
 На VPS используйте установленный checkout. Возьмите имя действующего Compose-проекта из метки `com.docker.compose.project` его работающего `postgres` и подставьте его в `project`. Сверьте работу контейнеров, порт и метки ревизий.
 
 ```bash
@@ -35,8 +73,6 @@ project=имя_действующего_проекта
 docker ps --filter "label=com.docker.compose.project=$project" \
   --format '{{.ID}} {{.Label "com.docker.compose.service"}} {{.Status}} {{.Ports}} {{.Label "org.opencontainers.image.revision"}}'
 curl -fsS --max-time 10 http://127.0.0.1:18080/healthz
-systemctl list-timers --all topsbot-cert-renew.timer certbot.timer
-systemctl show topsbot-cert-renew.service -p Result -p ExecMainStatus
 ```
 
 Из установленного checkout запустите внутреннюю read-only проверку. Она требует доступ к локальному Docker и Python 3 на хосте.
