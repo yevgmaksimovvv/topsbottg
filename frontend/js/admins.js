@@ -167,8 +167,9 @@ export function disableAdminControls() {
   $("admins-search-group").replaceChildren(new Option("Все группы", ""));
 }
 
-function handleAccessError(error) {
-  if (error.status !== 401 && error.status !== 403) return false;
+function handleAccessError(error, initData) {
+  if (state.initData !== initData || state.adminRole !== "owner" ||
+      (error.status !== 401 && error.status !== 403)) return false;
   disableAdminControls();
   setToast(error.status === 401
     ? "Откройте Mini App заново через Telegram."
@@ -181,30 +182,32 @@ async function loadStudyGroups() {
   const select = $("admins-search-group");
   if (!select) return;
   const generation = dialogGeneration;
+  const initData = state.initData;
   try {
     const groups = await api("/admin/study-groups");
-    if (!isCurrentDialog(generation)) return;
+    if (state.initData !== initData || !isCurrentDialog(generation)) return;
     const previous = select.value;
     select.innerHTML = '<option value="">Все группы</option>' +
       groups.map((group) => `<option value="${Number(group.id)}">${escapeHtml(group.code)}</option>`).join("");
     if (Array.from(select.options).some((option) => option.value === previous))
       select.value = previous;
   } catch (error) {
-    if (isCurrentDialog(generation)) handleAccessError(error);
+    handleAccessError(error, initData);
   }
 }
 
 async function refreshDirectory() {
   if (!isCurrentDialog(dialogGeneration) || busy) return;
   const generation = dialogGeneration;
+  const initData = state.initData;
   const requestId = ++directoryRequestId;
-  const isCurrent = () => isCurrentDialog(generation) && requestId === directoryRequestId;
+  const isCurrent = () => state.initData === initData && isCurrentDialog(generation) && requestId === directoryRequestId;
   const read = async (path) => {
     try {
       return await api(path);
     } catch (error) {
       // A late access denial must still clear the screen if its sibling read failed first.
-      if (isCurrent()) handleAccessError(error);
+      handleAccessError(error, initData);
       throw error;
     }
   };
@@ -283,7 +286,8 @@ async function searchCandidate(append = false) {
   if (!value && !groupId) return;
   const id = ++searchRequestId;
   const generation = dialogGeneration;
-  const isCurrent = () => id === searchRequestId && isCurrentDialog(generation);
+  const initData = state.initData;
+  const isCurrent = () => state.initData === initData && id === searchRequestId && isCurrentDialog(generation);
   searchError = "";
   loadingSearch = true;
   renderCandidate();
@@ -298,8 +302,8 @@ async function searchCandidate(append = false) {
     hasMoreCandidates = result?.has_more === true;
     if (!candidates.length) searchError = "Зарегистрированные пользователи не найдены.";
   } catch (error) {
-    if (!isCurrent()) return;
-    if (!handleAccessError(error)) searchError = error.message;
+    if (handleAccessError(error, initData) || !isCurrent()) return;
+    searchError = error.message;
   } finally {
     if (isCurrent()) {
       loadingSearch = false;
@@ -320,14 +324,14 @@ async function mutateAdmin(action) {
     await action();
     written = true;
   } catch (error) {
-    if (state.initData !== initData || handleAccessError(error) || !isCurrentDialog(generation)) return;
+    if (state.initData !== initData || handleAccessError(error, initData) || !isCurrentDialog(generation)) return;
     operationError = error.message;
     if (isUnconfirmedWrite(error) || error.status === 409 || error.status === 404) {
       directoryState = "stale";
     }
   } finally {
     busy = false;
-    if (isCurrentDialog(generation)) {
+    if (state.initData === initData && isCurrentDialog(generation)) {
       pendingRevoke = null;
       pendingInvite = false;
       candidate = null;
@@ -446,6 +450,7 @@ export async function initAdminControls() {
     if (state.initData !== initData) return;
     state.adminRole = me.role === "owner" ? "owner" : "admin";
   } catch {
+    if (state.initData !== initData) return;
     state.adminRole = null;
   }
   $("admins-open")?.classList.toggle("hidden", state.adminRole !== "owner");

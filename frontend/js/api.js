@@ -3,6 +3,7 @@ import { clearConfirmation } from "./confirmation-dialog.js";
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
   state,
+  PAYMENT_MARK_UNCONFIRMED,
   $,
   canUseApi,
   clearError,
@@ -142,12 +143,16 @@ async function api(path, options = {}) {
     });
     if (!response.ok) {
       const { status } = response;
-      const detail = ([409, 410].includes(status) || (status === 422 && path === "/admin/payouts")) && isJsonResponse(response)
+      const conversationList = method === "GET" && path.split("?")[0] === "/admin/conversations";
+      const validationDetail = status === 422 && (path === "/admin/payouts" || conversationList);
+      const detail = ([409, 410].includes(status) || validationDetail) && isJsonResponse(response)
         ? (await response.json().catch(() => null))?.detail
         : null;
-      const code = typeof detail === "string" ? detail : detail?.code ?? null;
+      const code = [409, 410].includes(status)
+        ? typeof detail === "string" ? detail : detail?.code ?? null : null;
       const error = new Error(requestErrorMessage(path, method, status, code));
       error.status = status;
+      error.invalidCursor = conversationList && status === 422 && detail === "invalid cursor";
       error.conflictType = code;
       error.conflictPreview = detail?.preview;
       error.payoutCompatibilityRejected = status === 422 && Array.isArray(detail) &&
@@ -372,7 +377,9 @@ export function applySelectedPayoutSnapshot(detail, recipients) {
   state.recipients = recipients;
   if (payout.status !== "draft") prunePayoutSelection(id, payoutMemberIds(recipients));
   for (const recipient of recipients) {
-    delete state.recipientRefreshRequired[Number(recipient.id)];
+    const recipientId = Number(recipient.id);
+    delete state.recipientRefreshRequired[recipientId];
+    if (recipient.status === "paid") state.unconfirmedPaymentMarks.delete(recipientId);
   }
   upsertPayoutInList(payout);
 }
@@ -447,6 +454,7 @@ function clearAdminAccess(message) {
   $("create-success")?.classList.add("hidden");
   state.studyGroups = [];
   state.recipientRefreshRequired = {};
+  state.unconfirmedPaymentMarks.clear();
   state.loading.users = false;
   state.loading.payouts = false;
   stopAdminEvents();
@@ -858,6 +866,7 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
       },
     );
     if (state.initData !== initData) return;
+    state.unconfirmedPaymentMarks.delete(id);
     if (isCurrentPayout()) {
       delete state.recipientOperationError[id];
       setToastAndRender(`Оплата получателя в выплате #${payoutId} отмечена.`);
@@ -873,7 +882,11 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
   } catch (error) {
     if (state.initData !== initData) return;
     if (isUnconfirmedWrite(error)) {
-      const message = "Сервер не подтвердил отметку оплаты. Сверьте статус получателя и уже выполненный перевод. Не переводите повторно.";
+      const message = PAYMENT_MARK_UNCONFIRMED;
+      if (!isSelectedPayout() || !state.recipients.some((item) =>
+        Number(item.id) === id && item.status === "paid")) {
+        state.unconfirmedPaymentMarks.add(id);
+      }
       if (isSelectedPayout()) {
         state.recipientRefreshRequired[id] = true;
         state.expandedRecipients.add(id);
@@ -888,7 +901,6 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
           delete state.recipientOperationError[id];
           setToastAndRender("Статус обновлён. Получатель отмечен выплаченным.");
         } else {
-          state.recipientOperationError[id] = message;
           setErrorAndRender(message);
         }
       } else {

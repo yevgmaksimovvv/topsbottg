@@ -415,7 +415,7 @@ async function loadConversations(mode = "refresh", depth = inbox.listDepth + Num
         pagesLeft = cursor ? pagesLeft - 1 : 0;
       } catch (error) {
         if (!isCurrent() || restarted || !cursor ||
-            error?.status !== 422 || error.message !== "invalid cursor") throw error;
+            !error?.invalidCursor) throw error;
         // An expired cursor cannot be combined with rows from a new snapshot.
         restarted = true;
         mode = "refresh";
@@ -1242,11 +1242,14 @@ async function deliverPending(pending) {
         inbox.draftPending = null;
       }
     }
+    const restoreFocus = needsCheck && pendingRow() === document.activeElement;
     inbox.messages = inbox.messages.filter((item) => item !== pending && item.id !== message.id);
     inbox.messages.push({ ...message, _replyTo: pending._replyTo });
     inbox.messages.sort((a, b) => Number(a.id) - Number(b.id));
     status("inbox-compose-status", "");
     renderHistory();
+    if (restoreFocus) el("inbox-messages")
+      .querySelector(`[data-inbox-message="${message.id}"]`)?.focus({ preventScroll: true });
   } catch (error) {
     if (isCurrent() && !handleRequestError(error)) {
       const uncertain = isUnconfirmedWrite(error);

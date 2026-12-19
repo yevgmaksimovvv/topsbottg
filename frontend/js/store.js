@@ -4,6 +4,9 @@ import { formatPayoutPeriodLabel, plural } from "./utils.js";
 
 export { formatPayoutPeriodLabel } from "./utils.js";
 
+export const PAYMENT_MARK_UNCONFIRMED =
+  "Сервер не подтвердил отметку оплаты. Сверьте статус получателя и уже выполненный перевод. Не переводите повторно.";
+
 export const state = {
   isTelegramEnvironment: Boolean(window.Telegram?.WebApp),
   initData: "",
@@ -46,6 +49,7 @@ export const state = {
   recipientFilter: "all",
   expandedRecipients: new Set(),
   recipientOperationError: {},
+  unconfirmedPaymentMarks: new Set(),
   recipientRefreshRequired: {},
   recipientSnapshotChecks: new Map(),
   lastCopiedRecipientSnapshot: null,
@@ -98,6 +102,7 @@ export function refreshTelegramAuthState() {
   if (state.initData !== initData) {
     state.lastCopiedRecipientSnapshot = null;
     state.recipientSnapshotChecks.clear();
+    state.unconfirmedPaymentMarks.clear();
   }
   state.initData = initData;
   state.authStatus = !webApp

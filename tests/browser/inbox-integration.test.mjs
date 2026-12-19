@@ -764,11 +764,12 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
       req.path === "/api/admin/conversations/11/messages").length, 1);
     const check = page.waitForRequest((req) => req.method() === "GET" &&
       new URL(req.url()).pathname === "/api/admin/conversations/11/messages");
-    await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
-      .getByRole("button", { name: "Сверить и повторить" }).click();
+    await reconcile.press("Enter");
     await check;
-    await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
-      .filter({ hasText: "В очереди" }).waitFor();
+    const confirmed = page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
+      .filter({ hasText: "В очереди" });
+    await confirmed.waitFor();
+    assert.equal(await confirmed.evaluate((node) => node === document.activeElement), true);
     const attempts = db.requests.filter((req) =>
       req.method === "POST" && req.path === "/api/admin/conversations/11/messages");
     assert.equal(attempts.length, 2);
@@ -2691,5 +2692,39 @@ test("An oversized document ticket gives a permanent failure without a retry pro
     await status.getByText("Документ превышает допустимый размер.").waitFor();
     assert.doesNotMatch(await status.innerText(), /откройте документ снова/i);
     assert.equal(await page.locator("#download-save").isVisible(), false);
+  });
+});
+
+test("Successful message reconciliation respects a Tab during the retry", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="202"]').waitFor();
+    db.failSend = true;
+    await page.locator("#inbox-text").fill("Синтетическое сообщение с потерянным ответом");
+    await page.locator("#inbox-send").press("Enter");
+    const retry = page.getByRole("button", { name: "Сверить и повторить" });
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await retry.press("Enter");
+      await started.promise;
+      await page.keyboard.press("Tab");
+      const movedTo = await page.evaluateHandle(() => document.activeElement);
+      assert.equal(await movedTo.evaluate((node) => Boolean(node.closest("#inbox-dialog") &&
+        !node.closest('[data-inbox-message^="pending-"]'))), true);
+      held.resolve();
+      await retry.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => !document.querySelector('[data-inbox-message^="pending-"]'));
+      assert.equal(await movedTo.evaluate((node) => node === document.activeElement), true);
+    } finally {
+      held.resolve();
+    }
   });
 });

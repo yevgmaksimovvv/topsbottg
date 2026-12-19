@@ -2264,3 +2264,57 @@ test("Draft creation with a lost response requires a successful history read bef
     assert.deepEqual(attempts, [attempts[0], attempts[0]]);
   });
 });
+
+test("Superseded payment verification retains the warning when the latest snapshot is unpaid", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, delayNextRequest, updateHistoricalRecipients }) => {
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await page.locator('[data-action="mark-paid"]').click();
+    const endpoint = "/api/admin/payouts/38/recipients/501/mark-paid";
+    const pending = delayNextRequest(endpoint);
+    const started = page.waitForRequest((request) =>
+      request.method() === "POST" && new URL(request.url()).pathname === endpoint,
+    );
+    let reconciliation;
+    try {
+      await page.locator("#dialog-confirm").click();
+      await started;
+      reconciliation = delayNextRequest("/api/admin/payouts/38");
+      const reconciliationStarted = page.waitForRequest((request) =>
+        request.method() === "GET" && new URL(request.url()).pathname === "/api/admin/payouts/38",
+      );
+      pending.release({ status: 503, detail: "response lost" });
+      await reconciliationStarted;
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+        recipient.id === 501 ? { ...recipient, status: "payment_received" } : recipient,
+      ));
+      const refreshed = await page.evaluate(async () => {
+        const { refreshSelectedPayout } = await import("/miniapp/js/api.js");
+        return await refreshSelectedPayout({ silent: true });
+      });
+      assert.equal(refreshed, true);
+      assert.match(await page.locator('[data-recipient-row="501"] .badge').textContent(), /Готов к оплате/);
+      reconciliation.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return !state.loading.markPaid;
+      });
+      const row = page.locator('[data-recipient-row="501"]');
+      await row.getByText(/Не переводите повторно/).waitFor();
+      assert.equal(await row.locator('[data-action="mark-paid"]').isEnabled(), true);
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+        recipient.id === 501 ? { ...recipient, status: "paid" } : recipient,
+      ));
+      await page.evaluate(async () => {
+        const { refreshSelectedPayout } = await import("/miniapp/js/api.js");
+        await refreshSelectedPayout({ silent: true });
+      });
+      assert.match(await row.locator(".badge").textContent(), /Выплачено/);
+      assert.doesNotMatch(await row.textContent(), /Не переводите повторно/);
+    } finally {
+      pending.release();
+      reconciliation?.release();
+    }
+  });
+});

@@ -534,3 +534,34 @@ test("Permission denial clears cached rows after closing the dialog during a wri
     await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
   });
 });
+
+for (const endpoint of ["admin-directory", "admin-invitations", "admin-candidates"]) {
+  test(`Late read denial clears permissions after closing the dialog (${endpoint})`, async () => {
+    await browserFixture("owner", async ({ page }) => {
+      const opener = page.locator("#admins-open");
+      const directory = page.locator("#admins-members");
+      await opener.click();
+      await directory.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+      const started = Promise.withResolvers();
+      const held = Promise.withResolvers();
+      await page.route(new RegExp(`/api/admin/${endpoint}(?:\\?|$)`), async (route) => {
+        started.resolve();
+        await held.promise;
+        return route.fulfill({ status: 403, json: { detail: "owner only" } });
+      }, { times: 1 });
+      try {
+        if (endpoint === "admin-candidates") await page.locator("#admins-search-input").fill("Анна");
+        else await page.locator("#admins-refresh").click();
+        await started.promise;
+        await page.locator("#admins-close").click();
+        await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+      } finally {
+        held.resolve();
+      }
+      await opener.waitFor({ state: "hidden" });
+      assert.equal(await directory.locator(".admins-member").count(), 0);
+      assert.equal(await page.locator("#admins-candidate .admins-candidate-card").count(), 0);
+      await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+    });
+  });
+}
