@@ -125,6 +125,10 @@ class AdminEventsTokenOut(BaseModel):
     expires_in: int
 
 
+class RetryRecipientIn(BaseModel):
+    expected_retry_count: int = Field(ge=0, strict=True)
+
+
 class MarkPaidIn(BaseModel):
     expected_snapshot_version: int = Field(ge=1, strict=True)
     paid_at: datetime | None = None
@@ -149,6 +153,7 @@ class RecipientOut(BaseModel):
     failed_at: datetime | None = None
     failure_reason: str | None = None
     failure_code: PayoutDeliveryFailure | None = None
+    delivery_retry_count: int = 0
     retry_not_before: datetime | None = None
     replied_at: datetime | None = None
     paid_at: datetime | None = None

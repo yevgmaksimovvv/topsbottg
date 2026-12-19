@@ -424,6 +424,7 @@ class PayoutRecipient(Base, TimestampMixin):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivery_retry_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
