@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 import time
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -18,8 +19,9 @@ from test_deploy_script import ROOT, _git, _production_checkout
 FAKE_RUNTIME = """
 import asyncio
 import socket
+from pathlib import Path
 
-from fastapi import Request
+from fastapi import Request, Response
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import GetMe, GetUpdates
 from aiogram.types import User
@@ -40,6 +42,12 @@ original_create_app = api.create_app
 
 def create_app(*args, **kwargs):
     app = original_create_app(*args, **kwargs)
+
+    @app.middleware("http")
+    async def fail_readiness(request, call_next):
+        if request.url.path == "/healthz" and Path("/tmp/synthetic-unhealthy").exists():
+            return Response(status_code=503)
+        return await call_next(request)
 
     @app.post("/api/synthetic/slow")
     async def slow_upload(request: Request):
@@ -78,7 +86,7 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
         "Config": {"Env": ["TOPSBOT_ROLE=worker"], "Labels": {
             namespace["REVISION"]: sha, "com.docker.compose.project.working_dir": str(release),
         }},
-        "State": {"Health": {"Status": "unhealthy"}},
+        "State": {"Running": True, "Paused": False, "Restarting": False, "Health": {"Status": "unhealthy"}},
         "Mounts": [{"Destination": "/var/lib/topsbottg/chat-staging", "Name": "test_chat_staging", "RW": True}],
     }
     container = deployment.container("worker")
@@ -94,6 +102,51 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
     assert deployment.revision("worker", replacing=True) is None
     with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
         deployment.revision("worker")
+
+
+@pytest.mark.parametrize(("port", "status", "cache", "buffering", "error"), [
+    (18080, 503, "no-cache", "no", "Endpoint check failed"),
+    (18080, 200, "no-cache", "no", "Endpoint check failed"),
+    (18080, 401, "no-store", "no", "Missing no-cache"),
+    (18080, 401, "no-cache", None, "Unexpected SSE buffering header"),
+    (18080, 401, "no-cache", "no", None),
+    ("test.invalid", 401, "no-cache", None, None),
+])
+def test_recovery_sse_response(monkeypatch, port, status, cache, buffering, error):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    request = namespace["request"]
+    headers = {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'self'",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": cache,
+        "X-Accel-Buffering": buffering,
+    }
+    connection = Mock()
+    response = connection.getresponse.return_value
+    response.status = status
+    response.getheader.side_effect = headers.get
+    response.read.return_value = b'{"detail":"token required"}'
+    transport = "HTTPSConnection" if isinstance(port, str) else "HTTPConnection"
+    monkeypatch.setitem(request.__globals__, transport, Mock(return_value=connection))
+    if error:
+        with pytest.raises(namespace["ReleaseError"], match=error):
+            request(port, "/api/admin/events", 401, "json")
+        response.read.assert_not_called()
+    else:
+        assert request(port, "/api/admin/events", 401, "json") == response.read.return_value
+    connection.request.assert_called_once_with("GET", "/api/admin/events")
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("flag", "value"), [("Running", False), ("Paused", True), ("Restarting", True)])
+def test_running_check_rejects_stale_health(flag, value):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    state = {"Running": True, "Paused": False, "Restarting": False, "Health": {"Status": "healthy"}}
+    state[flag] = value
+    with pytest.raises(namespace["ReleaseError"], match="worker is not running normally"):
+        namespace["require_running"]({"State": state}, "worker")
 
 
 def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
@@ -142,7 +195,8 @@ def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
-def test_switch(tmp_path):
+@pytest.mark.parametrize("scenario", ["switch", "recover_api"])
+def test_switch(tmp_path, scenario):
     project, _, fake = _production_checkout(tmp_path)
     for stub in ("docker", "curl"):
         (fake / stub).unlink()
@@ -153,7 +207,7 @@ def test_switch(tmp_path):
     for directory in ("src", "migrations", "scripts", "frontend", "nginx"):
         shutil.copytree(ROOT / directory, project / directory, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc"))
-    name = "test82-" + uuid4().hex[:12]
+    name = ("test98-" if scenario == "recover_api" else "test82-") + uuid4().hex[:12]
     token = "123456:synthetic"
     config = (ROOT / ".env.example").read_text().replace("CHANGE_ME_TELEGRAM_BOT_TOKEN", token)
     config = config.replace("CHANGE_ME_NUMERIC_TELEGRAM_IDS", "123")
@@ -187,11 +241,13 @@ def test_switch(tmp_path):
         _git(project, "update-ref", "refs/remotes/origin/main", sha)
         return sha
 
-    def deploy(sha, *, success=True):
+    def deploy(sha, *, success=True, recovery=False):
         started = time.monotonic()
         script = project / "scripts/deploy-production.sh"
-        result = subprocess.run(["bash", str(script), sha], cwd=project, env=env, capture_output=True,
-                                timeout=420, text=True)
+        command = ["bash", str(script), sha]
+        if recovery:
+            command.append("--recover-blue-green")
+        result = subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=420, text=True)
         print(f"deploy {sha[:8]} {time.monotonic() - started:.2f}s: {result.returncode}", flush=True)
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         if success:
@@ -252,6 +308,141 @@ def test_switch(tmp_path):
         baseline = ids()
         assert all(baseline.values())
         query("CREATE TABLE release_witness AS SELECT 42 AS value")
+        if scenario == "recover_api":
+            root = project / ".deploy/bluegreen"
+            verified = root / "verified-route"
+            old_route = verified.read_bytes()
+            current = root / "current.conf"
+            config = current.read_text()
+            schema = query("SELECT version_num FROM alembic_version")
+            initial = time.monotonic()
+            stage_file = "/var/lib/topsbottg/chat-staging/recovery-witness"
+            compose("exec", "-T", "web-blue", "sh", "-c", f"printf synthetic > {stage_file}")
+
+            def note(message):
+                print(f"recovery +{time.monotonic() - initial:.2f}s {message}", flush=True)
+
+            def wait_healthy(service, expected):
+                container = compose("ps", "-q", service)
+                for _ in range(90):
+                    status = subprocess.check_output(
+                        ["docker", "inspect", "-f", "{{.State.Health.Status}}", container],
+                        cwd=project, env=env, text=True, timeout=5,
+                    ).strip()
+                    if status == expected:
+                        return
+                    time.sleep(1)
+                pytest.fail(f"{service} did not become {expected}")
+
+            def failed(sha, *, recovery=True, diagnostic):
+                result = deploy(sha, recovery=recovery, success=False)
+                assert diagnostic in result.stderr
+                assert "[deploy] SUCCESS" not in result.stdout
+                assert verified.read_bytes() == old_route
+                assert (project / ".deployed-sha").read_text().strip() == first
+
+            compose("exec", "-T", "web-blue", "touch", "/tmp/synthetic-unhealthy")
+            wait_healthy("web-blue", "unhealthy")
+            assert httpx.get("http://127.0.0.1:18080/healthz", trust_env=False).status_code == 503
+            target = commit("frontend/app.js", "\n// API recovery fixture\n")
+            failed(target, recovery=False, diagnostic="Unhealthy or starting service")
+            assert not compose("ps", "-q", "web-green") and route() == "web-blue " + first
+            note("standard release halted, blue unhealthy, green absent")
+            compose("pause", "edge")
+            try:
+                failed(target, diagnostic="edge is not running normally.")
+                assert not compose("ps", "-q", "web-green")
+            finally:
+                compose("unpause", "edge")
+            note("unavailable edge blocked candidate")
+            current.write_text(config + "\n# inconsistent configuration\n")
+            failed(target, diagnostic="Conflicting gateway state")
+            assert route() == "web-blue " + first and not compose("ps", "-q", "web-green")
+            current.write_text(config)
+            note("conflicting route file blocked candidate")
+
+            compose("pause", "postgres")
+            try:
+                failed(target, diagnostic="PostgreSQL readiness check failed")
+                assert route() == "web-blue " + first and not compose("ps", "-q", "web-green")
+            finally:
+                compose("unpause", "postgres")
+            note("unavailable PostgreSQL blocked candidate")
+            for service in ("postgres", "polling", "worker"):
+                wait_healthy(service, "healthy")
+
+            compose("pause", "worker")
+            try:
+                failed(target, diagnostic="worker is not running normally.")
+                assert route() == "web-blue " + first and not compose("ps", "-q", "web-green")
+            finally:
+                compose("unpause", "worker")
+            wait_healthy("worker", "healthy")
+            note("paused worker blocked candidate")
+
+            migration = project / "migrations/env.py"
+            unchanged = migration.read_text()
+            incompatible = commit(str(migration), "\n# changed migrations\n")
+            failed(incompatible, diagnostic="Migration files differ")
+            assert not compose("ps", "-q", "web-green")
+            migration.write_text(unchanged)
+            _git(project, "add", str(migration))
+            note("migration manifest mismatch blocked candidate")
+
+            worker = project / "src/topsbottg/worker.py"
+            unchanged = worker.read_text()
+            incompatible = commit(str(worker), "\n# changed background role\n")
+            failed(incompatible, diagnostic="Candidate requires changes to background roles.")
+            assert not compose("ps", "-q", "web-green")
+            worker.write_text(unchanged)
+            _git(project, "add", str(worker))
+            note("pending worker code blocked candidate and release marker")
+
+            template = project / "nginx/templates/default.conf.template"
+            valid = template.read_text()
+            template.write_text(valid.replace("location = /api/admin/events {",
+                                              "location = /api/admin/events { return 503;"))
+            _git(project, "add", str(template))
+            broken = commit()
+            failed(broken, diagnostic="Endpoint check failed.")
+            assert route() == "web-blue " + first
+            wait_healthy("web-green", "healthy")
+            note("candidate SSE returned 503; route and release markers remained at blue")
+
+            template.write_text(valid)
+            _git(project, "add", str(template))
+            recovered = commit()
+            deploy(recovered, recovery=True)
+            assert route() == "web-green " + recovered
+            assert verified.read_text().split() == ["web-green", recovered, recovered]
+            wait_healthy("web-green", "healthy")
+            wait_healthy("web-blue", "unhealthy")
+            assert ids() == baseline
+            assert get("/healthz") and get("/api/admin/me")
+            assert f'/miniapp/releases/{recovered}/app.js'.encode() in get("/miniapp/")
+            assert b"API recovery fixture" in get(f"/miniapp/releases/{recovered}/app.js")
+            assert get(f"/miniapp/releases/{recovered}/styles.css")
+            assert get(f"/miniapp/releases/{first}/app.js")
+            unauthenticated = httpx.get(events_url, trust_env=False, timeout=5)
+            assert unauthenticated.status_code == 401
+            assert unauthenticated.headers["Cache-Control"] == "no-cache"
+            assert unauthenticated.headers["X-Accel-Buffering"] == "no"
+            with httpx.stream("GET", events_url, headers=ticket(), trust_env=False, timeout=8) as stream:
+                assert stream.status_code == 200
+                lines = stream.iter_lines()
+                assert next(lines) == "event: ping"
+                query("""NOTIFY topsbottg_admin_events_v1, '["users_changed",{}]'""")
+                assert any(line == "event: users_changed" for _, line in zip(range(9), lines, strict=False))
+            note("green healthy, blue unhealthy, HTTP, versioned static assets and new SSE verified")
+            assert query("SELECT version_num FROM alembic_version") == schema
+            assert query("SELECT value FROM release_witness") == "42"
+            assert compose("exec", "-T", "web-green", "cat", stage_file) == "synthetic"
+            assert query("SELECT string_agg(objid::text, ',' ORDER BY objid) FROM pg_locks WHERE locktype = 'advisory'"
+                         " AND granted AND (classid, objid) IN ((0, 123456), (4294967295, 4294966868))"
+                         ) == "123456,4294966868"
+            note("schema and staging witness preserved; PostgreSQL and background identities unchanged, one lock each")
+            return
+
         thread.start()
         time.sleep(2)
         assert durations and not errors
