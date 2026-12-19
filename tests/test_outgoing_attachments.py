@@ -152,6 +152,142 @@ async def test_document_upload_reply_and_worker_cleanup(client, settings, sessio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [19_999_999, 20_000_000, 20_000_001, 20_971_520, 20_971_521])
+async def test_document_size_before_queue_and_through_both_downloads(
+    size, client, app, session_factory, settings, admin_init_data,
+):
+    from test_chat_attachments import MockBot
+
+    cid, _ = await _conversation(session_factory)
+    headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "document-boundary"}
+    body = PDF + b"x" * (size - len(PDF))
+    response = await client.post(
+        f"/api/admin/conversations/{cid}/attachments", headers=headers,
+        data={"kind": "document"}, files={"file": ("boundary.pdf", body, "application/pdf")},
+    )
+    root = Path(settings.chat_staging_dir)
+    if size > 20_000_000:
+        assert response.status_code == 413 and response.json()["detail"] == "file_too_large"
+        async with session_factory() as session:
+            assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 0
+            assert await session.scalar(select(func.count(ChatMessage.id))) == 0
+    else:
+        assert response.status_code == 202
+        message = response.json()["message"]
+        assert message["attachment"]["size"] == size
+        assert not message["attachment"]["available"]
+        await deliver_chat_outbox(FakeMediaBot(), session_factory, root)
+        history = await client.get(f"/api/admin/conversations/{cid}/messages", headers=headers)
+        assert history.json()["items"][0]["attachment"]["available"] is True
+
+        bot = MockBot()
+        bot.file_size = size
+        bot.session.downloads = [body[i:i + 65536] for i in range(0, size, 65536)]
+        app.state.bot = bot
+        base = f"/api/admin/chat-messages/{message['id']}"
+        direct = await client.get(f"{base}/attachment", headers=headers)
+        issued = await client.post(f"{base}/download-ticket", headers=headers)
+        assert issued.status_code == 200
+        ticket_headers = {"X-Download-Ticket": issued.json()["ticket"]}
+        redeemed = await client.post("/api/admin/document-download", headers=ticket_headers)
+        for download in (direct, redeemed):
+            assert download.status_code == 200
+            assert download.content == body
+            assert download.headers["content-length"] == str(size)
+        assert (await client.post("/api/admin/document-download", headers=ticket_headers)).status_code == 403
+    assert not root.exists() or not any(len(item.name) == 48 for item in root.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size_hint", "overflow"), [(None, False), (None, True), (1, True)])
+async def test_staging_bounds_the_bytes_read(tmp_path, size_hint, overflow):
+    from topsbottg.attachment_staging import UploadRejected, stage_upload
+
+    size = 20_000_001 if overflow else 20_000_000
+    read = 0
+
+    async def read_chunk(limit):
+        nonlocal read
+        count = min(limit, size - read)
+        read += count
+        return b"x" * count
+
+    upload = SimpleNamespace(
+        filename="stream.txt", content_type="text/plain", size=size_hint, read=read_chunk,
+    )
+    if overflow:
+        with pytest.raises(UploadRejected) as exc:
+            await stage_upload(upload, kind="document", root=tmp_path)
+        assert exc.value.status_code == 413
+    else:
+        staged = await stage_upload(upload, kind="document", root=tmp_path)
+        path = staging_path(tmp_path, staged.key)
+        assert staged.size == path.stat().st_size == size
+        path.unlink()
+    assert [item.name for item in tmp_path.iterdir()] == [".staging.lock"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_upload_removes_partial_staging_before_queue(
+    client, session_factory, settings, admin_init_data, monkeypatch,
+):
+    from starlette.datastructures import UploadFile
+
+    cid, _ = await _conversation(session_factory)
+    read = UploadFile.read
+    reads = 0
+
+    async def cancel_after_first_chunk(upload, size=-1):
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise asyncio.CancelledError()
+        return await read(upload, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UploadFile, "read", cancel_after_first_chunk)
+        with pytest.raises((asyncio.CancelledError, RuntimeError)) as error:
+            await client.post(
+                f"/api/admin/conversations/{cid}/attachments",
+                headers={"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "cancel-read"},
+                data={"kind": "document"},
+                files={"file": ("partial.pdf", PDF + b"x" * (2 * 1024 * 1024), "application/pdf")},
+            )
+    if isinstance(error.value, RuntimeError):
+        assert str(error.value).startswith("No response returned")
+    assert reads == 2
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 0
+        assert await session.scalar(select(func.count(ChatMessage.id))) == 0
+    assert not any(len(item.name) == 48 for item in Path(settings.chat_staging_dir).iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "name", "mime", "signature", "limit", "detail"), [
+    ("photo", "photo.jpg", "image/jpeg", JPEG, 10 * 1024 * 1024, "telegram_photo_too_large"),
+    ("voice", "voice.ogg", "audio/ogg", VOICE, 20_000_000, "file_too_large"),
+])
+async def test_photo_and_voice_upload_limits(
+    kind, name, mime, signature, limit, detail, client, session_factory, settings, admin_init_data,
+):
+    cid, _ = await _conversation(session_factory)
+    url = f"/api/admin/conversations/{cid}/attachments"
+    headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": f"{kind}-boundary"}
+    payload = signature + b"x" * (limit - len(signature))
+    accepted = await client.post(url, headers=headers, data={"kind": kind}, files={"file": (name, payload, mime)})
+    assert accepted.status_code == 202
+    headers["Idempotency-Key"] += "-oversize"
+    rejected = await client.post(
+        url, headers=headers, data={"kind": kind}, files={"file": (name, payload + b"x", mime)},
+    )
+    assert rejected.status_code == 413 and rejected.json()["detail"] == detail
+    bot = FakeMediaBot()
+    await deliver_chat_outbox(bot, session_factory, settings.chat_staging_dir)
+    assert [call[0] for call in bot.calls] == [kind]
+    assert not any(len(path.name) == 48 for path in Path(settings.chat_staging_dir).iterdir())
+
+
+@pytest.mark.asyncio
 async def test_photo_voice_and_upload_retry(client, session_factory, settings, admin_init_data):
     cid, _ = await _conversation(session_factory)
     bot = FakeMediaBot()

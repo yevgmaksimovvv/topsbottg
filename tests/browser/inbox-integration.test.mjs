@@ -1574,6 +1574,27 @@ test("Attachment control shows keyboard focus and opens the file chooser", async
   });
 });
 
+test("A legacy document above 20 MB keeps its name and loses the download action", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    for (const [id, size] of [[203, 20_000_000], [204, 20_000_001]]) {
+      db.messages.push({
+        ...incoming(id),
+        kind: "document",
+        text: null,
+        attachment: { kind: "document", filename: id + ".pdf", size, available: true },
+      });
+    }
+    const { page, errors } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-download="203"]').waitFor();
+    await page.locator('[data-inbox-message="204"] .inbox-media-unavailable')
+      .getByText(/204\.pdf.*20\s000\s001 Б.*Недоступно по размеру/).waitFor();
+    assert.equal(await page.locator('[data-inbox-download="204"]').count(), 0);
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("Multipart upload preserves caption, file and key across 202 loss, rejects 413/415", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123, 390);
@@ -1651,10 +1672,10 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
 
     await page.locator("#inbox-file").setInputFiles({
       name: "oversize.pdf", mimeType: "application/pdf",
-      buffer: Buffer.alloc(20 * 1024 * 1024 + 1),
+      buffer: Buffer.alloc(20_000_001),
     });
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-file-status").getByText(/превышает 20 МиБ/).waitFor();
+    await page.locator("#inbox-file-status").getByText(/превышает 20 МБ/).waitFor();
     assert.equal(db.uploadByKey.size, 3);
     await page.locator("#inbox-remove-file").click();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), false);

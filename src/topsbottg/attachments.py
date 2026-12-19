@@ -43,7 +43,9 @@ def attachment_public_data(attachment: ChatAttachment | None) -> dict | None:
         "duration": attachment.duration,
         "width": attachment.width,
         "height": attachment.height,
-        "available": attachment.available,
+        "available": attachment.available and (
+            attachment.size is None or attachment.size <= MAX_ATTACHMENT_BYTES
+        ),
     }
 
 

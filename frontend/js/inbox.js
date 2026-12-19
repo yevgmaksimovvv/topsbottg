@@ -84,7 +84,7 @@ const statusText = {
   failed: "Ошибка отправки",
 };
 const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 20_000_000;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ITEMS = 8;
@@ -96,10 +96,16 @@ const FILE_TYPES = new Set([
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ...PHOTO_TYPES, "audio/ogg",
 ]);
-const fileSize = (size) => size == null ? "" :
-  (size < 1024 ? size + " Б" :
-    size < 1024 * 1024 ? (size / 1024).toFixed(1) + " КБ" :
-      (size / (1024 * 1024)).toFixed(1) + " МБ");
+const bytesFormat = new Intl.NumberFormat("ru-RU");
+function fileSize(size, kind, limit = MAX_ATTACHMENT_BYTES) {
+  if (size == null) return "";
+  if (size > limit) return bytesFormat.format(size) + " Б";
+  const photo = kind === "photo";
+  const base = photo ? 1024 : 1000;
+  if (size < base) return size + " Б";
+  if (size < base * base) return (size / base).toFixed(1) + (photo ? " КиБ" : " КБ");
+  return (size / (base * base)).toFixed(1) + (photo ? " МиБ" : " МБ");
+}
 const fileKind = (file) => PHOTO_TYPES.has(file.type) ? "photo" :
   file.type === "audio/ogg" ? "voice" : "document";
 
@@ -461,9 +467,10 @@ function mediaMarkup(message) {
   const kind = attachment.kind || message.kind;
   const name = attachment.filename || (kind === "voice" ? "Голосовое сообщение" :
     kind === "photo" ? "Фотография" : "Документ");
-  const size = fileSize(attachment.size);
+  const size = fileSize(attachment.size, kind);
   const meta = size ? " · " + size : "";
-  const unavailable = !attachment.available || !Number.isSafeInteger(id) || id <= 0;
+  const tooLarge = attachment.size > MAX_ATTACHMENT_BYTES;
+  const unavailable = tooLarge || !attachment.available || !Number.isSafeInteger(id) || id <= 0;
   const error = inbox.mediaErrors.get(id);
   const download = inbox.documentDownloads.get(id);
   let content;
@@ -488,8 +495,9 @@ function mediaMarkup(message) {
       action + text(name) + text(meta) + '</button>';
   } else {
     content = '<span class="inbox-media-unavailable">' + text(name) + text(meta) +
-      (message.delivery_status === "queued" || message.delivery_status === "sending"
-        ? " · Ожидает отправки" : " · Недоступно") + '</span>';
+      (tooLarge ? " · Недоступно по размеру" :
+        message.delivery_status === "queued" || message.delivery_status === "sending"
+          ? " · Ожидает отправки" : " · Недоступно") + '</span>';
   }
   return '<div class="inbox-attachment">' + content +
     (error ? '<div class="inbox-media-error" role="status">' + text(error) +
@@ -686,7 +694,7 @@ function renderFilePreview() {
   const { file, kind } = inbox.draftFile;
   const name = document.createElement("span");
   name.textContent = (kind === "photo" ? "Фото: " : kind === "voice" ? "Голосовое: " : "Файл: ") +
-    file.name + " · " + fileSize(file.size);
+    file.name + " · " + fileSize(file.size, kind, maxUploadBytes(kind));
   const remove = document.createElement("button");
   remove.type = "button";
   remove.textContent = "×";
@@ -1111,7 +1119,13 @@ function normalizedFile(file) {
 }
 
 function maxUploadBytes(kind) {
-  return kind === "photo" ? MAX_PHOTO_BYTES : MAX_UPLOAD_BYTES;
+  return kind === "photo" ? MAX_PHOTO_BYTES : MAX_ATTACHMENT_BYTES;
+}
+
+function fileTooLargeText(kind) {
+  return kind === "photo"
+    ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
+    : "Файл превышает 20 МБ. Выберите файл меньшего размера.";
 }
 
 function chooseAttachment(file) {
@@ -1121,9 +1135,7 @@ function chooseAttachment(file) {
   status("inbox-file-status", "");
   if (!inbox.draftFile) return;
   if (inbox.draftFile.file.size > maxUploadBytes(inbox.draftFile.kind)) {
-    status("inbox-file-status", inbox.draftFile.kind === "photo"
-      ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
-      : "Файл превышает 20 МиБ. Выберите файл меньшего размера.");
+    status("inbox-file-status", fileTooLargeText(inbox.draftFile.kind));
   } else if (!FILE_TYPES.has(inbox.draftFile.file.type)) {
     status("inbox-file-status", "Формат файла не поддерживается.");
   }
@@ -1133,9 +1145,7 @@ function sendAttachment(caption, replyTo = null) {
   if (!inbox.client || !inbox.current || !inbox.draftFile || inbox.sending) return;
   const { file, kind } = inbox.draftFile;
   if (file.size > maxUploadBytes(kind)) {
-    status("inbox-file-status", kind === "photo"
-      ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
-      : "Файл превышает 20 МиБ. Выберите файл меньшего размера.");
+    status("inbox-file-status", fileTooLargeText(kind));
     return;
   }
   if (!FILE_TYPES.has(file.type)) {
