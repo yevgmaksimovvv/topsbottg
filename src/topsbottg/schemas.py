@@ -309,6 +309,8 @@ class ConversationPageOut(BaseModel):
 class ChatMessagePageOut(BaseModel):
     items: list[ChatMessageOut]
     next_cursor: str | None
+    last_read_message_id: int | None
+    first_unread_message_id: int | None
 
 
 class ConversationSummaryOut(BaseModel):

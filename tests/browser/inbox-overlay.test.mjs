@@ -164,8 +164,15 @@ async function installFixture(page, unread = 3) {
       },
       async messages(conversationId, { before }) {
         state.log.push({ conversationId, before });
-        if (conversationId !== 11) return { items: [], next_cursor: null };
+        if (conversationId !== 11) return {
+          items: [], next_cursor: null, last_read_message_id: null, first_unread_message_id: null,
+        };
+        const through = state.read.at(-1)?.lastReadMessageId ?? (unreadCount ? 2 : 51);
+        const firstUnread = state.messages.find((item) =>
+          item.direction === "incoming" && item.id > through)?.id ?? null;
+        const boundary = { last_read_message_id: through, first_unread_message_id: firstUnread };
         if (before === "older") return {
+          ...boundary,
           items: [{
             id: 2, conversation_id: 11, direction: "incoming", kind: "text",
             text: "Раннее сообщение", caption: null, created_at: date,
@@ -174,7 +181,7 @@ async function installFixture(page, unread = 3) {
             delivery_error_code: null, attachment: null,
           }], next_cursor: null,
         };
-        return { items: state.messages.slice(), next_cursor: "older" };
+        return { items: state.messages.slice(), next_cursor: "older", ...boundary };
       },
       async send(conversationId, payload) {
         state.log.push({ send: payload, conversationId });
