@@ -569,8 +569,8 @@ test("Additional payout rejection is visible while the selection list is scrolle
   }, { layout: true });
 });
 
-test("An additional payout rejection is shown when its payout is opened again", async () => {
-  await withApp("dark", async ({ page, choose, sendOverride, sent }) => {
+test("An additional payout rejection only appears on its loaded selection screen", async () => {
+  await withApp("dark", async ({ page, tab, choose, sendOverride, detailOverride, sent }) => {
     await choose(71);
     await checkbox(page, 40).check();
     const response = barrier();
@@ -584,7 +584,7 @@ test("An additional payout rejection is shown when its payout is opened again", 
     try {
       await page.keyboard.press("Escape");
       await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
-      await choose(72);
+      await tab("composer");
     } finally {
       response.release();
     }
@@ -592,10 +592,29 @@ test("An additional payout rejection is shown when its payout is opened again", 
     const toast = page.locator("#toast");
     assert.ok(await toast.isHidden());
     assert.deepEqual(sent, [{ id: 71, ids: [40] }]);
-    await choose(71);
+    await choose(72);
+    assert.ok(await toast.isHidden());
+
+    const detail = barrier();
+    detailOverride(async (route, fixture) => {
+      await detail.hold();
+      return route.fulfill({ json: fixture });
+    });
+    await tab("payouts");
+    await page.locator('[data-payout-id="71"]').click();
+    await detail.entered;
+    try {
+      await tab("users");
+      assert.ok(await page.locator("#selection-payout-context").isHidden());
+      assert.ok(await toast.isHidden());
+    } finally {
+      detail.release();
+    }
     await toast.getByText("Не удалось запустить рассылку для выплаты #71: Тестовый запоздалый отказ").waitFor();
     assert.ok(await checkbox(page, 40).isChecked());
-    await choose(72);
+    await tab("composer");
+    assert.ok(await toast.isHidden());
+    await tab("users");
     assert.ok(await toast.isHidden());
   }, { layout: true });
 });
@@ -725,11 +744,18 @@ for (const status of [401, 403]) {
       await choose(71);
       await checkbox(page, 2).check();
       await sendButton(page).click();
+      await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        state.deferredPayoutNotices.set(72, { message: "Тестовый отказ", kind: "error" });
+      });
       sendOverride((route) => route.fulfill({ status, json: {} }));
       await confirm(page).click();
       await page.getByRole("alert").filter({ hasText: /Требуется вход|Недостаточно прав/ }).waitFor();
       assert.equal(await page.locator('input[data-user-id]').count(), 0);
       assert.equal(await page.locator('.payout-row').count(), 0);
+      assert.equal(await page.evaluate(async () =>
+        (await import("/miniapp/js/store.js")).state.deferredPayoutNotices.size,
+      ), 0);
       assert.equal(await page.evaluate(() => window.testEvents.readyState), 2);
     });
   });

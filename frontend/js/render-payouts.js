@@ -170,8 +170,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
   const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
   const reportResult = (message, kind) => {
-    if (isSelected()) setToast(message, kind);
-    else state.deferredPayoutNotices.set(id, { message, kind });
+    state.deferredPayoutNotices.set(id, { message, kind });
   };
   if ((additional ? !ids.length : !confirmedIds?.length) ||
       ids.some((userId) => !state.selectedUsers.has(userId))) return;
