@@ -17,6 +17,7 @@ REVISION = "org.opencontainers.image.revision"
 SLOTS = ("web-blue", "web-green")
 BACKGROUND = ("polling", "worker")
 MOUNT = "/srv/top"
+EVENTS_PATH = "/api/admin/events"
 WORKER_SHUTDOWN = 125
 DRAIN_LIMIT = WORKER_SHUTDOWN + 5
 
@@ -111,22 +112,30 @@ def request(port, path, status, mime):
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        data = response.read()
-        require(response.status == status and data, "Endpoint check failed.")
+        require(response.status == status, "Endpoint check failed.")
         require(mime in response.getheader("Content-Type", ""), "MIME mismatch.")
         if path.startswith(("/miniapp/", "/api/")):
             require(response.getheader("X-Content-Type-Options") == "nosniff", "Missing nosniff.")
             require("default-src 'self'" in response.getheader("Content-Security-Policy", ""), "Missing CSP.")
             require(response.getheader("Referrer-Policy") == "no-referrer", "Missing Referrer-Policy.")
-            require("no-store" in response.getheader("Cache-Control", ""), "Missing no-store.")
+            cache = "no-cache" if path == EVENTS_PATH else "no-store"
+            directives = response.getheader("Cache-Control", "").lower().split(",")
+            require(cache in {item.strip() for item in directives}, f"Missing {cache}.")
+            # A TLS proxy may consume this upstream control header.
+            if path == EVENTS_PATH and isinstance(port, int):
+                require(response.getheader("X-Accel-Buffering") == "no", "Unexpected SSE buffering header.")
+        data = response.read()
+        require(data, "Endpoint check failed.")
         return data
     finally:
         connection.close()
 
 
-def probe(port, sha, previous):
+def probe(port, sha, previous, *, check_sse=False):
     request(port, "/healthz", 200, "json")
     request(port, "/api/admin/me", 401, "json")
+    if check_sse:
+        request(port, EVENTS_PATH, 401, "json")
     html = request(port, "/miniapp/", 200, "html")
     for filename in ("app.js", "styles.css"):
         require(f"/miniapp/releases/{sha}/{filename}".encode() in html, "Wrong release HTML.")
@@ -144,6 +153,13 @@ def probe(port, sha, previous):
             source = request(port, path, 200, "javascript").decode()
             imports = re.findall(r"""(?:\bfrom\s*|^\s*import\s*)["']([^"']+)["']""", source, re.MULTILINE)
             pending.extend(urljoin(path, item) for item in imports)
+
+
+def require_running(container, service):
+    state = container and container["State"]
+    require(state and state.get("Running") is True
+            and state.get("Paused") is False and state.get("Restarting") is False,
+            f"{service} is not running normally.")
 
 
 class Deployment:
@@ -184,6 +200,10 @@ class Deployment:
         container = self.container(service)
         if not container:
             return None
+        return self.role_revision(container, service, replacing=replacing, expect_unhealthy=expect_unhealthy)
+
+    def role_revision(self, container, service, *, replacing=False, expect_unhealthy=False):
+        require_running(container, service)
         sha = container["Config"]["Labels"].get(REVISION, "")
         require(SHA.fullmatch(sha), "Missing service revision.")
 
@@ -230,7 +250,7 @@ class Deployment:
 
     def edge_instance(self):
         edge = self.container("edge")
-        require(edge, "Gateway is unavailable.")
+        require_running(edge, "edge")
         return [edge["Id"], edge["State"]["StartedAt"]]
 
     def edge_workers(self):
@@ -287,7 +307,7 @@ class Deployment:
             time.sleep(1)
         raise ReleaseError("Old Nginx workers did not drain. The web slot was preserved.")
 
-    def test_candidate(self, previous):
+    def test_candidate(self, previous, *, check_sse=False):
         candidate_id = run(
             *self.compose, "run", "--rm", "-d", "--no-deps", "-p", "127.0.0.1::80",
             "edge", "timeout", "180", "nginx", "-c", f"{MOUNT}/candidate.conf", "-g", "daemon off;",
@@ -297,7 +317,7 @@ class Deployment:
             run("docker", "exec", candidate_id, "nginx", "-t", "-c", f"{MOUNT}/candidate.conf")
             address = run("docker", "port", candidate_id, "80/tcp")
             require(address.startswith("127.0.0.1:"), "Invalid candidate endpoint.")
-            probe(int(address.split(":")[-1]), self.sha, previous)
+            probe(int(address.split(":")[-1]), self.sha, previous, check_sse=check_sse)
         finally:
             if run("docker", "ps", "-q", "--filter", f"id={candidate_id}"):
                 run("docker", "stop", candidate_id)
@@ -307,11 +327,13 @@ class Deployment:
             "--wait", "--wait-timeout", "180", service,
             timeout=570)
 
-    def public_probe(self, slot, sha, previous):
-        env = dict(item.split("=", 1) for item in self.container(slot)["Config"]["Env"])
+    def public_probe(self, slot, sha, previous, *, check_sse=False):
+        container = self.container(slot)
+        require_running(container, slot)
+        env = dict(item.split("=", 1) for item in container["Config"]["Env"])
         domain = env["APP_DOMAIN"]
         if domain != "localhost":
-            probe(domain, sha, previous)
+            probe(domain, sha, previous, check_sse=check_sse)
 
     def check_gateway(self, edge):
         require(any(m["Destination"] == MOUNT and m["Source"] == str(self.root) and not m["RW"]
@@ -322,7 +344,8 @@ class Deployment:
 
     def recovery_database(self):
         postgres = self.container("postgres")
-        require(postgres and postgres["State"]["Health"]["Status"] == "healthy",
+        require_running(postgres, "postgres")
+        require(postgres["State"]["Health"]["Status"] == "healthy",
                 "API recovery requires healthy PostgreSQL.")
         run(*self.compose, "exec", "-T", "postgres", "sh", "-c",
             'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"', timeout=20)
@@ -331,15 +354,16 @@ class Deployment:
     def recovery_roles(self):
         roles = {}
         for role in BACKGROUND:
-            revision = self.revision(role)
-            require(revision, "API recovery requires healthy polling and worker.")
             container = self.container(role)
+            require(container, "API recovery requires healthy polling and worker.")
+            revision = self.role_revision(container, role)
             roles[role] = (revision, container["Id"], container["State"]["StartedAt"])
         return roles
 
     def recover_api(self):
         edge = self.container("edge")
         require(edge and self.verified.is_file(), "API recovery requires a live gateway and verified route.")
+        require_running(edge, "edge")
         self.check_gateway(edge)
         active, previous, api_sha = self.verified.read_text().split()
         require(active in SLOTS and SHA.fullmatch(previous) and SHA.fullmatch(api_sha), "Invalid verified route.")
@@ -383,7 +407,7 @@ class Deployment:
         prepare_assets(self.release, self.root / "assets" / self.sha)
         config = nginx_config(self.release, slot)
         write(self.candidate, config)
-        self.test_candidate(previous)
+        self.test_candidate(previous, check_sse=True)
         check_route()
         require(self.recovery_database() == db and self.recovery_roles() == roles,
                 "PostgreSQL or background roles changed during API recovery.")
@@ -392,9 +416,10 @@ class Deployment:
         write(self.root / f"{self.sha}.conf", config)
         try:
             self.reload(config, (slot, self.sha))
-            probe(18080, self.sha, previous)
-            self.public_probe(slot, self.sha, previous)
-            require(self.live() == (slot, self.sha) and self.revision(slot) == self.sha
+            probe(18080, self.sha, previous, check_sse=True)
+            self.public_probe(slot, self.sha, previous, check_sse=True)
+            require(self.edge_instance() == edge_instance and self.live() == (slot, self.sha)
+                    and self.revision(slot) == self.sha
                     and self.recovery_database() == db and self.recovery_roles() == roles,
                     "Runtime changed during API recovery.")
             write(self.verified, f"{slot} {self.sha} {self.sha}")

@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 import time
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -85,7 +86,7 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
         "Config": {"Env": ["TOPSBOT_ROLE=worker"], "Labels": {
             namespace["REVISION"]: sha, "com.docker.compose.project.working_dir": str(release),
         }},
-        "State": {"Health": {"Status": "unhealthy"}},
+        "State": {"Running": True, "Paused": False, "Restarting": False, "Health": {"Status": "unhealthy"}},
         "Mounts": [{"Destination": "/var/lib/topsbottg/chat-staging", "Name": "test_chat_staging", "RW": True}],
     }
     container = deployment.container("worker")
@@ -101,6 +102,51 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
     assert deployment.revision("worker", replacing=True) is None
     with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
         deployment.revision("worker")
+
+
+@pytest.mark.parametrize(("port", "status", "cache", "buffering", "error"), [
+    (18080, 503, "no-cache", "no", "Endpoint check failed"),
+    (18080, 200, "no-cache", "no", "Endpoint check failed"),
+    (18080, 401, "no-store", "no", "Missing no-cache"),
+    (18080, 401, "no-cache", None, "Unexpected SSE buffering header"),
+    (18080, 401, "no-cache", "no", None),
+    ("test.invalid", 401, "no-cache", None, None),
+])
+def test_recovery_sse_response(monkeypatch, port, status, cache, buffering, error):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    request = namespace["request"]
+    headers = {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'self'",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": cache,
+        "X-Accel-Buffering": buffering,
+    }
+    connection = Mock()
+    response = connection.getresponse.return_value
+    response.status = status
+    response.getheader.side_effect = headers.get
+    response.read.return_value = b'{"detail":"token required"}'
+    transport = "HTTPSConnection" if isinstance(port, str) else "HTTPConnection"
+    monkeypatch.setitem(request.__globals__, transport, Mock(return_value=connection))
+    if error:
+        with pytest.raises(namespace["ReleaseError"], match=error):
+            request(port, "/api/admin/events", 401, "json")
+        response.read.assert_not_called()
+    else:
+        assert request(port, "/api/admin/events", 401, "json") == response.read.return_value
+    connection.request.assert_called_once_with("GET", "/api/admin/events")
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("flag", "value"), [("Running", False), ("Paused", True), ("Restarting", True)])
+def test_running_check_rejects_stale_health(flag, value):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    state = {"Running": True, "Paused": False, "Restarting": False, "Health": {"Status": "healthy"}}
+    state[flag] = value
+    with pytest.raises(namespace["ReleaseError"], match="worker is not running normally"):
+        namespace["require_running"]({"State": state}, "worker")
 
 
 def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
@@ -304,7 +350,7 @@ def test_switch(tmp_path, scenario):
             note("standard release halted, blue unhealthy, green absent")
             compose("pause", "edge")
             try:
-                failed(target, diagnostic="Could not verify blue-green release")
+                failed(target, diagnostic="edge is not running normally.")
                 assert not compose("ps", "-q", "web-green")
             finally:
                 compose("unpause", "edge")
@@ -324,6 +370,16 @@ def test_switch(tmp_path, scenario):
             note("unavailable PostgreSQL blocked candidate")
             for service in ("postgres", "polling", "worker"):
                 wait_healthy(service, "healthy")
+
+            compose("pause", "worker")
+            try:
+                wait_healthy("worker", "healthy")
+                failed(target, diagnostic="worker is not running normally.")
+                assert route() == "web-blue " + first and not compose("ps", "-q", "web-green")
+            finally:
+                compose("unpause", "worker")
+            wait_healthy("worker", "healthy")
+            note("paused worker with stale healthy status blocked candidate")
 
             migration = project / "migrations/env.py"
             unchanged = migration.read_text()
@@ -345,13 +401,14 @@ def test_switch(tmp_path, scenario):
 
             template = project / "nginx/templates/default.conf.template"
             valid = template.read_text()
-            template.write_text(valid.replace("location = /healthz {", "location = /healthz { return 503;"))
+            template.write_text(valid.replace("location = /api/admin/events {",
+                                              "location = /api/admin/events { return 503;"))
             _git(project, "add", str(template))
             broken = commit()
             failed(broken, diagnostic="Endpoint check failed.")
             assert route() == "web-blue " + first
             wait_healthy("web-green", "healthy")
-            note("unhealthy candidate endpoint left route and release markers at blue")
+            note("candidate SSE returned 503; route and release markers remained at blue")
 
             template.write_text(valid)
             _git(project, "add", str(template))
@@ -367,6 +424,10 @@ def test_switch(tmp_path, scenario):
             assert b"API recovery fixture" in get(f"/miniapp/releases/{recovered}/app.js")
             assert get(f"/miniapp/releases/{recovered}/styles.css")
             assert get(f"/miniapp/releases/{first}/app.js")
+            unauthenticated = httpx.get(events_url, trust_env=False, timeout=5)
+            assert unauthenticated.status_code == 401
+            assert unauthenticated.headers["Cache-Control"] == "no-cache"
+            assert unauthenticated.headers["X-Accel-Buffering"] == "no"
             with httpx.stream("GET", events_url, headers=ticket(), trust_env=False, timeout=8) as stream:
                 assert stream.status_code == 200
                 lines = stream.iter_lines()
