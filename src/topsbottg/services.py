@@ -1532,78 +1532,76 @@ async def save_profile_and_snapshot(
     payload: dict | str,
     active_recipient: PayoutRecipient | None,
 ) -> PaymentProfile:
-    # Match mark_paid's lock order: user first, then recipient rows.
+    # Match mark_paid's lock order: User -> Payout -> PayoutRecipient.
     await session.scalar(select(User).where(User.id == user.id).with_for_update())
-    old_profile = await get_payment_profile(session, user.id)
-    old_details = old_profile.raw_payment_details if old_profile else None
+    old_profile = await session.scalar(
+        select(PaymentProfile).where(PaymentProfile.user_id == user.id).execution_options(populate_existing=True)
+    )
+    old_details = (
+        old_profile.raw_payment_details if old_profile is not None and _has_payment_details(old_profile) else None
+    )
     profile = await upsert_payment_profile(session, user, payload)
+    details_changed = old_details != profile.raw_payment_details
+    active_recipient_id = active_recipient.id if active_recipient is not None else None
     now = utcnow()
     payout_ids: set[int] = set()
-    if old_details != profile.raw_payment_details:
-        active_payout_ids = list(
-            await session.scalars(
-                select(Payout.id)
-                .join(PayoutRecipient)
+
+    if details_changed or active_recipient_id is not None:
+        eligible_recipient = (PayoutRecipient.id == active_recipient_id) & (
+            PayoutRecipient.status.in_(PAYMENT_RECEIPT_RECIPIENT_STATUSES)
+        )
+        if details_changed:
+            eligible_recipient = or_(
+                eligible_recipient, PayoutRecipient.status == RecipientStatus.payment_received.value
+            )
+
+        # The User lock stabilizes confirmations and payments. Lock the whole
+        # payout set before any recipient, even when two users confirm opposite payouts.
+        payout_candidates = select(PayoutRecipient.payout_id).where(
+            PayoutRecipient.user_id == user.id, eligible_recipient
+        )
+        locked_payouts = {
+            payout.id: payout
+            for payout in await session.scalars(
+                select(Payout)
                 .where(
-                    PayoutRecipient.user_id == user.id,
-                    PayoutRecipient.status == RecipientStatus.payment_received.value,
-                    Payout.status.in_(list(ACTIVATED_PAYOUT_STATUSES)),
+                    Payout.id.in_(payout_candidates),
                     Payout.deleted_at.is_(None),
+                    ~Payout.status.in_({PayoutStatus.cancelled.value, PayoutStatus.completed.value}),
                 )
                 .order_by(Payout.id)
-                .with_for_update(of=Payout)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-        )
+        }
         recipients = await session.scalars(
             select(PayoutRecipient)
             .where(
                 PayoutRecipient.user_id == user.id,
-                PayoutRecipient.payout_id.in_(active_payout_ids),
-                PayoutRecipient.status == RecipientStatus.payment_received.value,
+                PayoutRecipient.payout_id.in_(locked_payouts),
+                eligible_recipient,
             )
             .order_by(PayoutRecipient.payout_id, PayoutRecipient.id)
-            .with_for_update(of=PayoutRecipient)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
         snapshot = payment_profile_snapshot(profile)
         for recipient in recipients:
+            confirms_active = (
+                recipient.id == active_recipient_id and recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES
+            )
+            if confirms_active:
+                recipient.status = RecipientStatus.payment_received.value
+                recipient.replied_at = now
+                payout_ids.add(recipient.payout_id)
+            elif locked_payouts[recipient.payout_id].status not in ACTIVATED_PAYOUT_STATUSES:
+                continue
             if recipient.payment_profile_snapshot != snapshot:
                 recipient.payment_profile_snapshot = snapshot
                 recipient.payment_snapshot_version += 1
                 recipient.payment_snapshot_updated_at = now
                 payout_ids.add(recipient.payout_id)
 
-    if active_recipient is not None and active_recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-        active_payout = await session.scalar(
-            select(Payout)
-            .where(Payout.id == active_recipient.payout_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if (
-            active_payout is not None
-            and active_payout.deleted_at is None
-            and active_payout.status
-            not in {
-                PayoutStatus.cancelled.value,
-                PayoutStatus.completed.value,
-            }
-        ):
-            active_recipient = await session.scalar(
-                select(PayoutRecipient)
-                .where(PayoutRecipient.id == active_recipient.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if active_recipient is not None and active_recipient.status in PAYMENT_RECEIPT_RECIPIENT_STATUSES:
-                snapshot = payment_profile_snapshot(profile)
-                if active_recipient.payment_profile_snapshot != snapshot:
-                    active_recipient.payment_profile_snapshot = snapshot
-                    active_recipient.payment_snapshot_version += 1
-                    active_recipient.payment_snapshot_updated_at = now
-                active_recipient.status = RecipientStatus.payment_received.value
-                active_recipient.replied_at = now
-                payout_ids.add(active_recipient.payout_id)
     await session.flush()
     for payout_id in sorted(payout_ids):
         await queue_payout_ready(session, payout_id)
