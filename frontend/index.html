@@ -195,6 +195,14 @@
               >
                 Создать выплату
               </button>
+              <div id="create-uncertain" class="hidden">
+                <p id="create-uncertain-note" class="form-error" role="status">
+                  Сервер не подтвердил результат. Повторите запрос с теми же данными.
+                </p>
+                <button type="button" class="button button-quiet" data-action="new-payout-intent">
+                  Начать новую выплату
+                </button>
+              </div>
               <div
                 id="create-success"
                 class="success-callout hidden"

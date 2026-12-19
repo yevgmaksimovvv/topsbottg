@@ -440,6 +440,97 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
 }
 
 
+test("Mini App retries draft creation with the same body and key after losing the response", async () => {
+  await withPayoutFixture(async ({ page, payouts }) => {
+    const attempts = [];
+    const drafts = new Map();
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const key = request.headers()["idempotency-key"];
+      attempts.push({ key, body: request.postData() });
+      if (!drafts.has(key)) {
+        const payout = { id: 41 + drafts.size, status: "draft", ...request.postDataJSON() };
+        drafts.set(key, payout);
+        payouts.unshift(payout);
+      }
+      if (attempts.length === 1) return route.abort("connectionreset");
+      return route.fulfill({ json: drafts.get(key) });
+    });
+    const create = page.locator('[data-action="create-payout"]');
+    const before = page.locator("#message-before");
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await before.fill("Тестовая выплата за период ");
+    await create.click();
+    await page.getByText("Сервер не подтвердил результат.", { exact: false }).waitFor();
+    assert.equal(await create.innerText(), "Повторить запрос");
+    assert.equal(await before.evaluate((node) => node.readOnly), true);
+    await before.evaluate((node) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "Другой текст");
+      node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+    });
+    assert.equal(await before.inputValue(), "Тестовая выплата за период ");
+
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('[data-mobile-view="composer"]').click();
+    await create.click();
+    await page.locator("#create-success").getByText(/Выплата #41 создана/).waitFor();
+    assert.match(attempts[0].key, /^[0-9a-f]{32}$/);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal(drafts.size, 1);
+
+    await create.click();
+    await page.locator("#create-success").getByText(/Выплата #42 создана/).waitFor();
+    assert.notEqual(attempts[2].key, attempts[0].key);
+    assert.equal(attempts[2].body, attempts[0].body);
+    assert.equal(drafts.size, 2);
+  });
+});
+
+test("Mini App confirms replacing an unresolved creation attempt and clears it on revoked access", async () => {
+  await withPayoutFixture(async ({ page }) => {
+    const attempts = [];
+    await page.route(/\/api\/admin\/payouts$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      attempts.push({ key: request.headers()["idempotency-key"], body: request.postDataJSON() });
+      if (attempts.length < 3) return route.fulfill({ status: 503, json: { detail: "Synthetic outage" } });
+      return route.fulfill({ status: 403, json: { detail: "admin only" } });
+    });
+
+    const create = page.locator('[data-action="create-payout"]');
+    const next = page.getByRole("button", { name: "Начать новую выплату" });
+    const dialog = page.getByRole("dialog", { name: "Начать новую выплату?" });
+    const before = page.locator("#message-before");
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await before.fill("Исходный тестовый текст ");
+    await create.click();
+    await next.click();
+    await dialog.getByRole("button", { name: "Отмена" }).click();
+    await next.waitFor();
+    assert.equal(await create.innerText(), "Повторить запрос");
+    await next.click();
+    await dialog.getByRole("button", { name: "Начать новую", exact: true }).click();
+    await next.waitFor({ state: "hidden" });
+    assert.equal(attempts.length, 1);
+
+    await before.fill("Новый тестовый текст ");
+    await create.click();
+    await next.waitFor();
+    assert.notEqual(attempts[1].key, attempts[0].key);
+    assert.equal(attempts[1].body.message_before_period, "Новый тестовый текст ");
+    await create.click();
+    await page.locator("#auth-banner").waitFor();
+    assert.deepEqual(attempts[2], attempts[1]);
+    assert.equal(await before.inputValue(), "");
+    assert.equal(await create.isDisabled(), true);
+    assert.equal(await next.isVisible(), false);
+  });
+});
+
 test("Mini App editor and creation", async () => {
   await withPayoutFixture(async ({ page, requestLog }) => {
     await page.setViewportSize({ width: 390, height: 844 });

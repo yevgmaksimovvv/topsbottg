@@ -51,8 +51,16 @@ function validate() {
 }
 export async function createPayout() {
   if (state.loading.createPayout || !canUseApi()) return;
-  const payload = validate();
-  if (!payload) return;
+  if (!state.payoutCreateIntent) {
+    const payload = validate();
+    if (!payload) return;
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    state.payoutCreateIntent = { key, body: JSON.stringify(payload) };
+  }
+  const intent = state.payoutCreateIntent;
+  const initData = state.initData;
   const startingPayoutId = Number(state.selectedPayoutId || 0);
   const startingRequestId = state.selectedPayoutRequestId;
   const startingView = state.activeMobileView;
@@ -60,16 +68,25 @@ export async function createPayout() {
     Number(state.selectedPayoutId || 0) === startingPayoutId &&
     state.selectedPayoutRequestId === startingRequestId &&
     state.activeMobileView === startingView;
+  $("create-success").classList.add("hidden");
+  clearError();
   setLoading("createPayout", true);
   renderApp();
-  clearError();
   try {
     const payout = await api("/admin/payouts", {
       method: "POST",
-      body: JSON.stringify(payload),
+      headers: { "Idempotency-Key": intent.key },
+      body: intent.body,
     });
-    const selectNewPayout = isStartingContextCurrent() && canUseApi();
-    state.selectedUsersByPayout.set(Number(payout.id), new Set());
+    if (state.initData !== initData) return;
+    if (!Number.isInteger(payout?.id) || payout.id < 1) {
+      throw new Error("Сервер вернул неполные данные о выплате.");
+    }
+    state.payoutCreateIntent = null;
+    const selectNewPayout = isStartingContextCurrent() && startingPayoutId !== payout.id;
+    if (!state.selectedUsersByPayout.has(payout.id)) {
+      state.selectedUsersByPayout.set(payout.id, new Set());
+    }
     if (selectNewPayout) {
       ++state.selectedPayoutRequestId;
       ++state.payoutSelectionRevision;
@@ -100,7 +117,11 @@ export async function createPayout() {
       silent: true,
     });
   } catch (e) {
-    if (isStartingContextCurrent()) setError(`Не удалось создать выплату: ${e.message}`);
+    if (state.initData !== initData) return;
+    if ([400, 409, 410, 422].includes(e.status)) {
+      state.payoutCreateIntent = null;
+      if (isStartingContextCurrent()) setError(`Не удалось создать выплату: ${e.message}`);
+    }
   } finally {
     setLoading("createPayout", false);
     renderApp();

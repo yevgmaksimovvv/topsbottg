@@ -1,6 +1,7 @@
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
   state,
+  $,
   canUseApi,
   clearError,
   payoutMemberIds,
@@ -8,6 +9,7 @@ import {
   setError,
   setLoading,
   setToast,
+  syncComposerFields,
 } from "./store.js";
 import { renderApp } from "./render-app.js";
 import {
@@ -82,6 +84,7 @@ async function readErrorMessage(response) {
     if (isJsonResponse(response)) {
       try {
         const detail = (await response.json())?.detail;
+        if (detail === "payout_create_key_conflict") return "Этот запрос уже использован для других данных. Проверьте историю выплат.";
         if (detail === "payout_closed") return "Выплата закрыта. Отметка оплаты недоступна.";
         if (detail === "payout_cancelled") return "Выплата отменена. Отметка оплаты недоступна.";
         if (detail === "payout_sending") return "Дождитесь завершения рассылки, чтобы скрыть выплату.";
@@ -99,6 +102,7 @@ async function readErrorMessage(response) {
   if (isJsonResponse(response)) {
     try {
       const data = await response.json();
+      if (data?.detail === "payout_create_hidden") return "Созданная ранее выплата скрыта.";
       const detail = safeDetailMessage(data?.detail);
       if (detail) return detail;
       return "Запрос не выполнен.";
@@ -436,6 +440,11 @@ function clearPayoutAccess(message) {
   state.usersHasMore = false;
   state.payouts = [];
   state.payoutsHasMore = false;
+  state.payoutCreateIntent = null;
+  state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
+  syncComposerFields();
+  $("create-success")?.replaceChildren();
+  $("create-success")?.classList.add("hidden");
   state.studyGroups = [];
   state.recipientRefreshRequired = {};
   state.loading.users = false;

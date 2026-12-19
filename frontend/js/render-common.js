@@ -113,7 +113,16 @@ export function renderCurrentPayout() {
 export function renderActionState() {
   const b = document.querySelector('[data-action="create-payout"]');
   if (b) {
-    b.disabled = !canUseApi() || state.loading.createPayout;
+    const hasIntent = Boolean(state.payoutCreateIntent);
+    const loading = state.loading.createPayout;
+    b.disabled = !canUseApi() || loading;
+    b.textContent = loading ? "Создаём…" : hasIntent ? "Повторить запрос" : "Создать выплату";
+    if (hasIntent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
+    else b.removeAttribute("aria-describedby");
+    $("create-uncertain").classList.toggle("hidden", !hasIntent || loading);
+    for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
+      $(id).readOnly = hasIntent;
+    }
   }
   const send = document.querySelector('[data-action="send-payout"]');
   const canSend = canSendPayout();

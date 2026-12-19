@@ -373,6 +373,24 @@ function bindEvents() {
         case "create-payout":
           await createPayout();
           return;
+        case "new-payout-intent": {
+          const intent = state.payoutCreateIntent;
+          if (!canUseApi() || !intent || state.loading.createPayout) return;
+          showConfirmation({
+            title: "Начать новую выплату?",
+            content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",
+            confirmLabel: "Начать новую",
+            focusOrigin: action,
+            focusFallback: "#period-start",
+            onConfirm: () => {
+              if (state.payoutCreateIntent === intent && !state.loading.createPayout) {
+                state.payoutCreateIntent = null;
+                renderApp();
+              }
+            },
+          });
+          return;
+        }
         case "go-selection":
           if (goSelectionInFlight) return;
           {
