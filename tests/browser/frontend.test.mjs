@@ -658,6 +658,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('[data-mobile-view="users"]').click();
     assert.equal(await page.locator("#selected-count").innerText(), "0 получателей");
+    assert.equal(await page.locator("#selection-bar").isHidden(), true);
     await page.locator('input[data-user-id="2"]').check();
     await page.locator('input[data-user-id="3"]').check();
     const assertVisibleSelection = async (expected) => {
@@ -784,6 +785,8 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
 
     const sendButton = page.locator('[data-action="send-payout"]');
+    assert.equal(await sendButton.innerText(), "Разослать");
+    assert.equal(await sendButton.getAttribute("aria-describedby"), "selected-count");
     await sendButton.click();
     const sendDialog = page.locator("#confirm-dialog");
     assert.equal(await sendDialog.isVisible(), true);

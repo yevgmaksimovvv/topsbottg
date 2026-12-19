@@ -1,5 +1,5 @@
 import {
-  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout, additionalSendLabel,
+  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout,
 } from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
@@ -60,7 +60,7 @@ export function renderActionState() {
   if (send) {
     send.disabled = !canSend;
     send.textContent = payoutSendMode() === "additional"
-      ? additionalSendLabel(state.selectedUsers.size)
+      ? "Дорассылать"
       : "Разослать";
   }
   $("selection-bar")?.classList.toggle(
