@@ -94,7 +94,7 @@ function abortRequests() {
   campaign.previewBusy = false;
 }
 
-function invalidatePreview() {
+function invalidatePreview({ focus = false } = {}) {
   campaign.version++;
   campaign.previewController?.abort();
   campaign.previewController = null;
@@ -102,9 +102,9 @@ function invalidatePreview() {
   campaign.recipientsChanged = false;
   campaign.preview = null;
   campaign.submission = null;
-  setHidden("campaign-preview", true);
   message("campaign-compose-error", "");
   message("campaign-send-status", "");
+  renderComposeStep({ focus });
   updateSubmit();
 }
 
@@ -119,10 +119,17 @@ function updateSubmit() {
     'input, select, textarea') || []) field.disabled = campaign.sending || Boolean(campaign.submission);
   if (el("campaign-more-users")) el("campaign-more-users").disabled =
     campaign.sending || Boolean(campaign.submission) || campaign.userBusy;
-  const count = campaign.userIds.size;
-  const groups = campaign.groupIds.size;
-  message("campaign-selection", "Выбрано вручную: " + count + " · Групп: " + groups +
-    ". Итоговый уникальный состав определяет сервер.");
+  if (confirm) confirm.textContent = campaign.submission && !campaign.sending
+    ? "Повторить отправку" : "Отправить рассылку";
+  setHidden("campaign-edit-button", Boolean(campaign.submission));
+  setHidden("campaign-warning", campaign.preview?.recipient_count === 0);
+  message("campaign-selection", "Выбрано вручную: " + campaign.userIds.size +
+    " · Групп целиком: " + campaign.groupIds.size);
+  const visible = new Set(campaign.users.map((user) => Number(user.id)));
+  const hidden = [...campaign.userIds].filter((id) => !visible.has(id));
+  setHidden("campaign-hidden-selection", !hidden.length);
+  el("campaign-hidden-users").innerHTML = hidden.map((id) =>
+    "<li>" + html(campaign.names.get(id)) + "</li>").join("");
 }
 
 function renderGroups() {
@@ -185,7 +192,6 @@ async function loadUsers(reset = false) {
         campaign.users.push(user);
         ids.add(id);
       }
-      campaign.names.set(id, user.full_name);
     }
     campaign.offset = Number(result.offset || 0) + (result.items || []).length;
     campaign.hasMore = Boolean(result.has_more);
@@ -207,9 +213,34 @@ function showScreen(type) {
     "inbox-campaign-compose-screen", "inbox-campaign-history-screen",
   ]) setHidden(id, id !== (type === "compose"
     ? "inbox-campaign-compose-screen" : "inbox-campaign-history-screen"));
-  setHidden("inbox-new", true);
   setHidden("inbox-back", false);
-  el("inbox-title").textContent = type === "compose" ? "Новое сообщение" : "История рассылок";
+  if (type === "compose") renderComposeStep();
+  else {
+    el("inbox-back").setAttribute("aria-label", "Назад к диалогам");
+    el("inbox-title").textContent = "История рассылок";
+    el("campaign-history-refresh").focus();
+  }
+}
+
+function renderComposeStep({ focus = false } = {}) {
+  if (campaign.screen !== "compose") return;
+  const reviewing = Boolean(campaign.preview);
+  setHidden("campaign-editor", reviewing);
+  setHidden("campaign-preview", !reviewing);
+  el("inbox-title").textContent = reviewing ? "Проверка рассылки" : "Создать рассылку";
+  el("inbox-back").setAttribute("aria-label", reviewing && !campaign.submission
+    ? "Назад к редактированию рассылки" : "Назад к диалогам");
+  if (focus) {
+    const target = el(reviewing ? "campaign-review-title" : "campaign-preview-button");
+    target.focus();
+    if (reviewing) el("campaign-preview").parentElement.scrollTop = 0;
+  }
+}
+
+export function backFromCampaignReview() {
+  if (campaign.screen !== "compose" || !campaign.preview || campaign.submission) return false;
+  invalidatePreview({ focus: true });
+  return true;
 }
 
 export function campaignsActive() {
@@ -242,8 +273,8 @@ export function openCampaignCompose(client, onAuthError) {
   el("campaign-user-search").value = campaign.search;
   renderGroups();
   renderUsers();
-  setHidden("campaign-preview", !campaign.preview);
-  if (campaign.preview) renderPreview();
+  if (campaign.preview) renderPreview({ focus: true });
+  else el("inbox-title").focus();
   updateSubmit();
   void loadUsers(true);
   if (campaign.recipientsChanged) void previewCampaign();
@@ -261,15 +292,16 @@ export function openCampaignHistory(client, onAuthError) {
   void loadHistory(true);
 }
 
-function renderPreview() {
+function renderPreview({ focus = false } = {}) {
   const preview = campaign.preview;
-  setHidden("campaign-preview", !preview);
+  renderComposeStep({ focus });
   if (!preview) return;
   message("campaign-preview-count", "Уникальных получателей: " + preview.recipient_count);
   message("campaign-preview-text", campaign.text);
+  setHidden("campaign-preview-users", !preview.recipient_count);
   el("campaign-preview-users").innerHTML = preview.recipients.map((user) =>
-    '<div class="campaign-preview-user">' + html(user.full_name) +
-    '<small>' + html(user.study_group_name || "Без группы") + "</small></div>").join("");
+    '<div class="campaign-preview-user"><span>' + html(user.full_name) +
+    '</span><small>' + html(user.study_group_name || "Без группы") + "</small></div>").join("");
   updateSubmit();
 }
 
@@ -280,10 +312,12 @@ async function previewCampaign() {
   const selected = criteria();
   if (!text.trim() || text.length > 4096) {
     message("campaign-compose-error", "Введите текст от 1 до 4096 символов.");
+    el("campaign-compose-error").scrollIntoView({ block: "nearest" });
     return;
   }
   if (!selected.user_ids.length && !selected.study_group_ids.length) {
     message("campaign-compose-error", "Выберите пользователя или группу.");
+    el("campaign-compose-error").scrollIntoView({ block: "nearest" });
     return;
   }
   const generation = campaign.version;
@@ -309,12 +343,13 @@ async function previewCampaign() {
         "По выбранным критериям нет зарегистрированных адресатов.");
     }
     message("campaign-send-status", "");
-    renderPreview();
+    renderPreview({ focus: true });
   } catch (error) {
     if (generation === campaign.version && campaign.screen === "compose" &&
         campaign.previewController === controller && !controller.signal.aborted) {
       campaign.preview = null;
-      failure(error, "campaign-compose-error");
+      if (!failure(error, "campaign-compose-error"))
+        el("campaign-compose-error").scrollIntoView({ block: "nearest" });
       message("campaign-send-status", "");
     }
   } finally {
@@ -349,13 +384,15 @@ async function confirmCampaign() {
   campaign.sending = true;
   campaign.recipientsChanged = false;
   message("campaign-compose-error", "");
-  message("campaign-send-status", "Создаём кампанию…");
+  message("campaign-send-status", "Ставим рассылку в очередь…");
+  renderComposeStep();
   updateSubmit();
   let refresh = false;
   try {
     const created = await campaign.client.campaignCreate(submission);
     if (!sameDraft()) return;
     campaign.userIds.clear();
+    campaign.names.clear();
     campaign.groupIds.clear();
     campaign.text = "";
     campaign.preview = null;
@@ -395,9 +432,10 @@ async function confirmCampaign() {
       if (error?.status === 409 || error?.status === 422) {
         campaign.submission = null;
         campaign.preview = null;
-        setHidden("campaign-preview", true);
+        renderComposeStep({ focus: true });
       }
-      failure(error, "campaign-compose-error");
+      if (!failure(error, "campaign-compose-error"))
+        el("campaign-compose-error").scrollIntoView({ block: "nearest" });
       message("campaign-send-status", "");
     } else {
       setToast("Не удалось подтвердить кампанию. Выбор и ключ повтора сохранены.", "warning");
@@ -565,8 +603,13 @@ export function bindCampaignControls() {
   el("campaign-users")?.addEventListener("change", (event) => {
     const id = Number(event.target.dataset.campaignUser);
     if (!id) return;
-    if (event.target.checked) campaign.userIds.add(id);
-    else campaign.userIds.delete(id);
+    if (event.target.checked) {
+      campaign.userIds.add(id);
+      campaign.names.set(id, campaign.users.find((user) => Number(user.id) === id)?.full_name);
+    } else {
+      campaign.userIds.delete(id);
+      campaign.names.delete(id);
+    }
     invalidatePreview();
   });
   el("campaign-user-search")?.addEventListener("input", (event) => {
@@ -589,6 +632,7 @@ export function bindCampaignControls() {
     invalidatePreview();
   });
   el("campaign-preview-button")?.addEventListener("click", () => void previewCampaign());
+  el("campaign-edit-button")?.addEventListener("click", backFromCampaignReview);
   el("campaign-confirm-button")?.addEventListener("click", () => void confirmCampaign());
   el("campaign-history-refresh")?.addEventListener("click", () => {
     void loadHistory(true);
