@@ -37,7 +37,6 @@ services:
       CHAT_INBOX_ENABLED: ${CHAT_INBOX_ENABLED:-false}
       CHAT_STAGING_DIR: /var/lib/topsbottg/chat-staging
       ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:?ADMIN_TELEGRAM_IDS is required}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,7 +107,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     mem_limit: 128m
     mem_reservation: 64m
     cpus: "0.20"

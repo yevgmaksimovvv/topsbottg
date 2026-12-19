@@ -24,10 +24,7 @@ license: MIT
 
 ## Проверки
 
-- uv run --locked ruff check .
-- uv run --locked python -m pytest -q -m "not postgres"
-- POSTGRES_TEST_URL указывает на отдельную тестовую PostgreSQL 16; uv run --locked python -m pytest -q -m postgres.
-- Для миграций DATABASE_URL указывает на отдельную тестовую БД; uv run --locked alembic upgrade head.
+- Запустить [проверки PostgreSQL и миграций](../../../AGENTS.md#проверки) на отдельной PostgreSQL 16.
 - Конкуренция: независимые сессии, синхронизация барьерами, проверка фактических строк после commit/rollback. Не использовать реальные данные или сетевые вызовы Telegram.
 - Проверить количество SQL-запросов и планы на репрезентативной тестовой базе, если задача затрагивает большие списки; не запускать тяжёлый EXPLAIN ANALYZE на production.
 
