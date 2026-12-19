@@ -81,6 +81,8 @@ TOPSBOT_DEPLOY_COMPOSE_TEST=1 uv run --locked python -m pytest -q tests/test_dep
 
 ## Запуск проверок локально
 
+На macOS выполните сценарии резервирования, восстановления и выкладки по [инструкции для отдельной Linux VM](linux-tests-macos.md).
+
 ```bash
 uv sync --locked --extra dev
 uv run --locked ruff check .
