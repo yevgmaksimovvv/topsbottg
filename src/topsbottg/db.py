@@ -4,11 +4,12 @@ from collections.abc import AsyncIterator
 
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from topsbottg.config import Settings
 
 
-def make_engine(settings: Settings):
+def make_engine(settings: Settings, *, dedicated: bool = False):
     connect_args = {}
     pool_kwargs = {}
     if settings.database_url.startswith("sqlite"):
@@ -18,6 +19,8 @@ def make_engine(settings: Settings):
             "pool_size": min(5, settings.postgresql_max_connections),
             "max_overflow": 0,
         }
+    if dedicated:
+        pool_kwargs = {"poolclass": NullPool}
     return create_async_engine(
         settings.database_url,
         echo=False,

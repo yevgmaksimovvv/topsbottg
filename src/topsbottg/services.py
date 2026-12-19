@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import os
 import secrets
 import weakref
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from string import Formatter
@@ -19,6 +16,25 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, selectinload
 
+from topsbottg.admin_events import (
+    ADMIN_EVENT_PAYOUT_CHANGED as ADMIN_EVENT_PAYOUT_CHANGED,
+)
+from topsbottg.admin_events import (
+    ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED as ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED,
+)
+from topsbottg.admin_events import (
+    ADMIN_EVENT_PAYOUTS_CHANGED as ADMIN_EVENT_PAYOUTS_CHANGED,
+)
+from topsbottg.admin_events import (
+    ADMIN_EVENT_USERS_CHANGED as ADMIN_EVENT_USERS_CHANGED,
+)
+from topsbottg.admin_events import (
+    ADMIN_EVENTS_CHANNEL,
+    ADMIN_EVENTS_TOKEN_TTL_SECONDS,
+    AdminEventsBroadcaster,
+    AdminEventsToken,
+    notification,
+)
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
 from topsbottg.logging_utils import log_event
 from topsbottg.models import (
@@ -37,15 +53,6 @@ from topsbottg.study_groups import normalize_study_group_code
 
 logger = logging.getLogger(__name__)
 
-ADMIN_EVENTS_TOKEN_TTL_SECONDS = 300
-ADMIN_EVENTS_KEEPALIVE_SECONDS = 20
-ADMIN_EVENTS_QUEUE_MAXSIZE = 128
-
-ADMIN_EVENT_USERS_CHANGED = "users_changed"
-ADMIN_EVENT_PAYOUTS_CHANGED = "payouts_changed"
-ADMIN_EVENT_PAYOUT_CHANGED = "payout_changed"
-ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED = "payout_recipients_changed"
-ADMIN_EVENT_PING = "ping"
 
 _send_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -75,13 +82,6 @@ async def payout_send_lock(payout_id: int, session: AsyncSession):
 _ADMIN_EVENT_QUEUE_KEY = "_topsbottg_admin_events"
 
 
-@dataclass(slots=True)
-class AdminEventsToken:
-    token: str
-    expires_at: datetime
-    telegram_id: int
-
-
 class AdminEventsTokenStore:
     def __init__(self, ttl_seconds: int = ADMIN_EVENTS_TOKEN_TTL_SECONDS) -> None:
         self._ttl_seconds = ttl_seconds
@@ -107,41 +107,6 @@ class AdminEventsTokenStore:
         for token, issued in list(self._tokens.items()):
             if issued.expires_at <= now:
                 self._tokens.pop(token, None)
-
-
-class AdminEventsBroadcaster:
-    def __init__(self, queue_maxsize: int = ADMIN_EVENTS_QUEUE_MAXSIZE) -> None:
-        self._queue_maxsize = queue_maxsize
-        self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
-
-    def subscribe(self) -> asyncio.Queue[dict[str, object]]:
-        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=self._queue_maxsize)
-        self._subscribers.add(queue)
-        return queue
-
-    def unsubscribe(self, queue: asyncio.Queue[dict[str, object]]) -> None:
-        self._subscribers.discard(queue)
-
-    def publish(self, event_type: str, payload: dict[str, object] | None = None) -> None:
-        message = {"event": event_type, "payload": payload or {}}
-        queues = list(self._subscribers)
-        for queue in queues:
-            try:
-                queue.put_nowait(message)
-            except asyncio.QueueFull:
-                log_event(
-                    logger,
-                    "WARNING",
-                    "admin_event_publish_queue_full",
-                    "Очередь admin event переполнена",
-                    pid=os.getpid(),
-                    event_type=event_type,
-                    queue_size=queue.qsize(),
-                )
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(message)
 
 
 _admin_events_broadcaster = AdminEventsBroadcaster()
@@ -179,7 +144,10 @@ def publish_admin_event(event_type: str, payload: dict[str, object] | None = Non
 
 
 def queue_admin_event(session: AsyncSession, event_type: str, payload: dict[str, object] | None = None) -> None:
-    queued = session.info.setdefault(_ADMIN_EVENT_QUEUE_KEY, [])
+    transaction = (session.get_nested_transaction() or session.get_transaction())
+    if transaction is None:
+        raise RuntimeError("admin event queued outside a transaction")
+    queued = session.info.setdefault(_ADMIN_EVENT_QUEUE_KEY, {}).setdefault(transaction.sync_transaction, [])
     item = {"event_type": event_type, "payload": payload or {}}
     # Incoming handlers in older deployments may enqueue the same chat event
     # after the storage layer; one refetch per conversation/commit is enough.
@@ -193,20 +161,44 @@ def queue_admin_events(session: AsyncSession, events: Sequence[tuple[str, dict[s
         queue_admin_event(session, event_type, payload)
 
 
-def _flush_admin_events(sync_session: Session) -> None:
-    queued = sync_session.info.pop(_ADMIN_EVENT_QUEUE_KEY, [])
-    for queued_event in queued:
-        publish_admin_event(queued_event["event_type"], queued_event["payload"])
+@event.listens_for(Session, "before_commit")
+def _notify_admin_events(sync_session: Session) -> None:
+    transaction = sync_session.get_nested_transaction() or sync_session.get_transaction()
+    events = sync_session.info.get(_ADMIN_EVENT_QUEUE_KEY, {})
+    if not events.get(transaction) or sync_session.get_bind().dialect.name != "postgresql":
+        return
+    payloads = {
+        payload for item in events[transaction]
+        if (payload := notification(item["event_type"], item["payload"])) is not None
+    }
+    for payload in sorted(payloads):
+        # PostgreSQL releases NOTIFY only when this transaction commits.
+        sync_session.execute(
+            text("SELECT pg_notify(:channel, :payload)"),
+            {"channel": ADMIN_EVENTS_CHANNEL, "payload": payload},
+        )
 
 
 @event.listens_for(Session, "after_commit")
 def _after_commit(sync_session: Session) -> None:
-    _flush_admin_events(sync_session)
+    transaction = sync_session.get_nested_transaction() or sync_session.get_transaction()
+    events = sync_session.info.get(_ADMIN_EVENT_QUEUE_KEY, {})
+    queued = events.pop(transaction, [])
+    if not queued or sync_session.get_bind().dialect.name == "postgresql":
+        return
+    if transaction is not None and transaction.parent is not None:
+        events.setdefault(transaction.parent, []).extend(queued)
+        return
+    for queued_event in queued:
+        publish_admin_event(queued_event["event_type"], queued_event["payload"])
 
 
-@event.listens_for(Session, "after_rollback")
-def _after_rollback(sync_session: Session) -> None:
-    sync_session.info.pop(_ADMIN_EVENT_QUEUE_KEY, None)
+@event.listens_for(Session, "after_transaction_end")
+def _discard_uncommitted_admin_events(sync_session: Session, transaction) -> None:
+    if transaction.parent is None:
+        sync_session.info.pop(_ADMIN_EVENT_QUEUE_KEY, None)
+    else:
+        sync_session.info.get(_ADMIN_EVENT_QUEUE_KEY, {}).pop(transaction, None)
 
 
 DEFAULT_MESSAGE_TEMPLATE = """Всем привет!

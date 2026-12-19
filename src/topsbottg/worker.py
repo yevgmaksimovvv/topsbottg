@@ -138,13 +138,19 @@ async def process_recipient(
             )
 
 
-async def deliver_ready_notifications(bot: MessageSender, session_factory: async_sessionmaker, settings) -> None:
-    async with session_factory() as session:
-        rows = await claim_ready_notifications(session)
-        notifications = [(row.id, row.telegram_id, row.message) for row in rows]
-        await session.commit()
-    for message_id, chat_id, message in notifications:
-        await deliver_ready_notification(bot, session_factory, message_id, chat_id, message, settings)
+async def deliver_ready_notifications(
+    bot: MessageSender, session_factory: async_sessionmaker, settings, *, stop_event: asyncio.Event | None = None,
+) -> None:
+    for _ in range(5):
+        if stop_event is not None and stop_event.is_set():
+            return
+        async with session_factory() as session:
+            rows = await claim_ready_notifications(session, limit=1)
+            if not rows:
+                return
+            row = rows[0]
+            await session.commit()
+        await deliver_ready_notification(bot, session_factory, row.id, row.telegram_id, row.message, settings)
 
 
 async def deliver_ready_notification(
@@ -221,7 +227,9 @@ def _admin_invitation_keyboard(invitation_id: int) -> InlineKeyboardMarkup:
     )
 
 
-async def deliver_admin_invitations(bot: MessageSender, session_factory: async_sessionmaker) -> None:
+async def deliver_admin_invitations(
+    bot: MessageSender, session_factory: async_sessionmaker, *, stop_event: asyncio.Event | None = None,
+) -> None:
     """Резервируем отправку до Telegram API. Неопределённые результаты не повторяем."""
     now = datetime.now(UTC)
     async with session_factory() as session:
@@ -243,6 +251,8 @@ async def deliver_admin_invitations(bot: MessageSender, session_factory: async_s
         await session.commit()
 
     for _ in range(10):
+        if stop_event is not None and stop_event.is_set():
+            return
         async with session_factory() as session:
             now = datetime.now(UTC)
             invitation = await session.scalar(
@@ -431,11 +441,13 @@ async def run_worker(
                     await session.commit()
                 next_recovery = loop.time() + 60
             if now >= next_notification:
-                await deliver_ready_notifications(bot, session_factory, settings)
+                await deliver_ready_notifications(bot, session_factory, settings, stop_event=stop_event)
                 next_notification = loop.time() + 5
             if now >= next_invitations:
-                await deliver_admin_invitations(bot, session_factory)
+                await deliver_admin_invitations(bot, session_factory, stop_event=stop_event)
                 next_invitations = loop.time() + 5
+            if stop_event.is_set():
+                break
             if now >= next_chat and chat_task is None:
                 chat_task = asyncio.create_task(
                     deliver_chat_outbox(bot, session_factory, settings.chat_staging_dir),
@@ -446,7 +458,7 @@ async def run_worker(
                 await cleanup_staging(settings.chat_staging_dir, session_factory)
                 next_stage_cleanup = loop.time() + 60
             async with session_factory() as session:
-                rows = await claim_pending_recipients(session, limit=max(1, int(settings.broadcast_rate_per_second)))
+                rows = await claim_pending_recipients(session, limit=1)
                 await session.commit()
             if not rows:
                 if heartbeat is not None:
@@ -456,8 +468,6 @@ async def run_worker(
                 continue
             payout_ids = {row.payout_id for row in rows}
             for row in rows:
-                if stop_event.is_set():
-                    break
                 await process_recipient(bot, session_factory, settings, row.id)
                 await asyncio.sleep(1 / max(1, int(settings.broadcast_rate_per_second)))
             async with session_factory() as session:
@@ -477,6 +487,6 @@ async def run_worker(
                 heartbeat(loop.time())
     finally:
         if chat_task is not None:
-            if not chat_task.done():
+            if not stop_event.is_set() and not chat_task.done():
                 chat_task.cancel()
             await asyncio.gather(chat_task, return_exceptions=True)

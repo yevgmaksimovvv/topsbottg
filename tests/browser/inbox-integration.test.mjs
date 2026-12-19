@@ -606,7 +606,7 @@ test("Late conversation creation cannot replace a manually selected chat and dra
   });
 });
 
-test("SSE keeps reconnecting after multiple short failures and refetches missed messages", async () => {
+test("SSE reconnects after short failures and refetches current admin state", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123);
     await page.locator("#inbox-open").click();
@@ -614,11 +614,23 @@ test("SSE keeps reconnecting after multiple short failures and refetches missed 
     await page.waitForFunction(() => window.__sse?.length === 1);
     await page.evaluate(() => window.__sse.at(-1).onerror());
     await page.waitForFunction(() => window.__sse?.length === 2, null, { timeout: 5000 });
+    db.messages.push(incoming(203));
+    db.users[0].full_name = "Анна Обновлённая";
+    const refresh = ["/api/admin/payouts", "/api/admin/users", "/api/admin/study-groups"].map(
+      (path) => page.waitForResponse((response) =>
+        new URL(response.url()).pathname === path &&
+        response.request().headers()["x-telegram-init-data"] === "admin:123" &&
+        response.ok(),
+      ),
+    );
     await page.evaluate(() => window.__sse.at(-1).onerror());
     await page.waitForFunction(() => window.__sse?.length === 3, null, { timeout: 8000 });
-    db.messages.push(incoming(203));
-    await page.evaluate(() => window.__sse.at(-1).emit("open", {}));
+    await Promise.all(refresh);
     await page.locator("#inbox-history [data-inbox-message='203']").waitFor();
+    await page.waitForFunction(async () => {
+      const { state } = await import("/miniapp/js/store.js");
+      return state.users.some((user) => user.full_name === "Анна Обновлённая");
+    });
     assert.equal(await page.evaluate(() => window.__sse.at(-1).readyState), 1);
     assert.equal(db.requests.filter((r) => r.path === "/api/admin/events-token").length, 3);
     assert.deepEqual(errors, []);

@@ -642,6 +642,15 @@ export async function startAdminEvents(retryTokenRefresh = false) {
         openedAt = Date.now();
         adminEventsWarningShown = false;
         void refreshInboxFromEvent(null, { reconnect: true });
+        if (retryTokenRefresh) {
+          // A slot switch or listener disconnect can drop notifications.
+          void scheduleSelectedPayoutRefresh({ silent: true });
+          void (payoutsRefreshPromise || Promise.resolve()).then(
+            () => schedulePayoutsRefresh({ silent: true }),
+          );
+          void loadUsers({ reset: true, silent: true });
+          void loadStudyGroups();
+        }
       });
       source.addEventListener("ping", () => handleAdminEvent("ping", {}));
       source.addEventListener("chat.changed", (event) =>

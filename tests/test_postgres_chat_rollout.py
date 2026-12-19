@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from topsbottg.admin_events import PostgresAdminEvents
 from topsbottg.api import create_app
 from topsbottg.bot import (
     CHANGE_GROUP_BUTTON_TEXT,
@@ -51,7 +53,6 @@ from topsbottg.models import (
 from topsbottg.services import (
     add_recipients,
     create_payout,
-    get_admin_events_broadcaster,
     get_or_create_user,
 )
 from topsbottg.worker import deliver_chat_outbox
@@ -153,6 +154,7 @@ async def chat_stack(settings):
     admin_engine = create_async_engine(url)
     engine = None
     bot = None
+    listener = None
     try:
         async with admin_engine.begin() as conn:
             await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
@@ -165,13 +167,19 @@ async def chat_stack(settings):
         enabled = settings.model_copy(update={
             "database_url": url, "chat_inbox_enabled": True, "chat_entrypoint_enabled": True,
         })
-        app = create_app(enabled, factory)
+        broadcaster = PostgresAdminEvents(admin_engine)
+        listener = asyncio.create_task(broadcaster.run())
+        await asyncio.wait_for(broadcaster.ready.wait(), timeout=5)
+        app = create_app(enabled, factory, broadcaster=broadcaster)
         fake = FakeTelegramSession()
         bot = Bot(TOKEN, session=fake)
         app.state.bot = bot
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             yield ChatStack(factory, enabled, app, client, bot, fake)
     finally:
+        if listener is not None:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
         if bot is not None:
             await bot.session.close()
         if engine is not None:
@@ -248,11 +256,11 @@ def update(
     )
 
 
-def _drain_events(events) -> list[dict]:
-    drained = []
-    while not events.empty():
-        drained.append(events.get_nowait())
-    return drained
+async def _next_chat_event(events, timeout: float = 2):
+    async with asyncio.timeout(timeout):
+        while (item := await events.get())["event"] != "chat.changed":
+            continue
+        return item
 
 
 def message_methods(stack: ChatStack, name: type = SendMessage) -> list:
@@ -271,15 +279,16 @@ async def test_pg_end_to_end_text_dispatcher_api_read_markers_and_worker_restart
     stack = chat_stack
     user_id = await register(stack, 71001)
     await grant(stack)
-    events = get_admin_events_broadcaster().subscribe()
+    events = stack.app.state.admin_events_broadcaster.subscribe()
     try:
         first = stack.dispatcher()
         await feed(stack, first, 71001, "/start", 1001)
         async with stack.factory() as session:
             assert (await session.scalar(select(BotFSMState))).inbox_trusted_after_start is True
         await feed(stack, first, 71001, "Первый вопрос", 1002)
-        assert events.get_nowait()["event"] == "chat.changed"
-        assert events.empty()
+        assert (await _next_chat_event(events))["event"] == "chat.changed"
+        with pytest.raises(TimeoutError):
+            await _next_chat_event(events, timeout=0.1)
 
         conversations = await stack.client.get(
             "/api/admin/conversations", headers=headers(admin_init_data),
@@ -323,8 +332,9 @@ async def test_pg_end_to_end_text_dispatcher_api_read_markers_and_worker_restart
         restarted = stack.dispatcher()
         await feed(stack, restarted, 71001, "Второй вопрос", 1003)
         await feed(stack, restarted, 71001, "Второй вопрос", 1003)
-        assert events.get_nowait()["event"] == "chat.changed"
-        assert events.empty()
+        assert (await _next_chat_event(events))["event"] == "chat.changed"
+        with pytest.raises(TimeoutError):
+            await _next_chat_event(events, timeout=0.1)
         other_unread = await stack.client.get(
             "/api/admin/conversations/summary", headers=headers(dynamic_admin_init_data),
         )
@@ -369,7 +379,7 @@ async def test_pg_end_to_end_text_dispatcher_api_read_markers_and_worker_restart
             reply_row = await session.get(ChatMessage, messages[3]["id"])
             assert reply_row.source == "telegram_reply"
     finally:
-        get_admin_events_broadcaster().unsubscribe(events)
+        stack.app.state.admin_events_broadcaster.unsubscribe(events)
 
 
 @pytest.mark.postgres
@@ -514,7 +524,7 @@ async def test_pg_legacy_memory_fsm_never_trusts_input_without_new_start(
 
     new = stack.dispatcher()
     secret = "PRIVATE-PAYMENT-DETAIL-DO-NOT-LOG-51"
-    events = get_admin_events_broadcaster().subscribe()
+    events = stack.app.state.admin_events_broadcaster.subscribe()
     try:
         await feed(stack, new, 71003, secret, 3002)
         assert events.empty()
@@ -540,8 +550,8 @@ async def test_pg_legacy_memory_fsm_never_trusts_input_without_new_start(
             assert await session.scalar(select(func.count(BotSensitiveMessage.telegram_message_id))) == 1
             profile = await session.scalar(select(PaymentProfile))
             assert profile.raw_payment_details == secret
-        while not events.empty():
-            assert events.get_nowait()["event"] != "chat.changed"
+        with pytest.raises(TimeoutError):
+            await _next_chat_event(events, timeout=0.1)
 
         fresh = stack.dispatcher()
         await feed(stack, fresh, 71003, "/start", 3006)
@@ -550,14 +560,17 @@ async def test_pg_legacy_memory_fsm_never_trusts_input_without_new_start(
             assert context.inbox_trusted_after_start is True
         # Replayed payment update is rejected by the sensitive message marker.
         await feed(stack, stack.dispatcher(), 71003, secret, 3004)
-        assert all(event["event"] != "chat.changed" for event in _drain_events(events))
+        with pytest.raises(TimeoutError):
+            await _next_chat_event(events, timeout=0.1)
         await feed(stack, fresh, 71003, "Безопасный вопрос", 3007)
-        assert [event["event"] for event in _drain_events(events)].count("chat.changed") == 1
+        assert (await _next_chat_event(events))["event"] == "chat.changed"
+        with pytest.raises(TimeoutError):
+            await _next_chat_event(events, timeout=0.1)
         async with stack.factory() as session:
             rows = (await session.scalars(select(ChatMessage))).all()
             assert len(rows) == 1 and rows[0].text == "Безопасный вопрос"
     finally:
-        get_admin_events_broadcaster().unsubscribe(events)
+        stack.app.state.admin_events_broadcaster.unsubscribe(events)
     assert secret not in caplog.text
 
 

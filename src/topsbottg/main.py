@@ -4,13 +4,17 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.methods import GetUpdates
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
-from topsbottg.api import create_app, get_readiness_checks
+from topsbottg.admin_events import PostgresAdminEvents
+from topsbottg.api import check_database_ready, create_app, get_readiness_checks
 from topsbottg.bot import build_router
 from topsbottg.config import Settings, get_settings
 from topsbottg.db import make_engine, make_session_factory
@@ -65,8 +69,15 @@ async def run_startup_preflight(settings: Settings, session_factory) -> None:
     )
 
 
-def create_bot_dispatcher(session_factory, settings: Settings) -> Dispatcher:
-    dispatcher = Dispatcher(
+class PollingDispatcher(Dispatcher):
+    async def drain_updates(self) -> None:
+        # aiogram stops getUpdates before its shutdown callbacks, but still owns
+        # any update tasks it started. Keep the bot session and lock until they finish.
+        await asyncio.gather(*self._handle_update_tasks, return_exceptions=True)
+
+
+def create_bot_dispatcher(session_factory, settings: Settings) -> PollingDispatcher:
+    dispatcher = PollingDispatcher(
         storage=DatabaseFSMStorage(session_factory),
         events_isolation=SimpleEventIsolation(),
     )
@@ -74,76 +85,190 @@ def create_bot_dispatcher(session_factory, settings: Settings) -> Dispatcher:
     return dispatcher
 
 
+def build_bot(settings: Settings) -> Bot:
+    return Bot(token=settings.bot_token)
+
+
+@asynccontextmanager
+async def lock_background_roles(engine, keys: list[int]):
+    # NULL pool: closing this connection releases the session locks. A normal
+    # pooled connection would keep them when returned to the pool.
+    async with engine.connect() as dedicated:
+        connection = (await dedicated.get_raw_connection()).driver_connection
+        for key in keys:
+            acquired = await connection.fetchval("SELECT pg_try_advisory_lock($1::bigint)", key, timeout=5)
+            if not acquired:
+                raise RuntimeError("background role is already running")
+        closed = asyncio.Event()
+        connection.add_termination_listener(lambda _: closed.set())
+
+        async def monitor() -> None:
+            while not closed.is_set():
+                try:
+                    await asyncio.wait_for(closed.wait(), timeout=3)
+                except TimeoutError:
+                    await connection.execute("SELECT 1", timeout=3)
+
+        monitor_task = asyncio.create_task(monitor(), name="role-lock")
+        try:
+            yield monitor_task
+        finally:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+
+
 def create_runtime(settings: Settings) -> FastAPI:
+    role = settings.topsbot_role
+    polling = role in ("combined", "polling")
+    worker = role in ("combined", "worker")
+    web = role in ("combined", "web")
     engine = make_engine(settings)
     session_factory = make_session_factory(engine)
-    app = create_app(settings, session_factory)
+    postgres = engine.dialect.name == "postgresql"
+    dedicated = make_engine(settings, dedicated=True) if postgres else None
+    broadcaster = PostgresAdminEvents(dedicated) if web and dedicated is not None else None
 
-    @app.on_event("startup")
-    async def startup() -> None:
-        log_event(
-            logger,
-            "INFO",
-            "app_startup_started",
-            "Приложение запускается",
-            mini_app_url_present=bool(settings.mini_app_url),
-            bot_token_present=bool(settings.bot_token),
-            admin_ids_count=len(settings.admin_ids_set),
-        )
-        await run_startup_preflight(settings, session_factory)
-        app.state.stop_event = asyncio.Event()
-        bot = Bot(token=settings.bot_token)
-        dp = create_bot_dispatcher(session_factory, settings)
-        app.state.bot = bot
-        app.state.dispatcher = dp
-        app.state.bot_task = asyncio.create_task(dp.start_polling(bot))
-        app.state.worker_heartbeat = asyncio.get_running_loop().time()
-        app.state.worker_task = asyncio.create_task(
-            run_worker(
-                bot, session_factory, settings, app.state.stop_event,
-                heartbeat=lambda stamp: setattr(app.state, "worker_heartbeat", stamp),
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(engine.dispose)
+            if dedicated is not None:
+                stack.push_async_callback(dedicated.dispose)
+            if role != "combined" and not postgres:
+                raise RuntimeError("split roles require PostgreSQL")
+            log_event(
+                logger,
+                "INFO",
+                "app_startup_started",
+                "Приложение запускается",
+                mini_app_url_present=bool(settings.mini_app_url),
+                bot_token_present=bool(settings.bot_token),
+                admin_ids_count=len(settings.admin_ids_set),
             )
-        )
+            app.state.stop_event = asyncio.Event()
+            bot = build_bot(settings)
+            stack.push_async_callback(bot.session.close)
+            if web:
+                app.state.bot = bot  # HTTP attachment endpoints use the Bot API on demand.
 
-        def restart_if_background_task_stops(task: asyncio.Task) -> None:
-            if app.state.stop_event.is_set() or task.cancelled():
-                return
-            error = task.exception()
-            logger.error(
-                "Background task %s stopped unexpectedly: %s",
-                task.get_name(), type(error).__name__ if error else "normal exit",
+            def restart_if_background_task_stops(task: asyncio.Task) -> None:
+                if app.state.stop_event.is_set():
+                    return
+                error = None if task.cancelled() else task.exception()
+                logger.error(
+                    "Background task %s stopped unexpectedly: %s",
+                    task.get_name(), type(error).__name__ if error else "normal exit",
+                )
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            if dedicated is not None and (polling or worker):
+                keys = []
+                if polling:
+                    keys.append(bot.id)
+                if worker:
+                    keys.append(-428)
+                monitor = await stack.enter_async_context(lock_background_roles(dedicated, keys))
+                app.state.role_lock_task = monitor
+                monitor.add_done_callback(restart_if_background_task_stops)
+            if polling or worker:
+                await run_startup_preflight(settings, session_factory)
+
+            listener_task = None
+            try:
+                if broadcaster is not None:
+                    listener_task = asyncio.create_task(broadcaster.run(), name="admin-events-listener")
+                    async with asyncio.timeout(10):
+                        await broadcaster.ready.wait()
+
+                async def track_polling(make_request, bot, method):
+                    result = await make_request(bot, method)
+                    if isinstance(method, GetUpdates):
+                        app.state.polling_heartbeat = asyncio.get_running_loop().time()
+                    return result
+
+                if polling:
+                    dispatcher = create_bot_dispatcher(session_factory, settings)
+                    dispatcher.shutdown.register(dispatcher.drain_updates)
+                    bot.session.middleware.register(track_polling)
+                    app.state.dispatcher = dispatcher
+                    app.state.bot_task = asyncio.create_task(
+                        dispatcher.start_polling(bot, handle_signals=False, close_bot_session=False),
+                        name="telegram-polling",
+                    )
+                    app.state.bot_task.add_done_callback(restart_if_background_task_stops)
+                if worker:
+                    app.state.worker_task = asyncio.create_task(
+                        run_worker(
+                            bot, session_factory, settings, app.state.stop_event,
+                            heartbeat=lambda stamp: setattr(app.state, "worker_heartbeat", stamp),
+                        ),
+                        name="delivery-worker",
+                    )
+                    app.state.worker_task.add_done_callback(restart_if_background_task_stops)
+
+                yield
+            finally:
+                app.state.stop_event.set()
+                if listener_task is not None:
+                    listener_task.cancel()
+                    await asyncio.gather(listener_task, return_exceptions=True)
+                bot_task = getattr(app.state, "bot_task", None)
+                if bot_task is not None:
+                    if not bot_task.done():
+                        try:
+                            await app.state.dispatcher.stop_polling()
+                        except RuntimeError:
+                            bot_task.cancel()
+                    await asyncio.gather(bot_task, return_exceptions=True)
+                worker_task = getattr(app.state, "worker_task", None)
+                if worker_task is not None:
+                    await asyncio.gather(worker_task, return_exceptions=True)
+
+    async def split_healthz() -> JSONResponse:
+        try:
+            async with asyncio.timeout(5):
+                database_ready = await check_database_ready(session_factory)
+        except TimeoutError:
+            database_ready = False
+        checks = {"database": database_ready}
+        if role == "web":
+            checks["events"] = broadcaster is not None and broadcaster.ready.is_set()
+        else:
+            task = getattr(app.state, "bot_task" if polling else "worker_task", None)
+            stamp = getattr(app.state, "polling_heartbeat" if polling else "worker_heartbeat", float("-inf"))
+            checks[role] = (
+                not app.state.role_lock_task.done()
+                and task is not None and not task.done()
+                and asyncio.get_running_loop().time() - stamp <= (60 if polling else 30)
             )
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        app.state.bot_task.add_done_callback(restart_if_background_task_stops)
-        app.state.worker_task.add_done_callback(restart_if_background_task_stops)
-
-    @app.on_event("shutdown")
-    async def shutdown() -> None:
-        app.state.stop_event.set()
-        for task_name in ("bot_task", "worker_task"):
-            task = getattr(app.state, task_name, None)
-            if task is not None:
-                task.cancel()
-        await asyncio.gather(
-            *(
-                task
-                for task in [getattr(app.state, "bot_task", None), getattr(app.state, "worker_task", None)]
-                if task is not None
-            ),
-            return_exceptions=True,
+        ready = all(checks.values()) and not app.state.stop_event.is_set()
+        return JSONResponse(
+            {"status": "ok" if ready else "error", "checks": {
+                name: "ok" if healthy else "failed" for name, healthy in checks.items()
+            }},
+            status_code=200 if ready else 503,
         )
-        bot = getattr(app.state, "bot", None)
-        if bot is not None:
-            await bot.session.close()
 
+    if web:
+        app = create_app(settings, session_factory, broadcaster=broadcaster, lifespan=lifespan)
+    else:
+        app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    if role != "combined":
+        if web:
+            # The web role does not depend on the Bot API health probe.
+            app.state.role_healthz = split_healthz
+        else:
+            app.add_api_route("/healthz", split_healthz, methods=["GET"])
     return app
 
 
 def main() -> None:
     settings = get_settings()
     install_access_log_filters()
-    uvicorn.run(create_runtime(settings), host=settings.app_host, port=settings.app_port)
+    uvicorn.run(
+        create_runtime(settings), host=settings.app_host, port=settings.app_port,
+        timeout_graceful_shutdown=20,
+    )
 
 
 if __name__ == "__main__":
