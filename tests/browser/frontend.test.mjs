@@ -33,6 +33,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
       payment_profile_snapshot: {
         raw_payment_details: originalDetails,
       },
+      payment_snapshot_version: 1,
     },
     {
       id: 502,
@@ -897,6 +898,29 @@ test("Mini App responsive lists and recipient details", async () => {
     assert.equal(await clipboard(), "+79110073893");
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
 
+    const verifySnapshot = page.getByRole("button", { name: "Сверить реквизиты" });
+    const checkMessage = page.locator("#snapshot-check-501");
+    await verifySnapshot.click();
+    await checkMessage.getByText("Версия совпала на момент сверки.", { exact: false }).waitFor();
+
+    const unavailableSnapshot = delayNextRequest("/api/admin/payouts/38/recipients");
+    unavailableSnapshot.release({ status: 503, detail: "Recipient refresh unavailable" });
+    await verifySnapshot.click();
+    await checkMessage.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
+
+    const replacementDetails = "Банк Пример · +79000000011";
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+      recipient.id === 501 ? {
+        ...recipient,
+        payment_snapshot_version: 2,
+        payment_profile_snapshot: { raw_payment_details: replacementDetails },
+      } : recipient,
+    ));
+    await verifySnapshot.click();
+    await checkMessage.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
+    assert.equal(await cardDetails.textContent(), replacementDetails);
+    assert.equal(await clipboard(), "+79110073893");
+
     const notifySnapshotChange = () => {
       assert.ok(eventStream() && !eventStream().destroyed, "SSE fixture is connected");
       eventStream().write('event: payout_recipients_changed\ndata: {"payout_id":38}\n\n');
@@ -920,7 +944,7 @@ test("Mini App responsive lists and recipient details", async () => {
       await copyPhone.click();
       await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
       assert.equal(await clipboard(), "+79110073893");
-      assert.equal(await cardDetails.textContent(), originalDetails);
+      assert.equal(await cardDetails.textContent(), replacementDetails);
     } finally {
       pendingSnapshot.release();
     }
@@ -1131,7 +1155,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.locator('[data-action="mark-paid"]').click();
     assert.equal(
       await page.locator("#dialog-title").innerText(),
-      "Подтвердить выплату?",
+      "Отметить выполненный перевод?",
     );
     assert.match(
       await page.locator("#dialog-content").innerText(),
@@ -1743,6 +1767,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(() => document.querySelector('[data-recipient-row="501"] .field-error')?.textContent.includes("Реквизиты изменились"));
     assert.equal(await page.locator('[data-recipient-row="501"] .badge').innerText(), "Готов к оплате");
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Updated details/);
+    assert.match(await page.locator('[data-recipient-row="501"] .field-error').innerText(), /Сверьте уже выполненный перевод.*Не переводите повторно/);
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Реквизиты обновлены/);
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
     assert.equal(markPaidCalls(), 5);
