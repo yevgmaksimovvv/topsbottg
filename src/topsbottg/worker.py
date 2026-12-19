@@ -149,8 +149,9 @@ async def deliver_ready_notifications(
             if not rows:
                 return
             row = rows[0]
+            message_id, chat_id, message = row.id, row.telegram_id, row.message
             await session.commit()
-        await deliver_ready_notification(bot, session_factory, row.id, row.telegram_id, row.message, settings)
+        await deliver_ready_notification(bot, session_factory, message_id, chat_id, message, settings)
 
 
 async def deliver_ready_notification(
