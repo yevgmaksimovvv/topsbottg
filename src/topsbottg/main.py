@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import signal
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 
 import uvicorn
 from aiogram import Bot, Dispatcher
@@ -24,6 +24,11 @@ from topsbottg.worker import run_worker
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+ROLE_LOCK_CHECK_INTERVAL = 3
+ROLE_LOCK_CHECK_TIMEOUT = 3
+# Let the former owner detect a broken connection and cancel its long poll.
+POLLING_HANDOVER_SECONDS = ROLE_LOCK_CHECK_INTERVAL + ROLE_LOCK_CHECK_TIMEOUT + 0.25
 
 
 class HealthzAccessLogFilter(logging.Filter):
@@ -90,7 +95,7 @@ def build_bot(settings: Settings) -> Bot:
 
 
 @asynccontextmanager
-async def lock_background_roles(engine, keys: list[int]):
+async def lock_background_roles(engine, keys: list[int], on_loss):
     # NULL pool: closing this connection releases the session locks. A normal
     # pooled connection would keep them when returned to the pool.
     async with engine.connect() as dedicated:
@@ -99,20 +104,31 @@ async def lock_background_roles(engine, keys: list[int]):
             acquired = await connection.fetchval("SELECT pg_try_advisory_lock($1::bigint)", key, timeout=5)
             if not acquired:
                 raise RuntimeError("background role is already running")
-        closed = asyncio.Event()
-        connection.add_termination_listener(lambda _: closed.set())
+        probe_lock = asyncio.Lock()
+
+        def disconnected(_connection) -> None:
+            on_loss()
+
+        async def verify_lock() -> None:
+            try:
+                async with probe_lock:
+                    await connection.execute("SELECT 1", timeout=ROLE_LOCK_CHECK_TIMEOUT)
+            except Exception as exc:
+                on_loss()
+                raise RuntimeError("background role lost database lock") from exc
 
         async def monitor() -> None:
-            while not closed.is_set():
-                try:
-                    await asyncio.wait_for(closed.wait(), timeout=3)
-                except TimeoutError:
-                    await connection.execute("SELECT 1", timeout=3)
+            with suppress(RuntimeError):
+                while True:
+                    await asyncio.sleep(ROLE_LOCK_CHECK_INTERVAL)
+                    await verify_lock()
 
+        connection.add_termination_listener(disconnected)
         monitor_task = asyncio.create_task(monitor(), name="role-lock")
         try:
-            yield monitor_task
+            yield verify_lock
         finally:
+            connection.remove_termination_listener(disconnected)
             monitor_task.cancel()
             await asyncio.gather(monitor_task, return_exceptions=True)
 
@@ -145,14 +161,16 @@ def create_runtime(settings: Settings) -> FastAPI:
                 bot_token_present=bool(settings.bot_token),
                 admin_ids_count=len(settings.admin_ids_set),
             )
-            app.state.stop_event = asyncio.Event()
+            stop_event = app.state.stop_event = asyncio.Event()
+            active_get_updates = None
+            started = False
             bot = build_bot(settings)
             stack.push_async_callback(bot.session.close)
             if web:
                 app.state.bot = bot  # HTTP attachment endpoints use the Bot API on demand.
 
             def restart_if_background_task_stops(task: asyncio.Task) -> None:
-                if app.state.stop_event.is_set():
+                if stop_event.is_set():
                     return
                 error = None if task.cancelled() else task.exception()
                 logger.error(
@@ -161,15 +179,25 @@ def create_runtime(settings: Settings) -> FastAPI:
                 )
                 os.kill(os.getpid(), signal.SIGTERM)
 
+            def role_lock_lost() -> None:
+                if stop_event.is_set():
+                    return
+                stop_event.set()
+                if active_get_updates is not None:
+                    active_get_updates.cancel()
+                logger.error("Background role lost database lock")
+                if started:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            verify_lock = None
             if dedicated is not None and (polling or worker):
                 keys = []
                 if polling:
                     keys.append(bot.id)
                 if worker:
                     keys.append(-428)
-                monitor = await stack.enter_async_context(lock_background_roles(dedicated, keys))
-                app.state.role_lock_task = monitor
-                monitor.add_done_callback(restart_if_background_task_stops)
+                verify_lock = await stack.enter_async_context(lock_background_roles(dedicated, keys, role_lock_lost))
+                polling_start_at = asyncio.get_running_loop().time() + POLLING_HANDOVER_SECONDS
             if polling or worker:
                 await run_startup_preflight(settings, session_factory)
 
@@ -180,11 +208,33 @@ def create_runtime(settings: Settings) -> FastAPI:
                     async with asyncio.timeout(10):
                         await broadcaster.ready.wait()
 
+                if verify_lock is not None:
+                    if polling:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                stop_event.wait(), timeout=polling_start_at - asyncio.get_running_loop().time(),
+                            )
+                    if stop_event.is_set():
+                        raise RuntimeError("background role lost database lock")
+                    await verify_lock()
+                    if stop_event.is_set():
+                        raise RuntimeError("background role lost database lock")
+
                 async def track_polling(make_request, bot, method):
-                    result = await make_request(bot, method)
-                    if isinstance(method, GetUpdates):
+                    nonlocal active_get_updates
+                    if not isinstance(method, GetUpdates):
+                        return await make_request(bot, method)
+                    if stop_event.is_set():
+                        raise asyncio.CancelledError
+                    active_get_updates = asyncio.current_task()
+                    try:
+                        result = await make_request(bot, method)
+                        if stop_event.is_set():
+                            raise asyncio.CancelledError
                         app.state.polling_heartbeat = asyncio.get_running_loop().time()
-                    return result
+                        return result
+                    finally:
+                        active_get_updates = None
 
                 if polling:
                     dispatcher = create_bot_dispatcher(session_factory, settings)
@@ -199,16 +249,17 @@ def create_runtime(settings: Settings) -> FastAPI:
                 if worker:
                     app.state.worker_task = asyncio.create_task(
                         run_worker(
-                            bot, session_factory, settings, app.state.stop_event,
+                            bot, session_factory, settings, stop_event,
                             heartbeat=lambda stamp: setattr(app.state, "worker_heartbeat", stamp),
                         ),
                         name="delivery-worker",
                     )
                     app.state.worker_task.add_done_callback(restart_if_background_task_stops)
 
+                started = True
                 yield
             finally:
-                app.state.stop_event.set()
+                stop_event.set()
                 if listener_task is not None:
                     listener_task.cancel()
                     await asyncio.gather(listener_task, return_exceptions=True)
@@ -237,8 +288,7 @@ def create_runtime(settings: Settings) -> FastAPI:
             task = getattr(app.state, "bot_task" if polling else "worker_task", None)
             stamp = getattr(app.state, "polling_heartbeat" if polling else "worker_heartbeat", float("-inf"))
             checks[role] = (
-                not app.state.role_lock_task.done()
-                and task is not None and not task.done()
+                task is not None and not task.done()
                 and asyncio.get_running_loop().time() - stamp <= (60 if polling else 30)
             )
         ready = all(checks.values()) and not app.state.stop_event.is_set()

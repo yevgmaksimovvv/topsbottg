@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import AsyncExitStack
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -18,6 +19,7 @@ from sqlalchemy.pool import NullPool
 
 import topsbottg.api as api
 import topsbottg.main as runtime
+import topsbottg.worker as delivery_worker
 from topsbottg.admin_events import PostgresAdminEvents
 from topsbottg.chat_outbox import create_outgoing_message
 from topsbottg.db import make_session_factory
@@ -250,6 +252,114 @@ async def test_duplicate_polling_cannot_start_and_lock_passes_on_shutdown(produc
 
     async with second.router.lifespan_context(second):
         await asyncio.wait_for(transports[2].polling.wait(), timeout=2)
+
+
+async def terminate_role_lock(engine, key):
+    async with engine.connect() as conn:
+        terminated = await conn.scalar(
+            text(
+                "SELECT pg_terminate_backend(pid, 2000) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND granted AND objsubid = 1 "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND classid = :high AND objid = :low"
+            ),
+            {"high": (key >> 32) & 0xFFFFFFFF, "low": key & 0xFFFFFFFF},
+        )
+        assert terminated is True
+
+
+async def test_polling_lock_loss_cancels_active_request_before_old_lifespan_ends(production_like, monkeypatch):
+    settings, engine, transports = production_like
+    first = role_app(settings, "polling")
+    replacement = role_app(settings, "polling")
+    signals = []
+    active_polls = set()
+    started_polls = []
+    make_request = FakeTelegram.make_request
+
+    async def hold_poll(self, bot, method, timeout=None):
+        if not isinstance(method, GetUpdates):
+            return await make_request(self, bot, method, timeout)
+        started_polls.append((self, set(active_polls)))
+        active_polls.add(self)
+        self.polling.set()
+        try:
+            await asyncio.Future()
+        finally:
+            active_polls.remove(self)
+
+    monkeypatch.setattr(FakeTelegram, "make_request", hold_poll)
+    # Delay the old lifespan shutdown, like a server still draining HTTP.
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(getpid=os.getpid, kill=lambda *args: signals.append(args)))
+    async with AsyncExitStack() as stack:
+        old_client = await managed_client(first, stack)
+        await asyncio.wait_for(transports[0].polling.wait(), timeout=2)
+
+        await terminate_role_lock(engine, 91822)
+        await managed_client(replacement, stack)
+        await asyncio.wait_for(transports[1].polling.wait(), timeout=2)
+        assert started_polls == [(transports[0], set()), (transports[1], set())]
+        assert first.state.stop_event.is_set()
+        assert len(signals) == 1
+        assert first.state.bot_task.done()
+        assert (await old_client.get("/healthz")).status_code == 503
+
+
+async def test_role_does_not_start_if_lock_is_lost_during_preflight(production_like, monkeypatch):
+    settings, engine, transports = production_like
+    app = role_app(settings, "polling")
+    signals = []
+
+    async def lose_lock(*args):
+        await terminate_role_lock(engine, 91822)
+
+    monkeypatch.setattr(runtime, "run_startup_preflight", lose_lock)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(getpid=os.getpid, kill=lambda *args: signals.append(args)))
+    with pytest.raises(RuntimeError, match="lost database lock"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("polling reached readiness without its lock")
+    assert not transports[0].polling.is_set()
+    assert signals == []
+
+
+async def test_worker_lock_loss_blocks_new_claims_before_lifespan_ends(production_like, monkeypatch):
+    settings, engine, _ = production_like
+    first = role_app(settings, "worker")
+    replacement = role_app(settings, "worker")
+    cleaning = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    claims = []
+    claim_pending = delivery_worker.claim_pending_recipients
+
+    async def hold_cleanup(*args):
+        cleaning.set()
+        await release_cleanup.wait()
+
+    async def record_claim(*args, **kwargs):
+        claims.append(asyncio.current_task())
+        return await claim_pending(*args, **kwargs)
+
+    monkeypatch.setattr(delivery_worker, "cleanup_staging", hold_cleanup)
+    monkeypatch.setattr(delivery_worker, "claim_pending_recipients", record_claim)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(getpid=os.getpid, kill=lambda *args: None))
+
+    async with AsyncExitStack() as stack:
+        await managed_client(first, stack)
+        try:
+            await asyncio.wait_for(cleaning.wait(), timeout=2)
+            await terminate_role_lock(engine, -428)
+            await asyncio.wait_for(first.state.stop_event.wait(), timeout=2)
+            assert not first.state.worker_task.done()
+        finally:
+            release_cleanup.set()
+        await asyncio.wait_for(first.state.worker_task, timeout=2)
+        assert claims == []
+
+        client = await managed_client(replacement, stack)
+        async with asyncio.timeout(2):
+            while (await client.get("/healthz")).status_code != 200:
+                await asyncio.sleep(0.01)
+        assert claims == [replacement.state.worker_task]
 
 
 @pytest.mark.parametrize("delivery", ["payout", "chat"])

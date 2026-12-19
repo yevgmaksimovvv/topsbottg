@@ -329,7 +329,11 @@ def _chat_delivery_error(exc: Exception) -> tuple[str, bool, float | None]:
 async def deliver_chat_outbox(
     bot: MessageSender, session_factory: async_sessionmaker,
     staging_dir: str = "/var/lib/topsbottg/chat-staging",
+    *,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
+    if stop_event is not None and stop_event.is_set():
+        return
     async with session_factory() as session:
         claims = await claim_chat_outbox(session, limit=1)
         await session.commit()
@@ -451,13 +455,15 @@ async def run_worker(
                 break
             if now >= next_chat and chat_task is None:
                 chat_task = asyncio.create_task(
-                    deliver_chat_outbox(bot, session_factory, settings.chat_staging_dir),
+                    deliver_chat_outbox(bot, session_factory, settings.chat_staging_dir, stop_event=stop_event),
                     name="chat-outbox-delivery",
                 )
                 next_chat = loop.time() + 1
             if now >= next_stage_cleanup:
                 await cleanup_staging(settings.chat_staging_dir, session_factory)
                 next_stage_cleanup = loop.time() + 60
+            if stop_event.is_set():
+                break
             async with session_factory() as session:
                 rows = await claim_pending_recipients(session, limit=1)
                 await session.commit()
