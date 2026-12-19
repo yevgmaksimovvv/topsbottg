@@ -1537,7 +1537,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await waitForToast("Номер телефона скопирован");
     assert.equal(await clipboard(), "+79110000002");
 
-    // Failed send for #39 reports its own payout and leaves #40's selection intact.
+    // Failed send for #39 is reported when that payout is opened again and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
     resetSentRecipients();
     await selectPayout(39);
@@ -1565,10 +1565,8 @@ test("Mini App send and payment confirmation", async (t) => {
     );
     failedSend.release({ status: 503, detail: "send failed" });
     await failedSendResponse;
-    await page.waitForFunction(() =>
-      document.querySelector("#toast")?.textContent.includes("выплаты #39"),
-    );
-    assert.match(await page.locator("#toast").innerText(), /#39/);
+    await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+    assert.ok(await page.locator("#toast").isHidden());
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
     assert.equal(await page.locator('input[data-user-id="9"]').isDisabled(), true);
@@ -1582,6 +1580,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await assertVisibleSelection([1, 2]);
+    await page.locator("#toast").getByText(/Не удалось запустить рассылку для выплаты #39/).waitFor();
     const successfulSend = delayNextRequest("/api/admin/payouts/39/send-selected");
     const successfulSendStarted = page.waitForRequest(
       (request) =>
@@ -1603,9 +1602,8 @@ test("Mini App send and payment confirmation", async (t) => {
     );
     successfulSend.release();
     await successfulSendResponse;
-    await page.waitForFunction(() =>
-      document.querySelector("#toast")?.textContent.includes("для выплаты #39 запущена"),
-    );
+    await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+    assert.ok(await page.locator("#toast").isHidden());
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
     assert.deepEqual(await page.locator("#recipient-summary .stat strong").allTextContents(), ["1", "0", "0", "0"]);
@@ -1616,6 +1614,9 @@ test("Mini App send and payment confirmation", async (t) => {
     assert.equal(payouts.find((payout) => payout.id === 39).status, "sent");
     assert.equal(sendCalls(), 3);
     assert.deepEqual(sentUserIds.slice(-2), [[1, 2], [1, 2]]);
+    await selectPayout(39);
+    await page.locator('[data-mobile-view="users"]').click();
+    await waitForToast("Рассылка для выплаты #39 запущена.");
 
     // Late payment success for #38 keeps #40 visible and does not optimistically change status.
     updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
@@ -2289,5 +2290,40 @@ test("Payout notifications stay visible after actions on scrolled screens", asyn
     await waitForToast("Недостаточно прав администратора.");
     assert.ok(await page.locator("#create-success").isHidden());
     assert.ok(await page.locator('[data-screen="users"]').isHidden());
+  });
+});
+
+
+test("A sticky clipboard warning moves clear of the focused control as the page scrolls", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, copyPhone, waitForToast }) => {
+    await page.setViewportSize({ width: 320, height: 480 });
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error("synthetic clipboard unavailable"));
+    });
+    await copyPhone.focus();
+    await copyPhone.evaluate((button) => window.scrollBy(0, button.getBoundingClientRect().top - 12));
+    const buttonTop = await copyPhone.evaluate((button) => button.getBoundingClientRect().top);
+    assert.ok(buttonTop >= 0 && buttonTop <= 20);
+    await page.keyboard.press("Enter");
+    await waitForToast("Не удалось скопировать. Выделите данные вручную.");
+    await page.waitForFunction(() => {
+      const button = document.activeElement;
+      const toast = document.querySelector("#toast").getBoundingClientRect();
+      return button.dataset.copyRecipient === "501" && toast.top > button.getBoundingClientRect().bottom
+        && toast.bottom <= innerHeight;
+    });
+    const finalButtonTop = await copyPhone.evaluate((button) => button.getBoundingClientRect().top);
+    assert.ok(Math.abs(finalButtonTop - buttonTop) <= 1);
+    assert.ok(await page.evaluate(() => scrollY > 150));
+
+    await page.evaluate(() => window.scrollBy(0, -180));
+    await page.waitForFunction(() => document.querySelector("#toast").getBoundingClientRect().top === 8);
+    await page.evaluate(() => window.scrollBy(0, 180));
+    await page.waitForFunction(() => document.querySelector("#toast").getBoundingClientRect().top > 55);
+    await page.locator('[data-mobile-view="recipients"]').focus();
+    await page.waitForFunction(() => document.querySelector("#toast").getBoundingClientRect().top === 8);
   });
 });

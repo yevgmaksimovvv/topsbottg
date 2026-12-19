@@ -61,6 +61,7 @@ export const state = {
   loadingRecipientId: null,
   error: null,
   notification: null,
+  deferredPayoutNotices: new Map(),
   usersRequestId: 0,
   payoutRequestId: 0,
   payoutsRequestId: 0,

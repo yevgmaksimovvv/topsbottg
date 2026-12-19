@@ -163,6 +163,46 @@ export function renderPreview() {
   const toggle = document.querySelector('[data-action="toggle-preview"]');
   if (toggle) toggle.setAttribute("aria-expanded", String(state.previewOpen));
 }
+function positionNotification() {
+  const toast = $("toast");
+  if (toast.classList.contains("hidden")) return;
+  const focus = document.activeElement?.getBoundingClientRect();
+  const rect = toast.getBoundingClientRect();
+  const offset = parseFloat(toast.style.getPropertyValue("--toast-offset")) || 0;
+  const top = rect.top - offset;
+  const bottom = top + rect.height;
+  let next = 0;
+  if (focus?.width && focus.height && focus.left < rect.right && focus.right > rect.left &&
+      focus.top < bottom && focus.bottom > top) {
+    const viewport = window.visualViewport;
+    const visibleTop = viewport?.offsetTop || 0;
+    const visibleBottom = visibleTop + (viewport?.height || innerHeight);
+    const below = focus.bottom + 8;
+    const above = focus.top - 8 - rect.height;
+    if (below + rect.height <= visibleBottom) next = below - top;
+    else if (above >= visibleTop) next = above - top;
+  }
+  toast.style.setProperty("--toast-offset", `${next}px`);
+}
+
+export function bindNotificationPosition() {
+  let frame = 0;
+  const schedule = () => {
+    if (frame || $("toast").classList.contains("hidden")) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      positionNotification();
+    });
+  };
+  document.addEventListener("focusin", schedule);
+  document.addEventListener("focusout", schedule);
+  document.addEventListener("scroll", schedule, { capture: true, passive: true });
+  window.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("scroll", schedule);
+  new ResizeObserver(schedule).observe($("toast"));
+}
+
 export function renderNotifications() {
   const el = $("toast");
   if (!el) return;
@@ -170,4 +210,5 @@ export function renderNotifications() {
   el.textContent = n?.message || "";
   el.className = n ? `toast toast-${n.kind}` : "toast hidden";
   el.setAttribute("role", n?.kind === "error" ? "alert" : "status");
+  if (n) positionNotification();
 }

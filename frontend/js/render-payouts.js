@@ -161,6 +161,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const additional = payoutSendMode() === "additional";
   const id = Number(state.selectedPayoutId);
   const payoutRequestId = state.selectedPayoutRequestId;
+  const selectionRevision = state.payoutSelectionRevision;
   const listRequestId = state.payoutsRequestId;
   const selectionGeneration = state.selectionGenerationByPayout.get(id) || 0;
   const initData = state.initData;
@@ -168,6 +169,10 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const isSameSession = () => state.initData === initData;
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
   const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
+  const reportResult = (message, kind) => {
+    if (isSelected()) setToast(message, kind);
+    else state.deferredPayoutNotices.set(id, { message, kind });
+  };
   if ((additional ? !ids.length : !confirmedIds?.length) ||
       ids.some((userId) => !state.selectedUsers.has(userId))) return;
   sendInFlight = true;
@@ -196,7 +201,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
       upsertPayoutInList(payout);
     }
     const count = snapshot.added_count;
-    setToast(additional
+    reportResult(additional
       ? count
         ? `${plural(count, "Добавлен", "Добавлено", "Добавлено")} ${count} ${plural(count, "получатель", "получателя", "получателей")}. Рассылка запущена`
         : "Все выбранные уже входят в выплату"
@@ -208,7 +213,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
     if (!additional && error.conflictPreview && [
       "payout_recipient_set_changed", "payout_recipients_unregistered",
     ].includes(error.conflictType)) {
-      if (isSelected()) return error.conflictPreview;
+      if (isSelected() && state.payoutSelectionRevision === selectionRevision) return error.conflictPreview;
       return;
     }
     if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
@@ -220,7 +225,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
       }
       if (!isSameSession()) return;
       if (members && ids.every((userId) => members.has(userId))) {
-        setToast("Все выбранные уже входят в выплату", "success");
+        reportResult("Все выбранные уже входят в выплату", "success");
         void loadPayouts({ silent: true });
         return;
       }
@@ -232,7 +237,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
         : additional && error.conflictType === "payout_cancelled"
           ? "Выплата отменена."
           : error.message;
-    setError(`Не удалось запустить рассылку для выплаты #${id}: ${message}`);
+    reportResult(`Не удалось запустить рассылку для выплаты #${id}: ${message}`, "error");
   } finally {
     sendInFlight = false;
     setLoading("sendPayout", false);

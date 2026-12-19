@@ -8,7 +8,7 @@ import {
 } from "./render-common.js";
 import { renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { clearNotification, state, $ } from "./store.js";
+import { clearNotification, setToast, state, $ } from "./store.js";
 const titles = {
   composer: "Создать выплату",
   users: "Выбор пользователей",
@@ -27,6 +27,12 @@ export function renderNavigation() {
   const title = $("screen-title");
   if (title) title.textContent = titles[state.activeMobileView] || "Выплаты";
   if (state.notification?.dismissOnView === state.activeMobileView) clearNotification();
+  const payoutId = Number(state.selectedPayoutDetail?.payout?.id);
+  if (!state.notification && state.activeMobileView === "users" && state.deferredPayoutNotices.has(payoutId)) {
+    const { message, kind } = state.deferredPayoutNotices.get(payoutId);
+    state.deferredPayoutNotices.delete(payoutId);
+    setToast(message, kind);
+  }
   renderNotifications();
   renderActionState();
 }

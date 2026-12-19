@@ -2,7 +2,7 @@ import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-deta
 import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
+import { bindNotificationPosition, historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -589,6 +589,7 @@ export async function bootstrap() {
   bindMessageEditors();
   bindInbox();
   bindEvents();
+  bindNotificationPosition();
   bindAdminControls();
   const selectionBar = document.getElementById("selection-bar");
   const usersScreen = document.querySelector('[data-screen="users"]');

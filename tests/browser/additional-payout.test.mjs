@@ -569,6 +569,37 @@ test("Additional payout rejection is visible while the selection list is scrolle
   }, { layout: true });
 });
 
+test("An additional payout rejection is shown when its payout is opened again", async () => {
+  await withApp("dark", async ({ page, choose, sendOverride, sent }) => {
+    await choose(71);
+    await checkbox(page, 40).check();
+    const response = barrier();
+    sendOverride(async (route) => {
+      await response.hold();
+      return route.fulfill({ status: 400, json: { detail: "Тестовый запоздалый отказ" } });
+    });
+    await sendButton(page).press("Enter");
+    await confirm(page).press("Enter");
+    await response.entered;
+    try {
+      await page.keyboard.press("Escape");
+      await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
+      await choose(72);
+    } finally {
+      response.release();
+    }
+    await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+    const toast = page.locator("#toast");
+    assert.ok(await toast.isHidden());
+    assert.deepEqual(sent, [{ id: 71, ids: [40] }]);
+    await choose(71);
+    await toast.getByText("Не удалось запустить рассылку для выплаты #71: Тестовый запоздалый отказ").waitFor();
+    assert.ok(await checkbox(page, 40).isChecked());
+    await choose(72);
+    assert.ok(await toast.isHidden());
+  }, { layout: true });
+});
+
 test("additional payout rechecks changed confirmations and reconciles ambiguous responses", async () => {
   await withApp("light", async ({ page, choose, emit, fixtures, sent, sendOverride, detailOverride }) => {
     await choose(71);

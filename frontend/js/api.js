@@ -445,6 +445,7 @@ function clearPayoutAccess(message) {
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
   state.payoutCreateCompleted = false;
+  state.deferredPayoutNotices.clear();
   state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
   syncComposerFields();
   $("create-success")?.replaceChildren();
@@ -475,6 +476,7 @@ export async function deleteSelectedPayout(payoutId, expectedStatus) {
 }
 
 function removePayoutFromHistory(id) {
+  state.deferredPayoutNotices.delete(id);
   state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
   if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
 }
