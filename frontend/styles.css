@@ -1389,6 +1389,7 @@ textarea::placeholder {
   overscroll-behavior: contain;
 }
 .inbox-chat-list { padding-bottom: 10px; }
+.inbox-chat-list:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .inbox-conversation,
 .inbox-new-user {
   display: flex;
@@ -1530,6 +1531,10 @@ textarea::placeholder {
   color: var(--text);
   box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
   overflow-wrap: anywhere;
+}
+.inbox-message:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .inbox-message.is-outgoing {
   align-self: flex-end;

@@ -323,6 +323,8 @@ async def test_download_failure_size_and_unsupported_format_do_not_break_history
     assert history.status_code == 200
     assert [msg["id"] for msg in history.json()["items"]] == rows
     assert history.json()["items"][0]["attachment"]["available"] is False
+    assert history.json()["items"][2]["attachment"]["available"] is False
+    assert history.json()["items"][3]["attachment"]["available"] is False
     assert all("telegram_file_id" not in json.dumps(x) for x in history.json()["items"])
 
 @pytest.mark.asyncio
@@ -404,6 +406,65 @@ async def _document_for_download(session_factory):
 
 _DOWNLOAD_PATH = "/api/admin/document-download"
 _DENIED_DOWNLOAD = {"detail": "invalid download ticket"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_ticket", [False, True])
+@pytest.mark.parametrize("size_hint", [None, 24])
+async def test_document_download_stops_oversize_stream_and_updates_history(
+    by_ticket, size_hint, session_factory, app, client, admin_init_data,
+):
+    mid = await _document_for_download(session_factory)
+    async with session_factory() as session:
+        attachment = await session.get(ChatAttachment, mid)
+        attachment.size = None
+        cid = (await session.get(ChatMessage, mid)).conversation_id
+        await session.commit()
+
+    bot = MockBot()
+    bot.file_size = size_hint
+    bot.session.downloads = [b"x" * 19_999_999, b"yz"]
+    app.state.bot = bot
+    admin_headers = {"X-Telegram-Init-Data": admin_init_data}
+    base = f"/api/admin/chat-messages/{mid}"
+    if by_ticket:
+        issued = await client.post(f"{base}/download-ticket", headers=admin_headers)
+        assert issued.status_code == 200
+        response = await client.post(_DOWNLOAD_PATH, headers={"X-Download-Ticket": issued.json()["ticket"]})
+        assert (await client.post(
+            _DOWNLOAD_PATH, headers={"X-Download-Ticket": issued.json()["ticket"]},
+        )).status_code == 403
+    else:
+        response = await client.get(f"{base}/attachment", headers=admin_headers)
+    assert response.status_code == 413 and response.json()["detail"] == "attachment too large"
+
+    history = await client.get(f"/api/admin/conversations/{cid}/messages", headers=admin_headers)
+    assert history.json()["items"][0]["attachment"]["available"] is False
+    assert (await client.post(f"{base}/download-ticket", headers=admin_headers)).status_code == 404
+    assert bot.get_file_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [20_000_001, 20_971_520])
+async def test_legacy_oversize_document_is_unavailable_without_telegram(
+    size, session_factory, app, client, admin_init_data,
+):
+    mid = await _document_for_download(session_factory)
+    async with session_factory() as session:
+        attachment = await session.get(ChatAttachment, mid)
+        attachment.size = size
+        cid = (await session.get(ChatMessage, mid)).conversation_id
+        await session.commit()
+    bot = MockBot()
+    app.state.bot = bot
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    base = f"/api/admin/chat-messages/{mid}"
+    history = await client.get(f"/api/admin/conversations/{cid}/messages", headers=headers)
+    attachment = history.json()["items"][0]["attachment"]
+    assert attachment["available"] is False and attachment["size"] == size
+    assert (await client.get(f"{base}/attachment", headers=headers)).status_code == 413
+    assert (await client.post(f"{base}/download-ticket", headers=headers)).status_code == 413
+    assert bot.get_file_calls == 0
 
 
 @pytest.mark.asyncio
