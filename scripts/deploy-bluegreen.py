@@ -17,6 +17,8 @@ REVISION = "org.opencontainers.image.revision"
 SLOTS = ("web-blue", "web-green")
 BACKGROUND = ("polling", "worker")
 MOUNT = "/srv/top"
+WORKER_SHUTDOWN = 30
+DRAIN_LIMIT = WORKER_SHUTDOWN + 5
 
 
 class ReleaseError(Exception):
@@ -96,7 +98,7 @@ def nginx_config(release, slot):
     template = template.replace("    location /miniapp/ {", versioned + "    location /miniapp/ {")
     # Read the route from the serving workers, even after an interrupted rename or reload.
     status = f'server {{ listen 127.0.0.1:8089; location = / {{ return 200 "{slot} {sha}"; }} }}'
-    return "worker_shutdown_timeout 30s;\n" + base.replace(
+    return f"worker_shutdown_timeout {WORKER_SHUTDOWN}s;\n" + base.replace(
         "include /etc/nginx/conf.d/*.conf;", status + "\n" + template
     )
 
@@ -157,6 +159,7 @@ class Deployment:
         (self.root / "assets").chmod(0o755)
         self.verified = self.root / "verified-route"
         self.current = self.root / "current.conf"
+        self.drain = self.root / "worker-drain.json"
         self.candidate = self.root / "candidate.conf"
         self.image = f"{project}-roles:{self.sha}"
         os.environ.update(BG_DIR=str(self.root), BG_SHA=self.sha, BG_IMAGE=self.image)
@@ -222,11 +225,59 @@ class Deployment:
             time.sleep(0.3)
         raise ReleaseError("Nginx did not load expected route.")
 
+    def edge_instance(self):
+        edge = self.container("edge")
+        require(edge, "Gateway is unavailable.")
+        return [edge["Id"], edge["State"]["StartedAt"]]
+
+    def edge_workers(self):
+        rows = run(*self.compose, "exec", "-T", "edge", "ps", "-o", "pid,ppid,args", timeout=5).splitlines()
+        processes = [row.split(maxsplit=2) for row in rows[1:]]
+        require(rows and any(pid == "1" and args.startswith("nginx: master process ")
+                             for pid, _, args in processes), "Unknown gateway master.")
+        workers = {pid: args for pid, ppid, args in processes if ppid == "1"}
+        require(workers and all(pid.isdecimal() and args in (
+            "nginx: worker process", "nginx: worker process is shutting down"
+        ) for pid, args in workers.items()), "Unknown gateway workers.")
+        return workers
+
     def reload(self, config, route):
+        # Record the old generation before writing a config that a pending HUP could load.
+        instance = self.edge_instance()
+        drain = {"edge": instance, "route": route, "pids": list(self.edge_workers()), "confirmed": None}
+        write(self.drain, json.dumps(drain))
         write(self.current, config)
         run(*self.compose, "exec", "-T", "edge", "nginx", "-t", "-c", f"{MOUNT}/current.conf")
         run(*self.compose, "exec", "-T", "edge", "nginx", "-s", "reload", "-c", f"{MOUNT}/current.conf")
         self.wait_live(route)
+        require(self.edge_instance() == instance, "Gateway restarted during reload.")
+        drain["confirmed"] = time.monotonic()
+        write(self.drain, json.dumps(drain))
+
+    def wait_reusable(self, route):
+        now = time.monotonic()
+        drain = json.loads(self.drain.read_text()) if self.drain.exists() else {}
+        instance = self.edge_instance()
+        if drain.get("edge") != instance:
+            drain = {}
+        require(drain.get("route", list(route)) == list(route), "Unknown gateway drain route.")
+        confirmed = drain.get("confirmed")
+        if confirmed is None or not 0 <= confirmed <= now:
+            confirmed = now
+        previous = set(drain.get("pids", ()))
+        if now < confirmed + WORKER_SHUTDOWN:
+            print("[deploy] Waiting for old Nginx workers before reusing the web slot.", flush=True)
+        deadline = now + DRAIN_LIMIT
+        while time.monotonic() < deadline:
+            require(self.live() == route, "Gateway route changed while draining workers.")
+            workers = self.edge_workers()
+            if (time.monotonic() >= confirmed + WORKER_SHUTDOWN
+                and previous.isdisjoint(workers)
+                and all(args == "nginx: worker process" for args in workers.values())):
+                require(self.edge_instance() == instance, "Gateway restarted while draining workers.")
+                return
+            time.sleep(0.3)
+        raise ReleaseError("Old Nginx workers did not drain. The web slot was preserved.")
 
     def test_candidate(self, previous):
         candidate_id = run(
@@ -274,7 +325,8 @@ class Deployment:
                 known_config = (self.root / f"{sha}.conf").read_text()
                 # HUP may have succeeded before the previous runner died. Never reuse
                 # the last verified slot until we have restored the verified route.
-                if serving != old:
+                pending_reload = self.drain.exists() and json.loads(self.drain.read_text())["confirmed"] is None
+                if serving != old or pending_reload:
                     self.reload(known_config, old)
                     probe(18080, sha, None)
                     self.public_probe(slot, sha, None)
@@ -299,6 +351,8 @@ class Deployment:
             require(web_sha, "Missing active API.")
         update_web = not web_sha or needs_code(self.changes(web_sha), active)
         slot = ("web-green" if active == "web-blue" else "web-blue") if update_web else active
+        if update_web and edge and self.container(slot):
+            self.wait_reusable(old)
         background = {}
         expected = {}
         for role in BACKGROUND:

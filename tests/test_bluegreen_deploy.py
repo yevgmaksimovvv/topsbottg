@@ -1,8 +1,10 @@
 """Run only on an isolated Linux Docker host with loopback 18080 free."""
 
+import json
 import os
 import runpy
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -15,6 +17,9 @@ from test_deploy_script import ROOT, _git, _production_checkout
 
 FAKE_RUNTIME = """
 import asyncio
+import socket
+
+from fastapi import Request
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import GetMe, GetUpdates
 from aiogram.types import User
@@ -31,6 +36,19 @@ async def local(self, bot, method, timeout=None):
         return []
     raise RuntimeError("real transport forbidden")
 
+original_create_app = api.create_app
+
+def create_app(*args, **kwargs):
+    app = original_create_app(*args, **kwargs)
+
+    @app.post("/api/synthetic/slow")
+    async def slow_upload(request: Request):
+        return {"container": socket.gethostname(), "body": (await request.body()).decode()}
+
+    return app
+
+api.create_app = create_app
+main.create_app = create_app
 api.check_telegram_ready = ready
 AiohttpSession.make_request = local
 main.main()
@@ -76,6 +94,40 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
     assert deployment.revision("worker", replacing=True) is None
     with pytest.raises(namespace["ReleaseError"], match="Unhealthy"):
         deployment.revision("worker")
+
+
+def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    cls = namespace["Deployment"]
+    deployment = cls.__new__(cls)
+    deployment.drain = tmp_path / "worker-drain.json"
+    route = ("web-blue", "a" * 40)
+    deployment.live = lambda: route
+    instance = ["container", "started"]
+    deployment.edge_instance = lambda: instance
+    deployment.drain.write_text(json.dumps({"edge": instance, "route": route, "pids": ["10"], "confirmed": 100}))
+    elapsed = 130
+
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return elapsed
+
+        @staticmethod
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+    monkeypatch.setitem(cls.wait_reusable.__globals__, "time", Clock)
+    deployment.edge_workers = lambda: {"10": "nginx: worker process", "11": "nginx: worker process"}
+    with pytest.raises(namespace["ReleaseError"], match="slot was preserved"):
+        deployment.wait_reusable(route)
+    assert elapsed >= 165
+    deployment.edge_workers = lambda: {"11": "nginx: worker process is shutting down"}
+    with pytest.raises(namespace["ReleaseError"], match="slot was preserved"):
+        deployment.wait_reusable(route)
+    deployment.edge_workers = lambda: {"12": "nginx: worker process"}
+    deployment.wait_reusable(route)
 
 
 @pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
@@ -134,6 +186,7 @@ def test_switch(tmp_path):
         if success:
             assert (project / ".deployed-sha").read_text().strip() == sha
             assert not (project / ".deploy-in-progress").exists()
+        return result
 
     def ids():
         services = ("postgres", "web-blue", "polling", "worker", "edge")
@@ -247,15 +300,48 @@ def test_switch(tmp_path):
         controller.write_text(original.replace("            probe(18080, self.sha, previous)",
                                                "            raise SystemExit(1)"))
         _git(project, "add", str(controller))
-        interrupted = commit()
+        interrupted = commit("src/topsbottg/api.py", "\n# Interrupted API release\n")
         deploy(interrupted, success=False)
         assert route().endswith(interrupted)
         assert (project / ".deployed-sha").read_text().strip() == sha
         # Inject a failure only in the post-reload probe of the synthetic release.
-        controller.write_text(original.replace("            probe(18080, self.sha, previous)",
-                                               '            raise ReleaseError("injected post-switch failure")'))
+        retry_controller = original.replace("            probe(18080, self.sha, previous)",
+                                            '            raise ReleaseError("injected post-switch failure")')
+        retry_controller = retry_controller.replace(
+            "        deadline = now + DRAIN_LIMIT",
+            '        (self.root / "test-draining").touch()\n        deadline = now + DRAIN_LIMIT',
+        )
+        controller.write_text(retry_controller)
         _git(project, "add", str(controller))
-        deploy(commit(), success=False)
+        retry = commit()
+        old_container = compose("ps", "-q", "web-green")
+        assert old_container and route() == "web-green " + interrupted
+        # The worker has parsed the POST headers, but has not connected to the upstream yet.
+        with socket.create_connection(("127.0.0.1", 18080), timeout=12) as upload:
+            upload.sendall(b"POST /api/synthetic/slow HTTP/1.1\r\nHost: localhost\r\n"
+                           b"Content-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
+            with upload.makefile("rb") as response:
+                assert response.readline() == b"HTTP/1.1 100 Continue\r\n"
+                assert response.readline() == b"\r\n"
+                retry_result = []
+                thread_retry = threading.Thread(target=lambda: retry_result.append(deploy(retry, success=False)))
+                thread_retry.start()
+                try:
+                    draining = project / ".deploy/bluegreen/test-draining"
+                    deadline = time.monotonic() + 12
+                    while not draining.exists() and time.monotonic() < deadline:
+                        time.sleep(.1)
+                    assert draining.exists()
+                    assert route() == good_route
+                    assert "worker process is shutting down" in compose("exec", "-T", "edge", "ps", "-o", "args")
+                    assert compose("ps", "-q", "web-green") == old_container
+                    upload.sendall(b"slow")
+                    assert response.readline().startswith(b"HTTP/1.1 200 ")
+                    payload = response.read().split(b"\r\n\r\n", 1)[1]
+                    assert json.loads(payload) == {"container": old_container[:12], "body": "slow"}
+                finally:
+                    thread_retry.join(120)
+                assert retry_result and "injected post-switch failure" in retry_result[0].stderr
         assert route() == good_route
         assert (project / ".deployed-sha").read_text().strip() == sha
         assert (project / ".deploy-in-progress").exists()
@@ -267,12 +353,12 @@ def test_switch(tmp_path):
         recovered = commit()
         deploy(recovered)
         deploy(recovered)
-        assert route() == "web-blue " + recovered
+        assert route() == "web-green " + recovered
         # A partial release must not leave the former owner authorized unnoticed.
         env_file = project / ".env"
         env_file.write_text(env_file.read_text().replace("ADMIN_TELEGRAM_IDS=123", "ADMIN_TELEGRAM_IDS=456"))
         deploy(recovered, success=False)
-        assert route() == "web-blue " + recovered
+        assert route() == "web-green " + recovered
         assert query("SELECT value FROM release_witness") == "42"
         assert compose("ps", "-q", "postgres") == baseline["postgres"]
         stop.set()
