@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { findBaseline, verifyBaseline } from "../../scripts/ci/delivery-baseline.mjs";
 
@@ -38,6 +39,9 @@ test("only successful production work from main in the same repository confirms 
     run(7, sha, { event: "workflow_dispatch", head_branch: "feature" }),
     run(6, sha, { head_repository: { id: 13 } }),
     run(5, sha, { path: ".github/workflows/other.yml" }),
+    run(12, sha, { path: ".github/workflows/ci.yml@feature" }),
+    run(11, sha, { path: ".github/workflows/ci.yml@refs/tags/main" }),
+    run(10, sha, { path: ".github/workflows/ci.yml@refs/heads/main-extra" }),
     run(4, "b".repeat(40)), run(3, "c".repeat(40)), run(2, "d".repeat(40)),
     run(1, sha, { event: "workflow_dispatch" }),
   ];
@@ -62,6 +66,34 @@ test("history pagination, first run, limit, incomplete jobs, and inaccessible AP
   assert.equal((await search(async (path) => path.includes("/jobs?")
     ? { total_count: 101, jobs: [confirmedJob] } : { workflow_runs: [run(1, sha)] })).reason, "incomplete_job_history");
   assert.equal((await search(async () => { throw new Error("private API data"); })).reason, "history_unavailable");
+});
+
+test("the workflow path accepts bare and main-qualified GitHub API values", async () => {
+  const sha = "a".repeat(40);
+  for (const suffix of ["", "@main", "@refs/heads/main"]) {
+    const read = readHistory([[run(1, sha, { path: `.github/workflows/ci.yml${suffix}` })]],
+      new Map([[1, [confirmedJob]]]));
+    assert.deepEqual(await findBaseline(read, "12", current), { state: "found", sha });
+  }
+});
+
+test("a shared history deadline aborts a slow request and stops the scan", { timeout: 2_000 }, async () => {
+  const sha = "a".repeat(40);
+  const requested = [];
+  const signal = AbortSignal.timeout(50);
+  const result = await findBaseline(async (path, requestSignal) => {
+    assert.equal(requestSignal, signal);
+    requested.push(path);
+    if (path.includes("/workflows/")) return { workflow_runs: [run(2, sha), run(1, sha)] };
+    await delay(500, undefined, { signal: requestSignal });
+    return { total_count: 1, jobs: [confirmedJob] };
+  }, "12", current, signal);
+
+  assert.equal(result.reason, "history_deadline_exceeded");
+  assert.deepEqual(requested, [
+    "/actions/workflows/ci.yml/runs?branch=main&per_page=30&page=1",
+    "/actions/runs/2/jobs?filter=all&per_page=100",
+  ]);
 });
 
 test("synthetic delivery history compares the confirmed revision through multiple pushes and a revert", (t) => {
