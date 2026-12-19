@@ -525,6 +525,8 @@ test("Mini App confirms replacing an unresolved creation attempt and clears it o
     await page.waitForFunction(() => document.activeElement?.dataset.action === "new-payout-intent");
     assert.equal(await create.innerText(), "Повторить запрос");
     await next.click();
+    // An earlier native close can arrive after this confirmation has reopened.
+    await dialog.dispatchEvent("close");
     await dialog.getByRole("button", { name: "Начать новую", exact: true }).click();
     await next.waitFor({ state: "hidden" });
     await page.waitForFunction(() => document.activeElement?.id === "period-start");
