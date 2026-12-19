@@ -29,6 +29,7 @@ export function renderNavigation() {
   renderActionState();
 }
 export function renderApp() {
+  if (!state.initData) document.querySelector("#confirm-dialog[open][data-pending]")?.close();
   renderNotifications();
   renderAuthState();
   renderPreview();
