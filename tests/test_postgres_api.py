@@ -1,16 +1,18 @@
 """Конфликты изменения реквизитов при работе с PostgreSQL."""
 from __future__ import annotations
 
+import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from topsbottg.api import create_app
-from topsbottg.models import Base, PayoutRecipient, RecipientStatus
+from topsbottg.models import AuditLog, Base, Payout, PayoutRecipient, PayoutStatus, RecipientStatus
 from topsbottg.services import add_recipients, create_payout, get_or_create_user
 
 
@@ -105,3 +107,40 @@ async def test_pg_api_mark_paid_rejects_stale_snapshot_without_mutating_record(
         assert saved.paid_by_admin_id == 123
         assert saved.payment_snapshot_version == 2
         assert saved.payment_profile_snapshot == {"raw_payment_details": "new account"}
+
+
+
+@pytest.mark.postgres
+async def test_pg_concurrent_payout_retry_queues_only_one_attempt(postgres_api_client, admin_init_data):
+    client, factory = postgres_api_client
+    async with factory() as session:
+        user = await get_or_create_user(session, 987654, "Synthetic recipient")
+        payout = await create_payout(
+            session, actor_telegram_id=123,
+            payload={
+                "period_start_day": 1, "period_start_month": 11,
+                "period_end_day": 7, "period_end_month": 11, "message_template": None,
+            },
+        )
+        [recipient] = await add_recipients(session, payout, [user.id])
+        payout.status = PayoutStatus.partially_failed.value
+        recipient.status = RecipientStatus.failed.value
+        recipient.failure_code = "rate_limited"
+        recipient.retry_not_before = datetime.now(UTC) - timedelta(minutes=1)
+        await session.commit()
+
+    path = f"/api/admin/payouts/{payout.id}/recipients/{recipient.id}/retry"
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    first, second = await asyncio.gather(client.post(path, headers=headers), client.post(path, headers=headers))
+    assert sorted([first.status_code, second.status_code]) == [200, 400]
+
+    async with factory() as session:
+        saved = await session.get(PayoutRecipient, recipient.id)
+        assert saved.status == "pending"
+        assert saved.failure_code is None
+        assert saved.retry_not_before is None
+        assert (await session.get(Payout, payout.id)).status == "sending"
+        audit_count = await session.scalar(
+            select(func.count()).select_from(AuditLog).where(AuditLog.action == "retry_failed_recipient")
+        )
+        assert audit_count == 1
