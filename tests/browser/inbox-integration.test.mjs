@@ -35,6 +35,7 @@ async function withBackend(run) {
   const browser = await chromium.launch({ headless: true });
   const db = {
     messages: [incoming(201), incoming(202)],
+    payouts: [],
     users: [
       { id: 1, full_name: "Анна Петрова", study_group: { id: 9, code: "Г-9" } },
       { id: 2, full_name: "Иван Иванов", study_group: null },
@@ -215,8 +216,19 @@ async function withBackend(run) {
         });
       }
       if (path === "/api/admin/study-groups") return json(route, db.groups);
-      if (path === "/api/admin/payouts" ||
-          path === "/api/admin/admin-directory" ||
+      if (path === "/api/admin/payouts") return json(route, db.payouts);
+      const payoutMatch = /^\/api\/admin\/payouts\/(\d+)$/.exec(path);
+      if (payoutMatch) {
+        const id = Number(payoutMatch[1]);
+        const payout = db.payouts.find((item) => item.id === id);
+        if (!payout) return json(route, { detail: "payout not found" }, 404);
+        if (method === "GET") return json(route, { payout, recipients: [] });
+        if (method === "DELETE") {
+          db.payouts = db.payouts.filter((item) => item.id !== id);
+          return route.fulfill({ status: 204 });
+        }
+      }
+      if (path === "/api/admin/admin-directory" ||
           path === "/api/admin/admin-invitations") return json(route, []);
       if (path === "/api/admin/message-campaigns/preview" && method === "POST") {
         if (db.previewFailure) return json(route, { detail: "preview unavailable" }, 503);
@@ -637,6 +649,97 @@ test("SSE reconnects after short failures and refetches current admin state", as
   });
 });
 
+
+test("SSE reconnect clears a selected payout deleted by another admin", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.payouts.push({
+      id: 42, status: "draft", workflow_state: "draft",
+      period_start_day: 1, period_start_month: 11,
+      period_end_day: 7, period_end_month: 11, recipient_count: 0,
+    });
+    const { page, errors } = await createPage(123);
+    const { page: otherAdmin } = await createPage(555);
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="42"]').click();
+    const currentPayout = page.locator("#history-current-context");
+    await currentPayout.getByText("Текущая: #42").waitFor();
+    assert.equal(await currentPayout.locator('[data-action="delete-payout"]').count(), 1);
+    await page.waitForFunction(() => window.__sse?.length === 1);
+
+    let resumeReconnect;
+    const waitForDelete = new Promise((resolve) => { resumeReconnect = resolve; });
+    await page.route("**/api/admin/events-token", async (route) => {
+      await waitForDelete;
+      return route.fallback();
+    }, { times: 1 });
+    const missingPayout = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/admin/payouts/42" && response.status() === 404,
+    );
+    try {
+      await page.evaluate(() => window.__sse.at(-1).onerror());
+      assert.equal(await otherAdmin.evaluate(async () => {
+        const { deleteSelectedPayout } = await import("/miniapp/js/api.js");
+        return deleteSelectedPayout(42);
+      }), true);
+    } finally {
+      resumeReconnect();
+    }
+    await missingPayout;
+    await currentPayout.waitFor({ state: "hidden", timeout: 5000 });
+    assert.equal(await currentPayout.locator('[data-action="delete-payout"]').count(), 0);
+    assert.deepEqual(await page.evaluate(async () => {
+      const { state } = await import("/miniapp/js/store.js");
+      return [state.selectedPayoutId, state.selectedPayoutDetail, state.loading.recipients];
+    }), [null, null, false]);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("SSE users refresh clears loading left by a superseded request", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page, errors } = await createPage(123);
+    await page.locator('[data-mobile-view="users"]').click();
+    await page.locator("#users-list").getByText("Анна Петрова").waitFor();
+    await page.waitForFunction(() => window.__sse?.length === 1);
+
+    let releaseOriginal;
+    let requestStarted;
+    const originalStarted = new Promise((resolve) => { requestStarted = resolve; });
+    const hold = new Promise((resolve) => { releaseOriginal = resolve; });
+    await page.route("**/api/admin/users?*", async (route) => {
+      requestStarted(route.request());
+      await hold;
+      return route.fulfill({
+        json: { items: [{ id: 1, full_name: "Анна Устаревшая" }], offset: 0, has_more: false },
+      });
+    }, { times: 1 });
+    try {
+      await page.locator("#users-search").fill("Анна");
+      const originalRequest = await originalStarted;
+      assert.match(await page.locator("#users-state").innerText(), /Загрузка пользователей/);
+      db.users[0].full_name = "Анна Обновлённая";
+      const refreshed = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/admin/users" &&
+        response.request() !== originalRequest && response.ok(),
+      );
+      await page.evaluate(() => window.__sse.at(-1).onerror());
+      await refreshed;
+      const original = page.waitForResponse((response) => response.request() === originalRequest);
+      releaseOriginal();
+      await (await original).finished();
+      await page.locator("#users-list").getByText("Анна Обновлённая").waitFor({ timeout: 5000 });
+      assert.doesNotMatch(await page.locator("#users-state").innerText(), /Загрузка пользователей/);
+      assert.equal(await page.locator("#users-list").getByText("Анна Устаревшая").count(), 0);
+      assert.equal(await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.loading.users;
+      }), false);
+      assert.deepEqual(errors, []);
+    } finally {
+      releaseOriginal();
+    }
+  });
+});
 
 test("New dialog search is paginated and isolated from payout selection", async () => {
   await withBackend(async ({ db, createPage }) => {

@@ -249,9 +249,8 @@ async function loadUsers({ reset = true, silent = false } = {}) {
       }
     }
   } finally {
-    if (requestId === state.usersRequestId) {
-      if (!silent) setLoadingAndRender("users", false);
-    }
+    if (requestId === state.usersRequestId && state.loading.users)
+      setLoadingAndRender("users", false);
   }
 }
 
@@ -368,7 +367,7 @@ export function applySelectedPayoutSnapshot(detail, recipients) {
   upsertPayoutInList(payout);
 }
 
-async function refreshSelectedPayout({ silent = false } = {}) {
+async function refreshSelectedPayout({ silent = false, clearMissing = true } = {}) {
   const payoutId = Number(state.selectedPayoutId);
   const initData = state.initData;
   if (!payoutId || !initData) return false;
@@ -386,6 +385,10 @@ async function refreshSelectedPayout({ silent = false } = {}) {
     return true;
   } catch (error) {
     if (!isCurrentRequest()) return false;
+    if (clearMissing && error?.status === 404) {
+      removePayoutFromHistory(payoutId);
+      return false;
+    }
     logLoadError("refreshSelectedPayout", error);
     state.recipientsLoadError = error?.message || "Ошибка загрузки";
     ++state.payoutSelectionRevision;
@@ -437,12 +440,16 @@ export async function deleteSelectedPayout(payoutId) {
   const id = Number(payoutId);
   if (!canUseApi() || !Number.isInteger(id) || id < 1) return false;
   await api(`/admin/payouts/${id}`, { method: "DELETE" });
-  state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
-  if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
+  removePayoutFromHistory(id);
   setToast(`Выплата #${id} удалена из истории.`, "success");
   renderApp();
   void schedulePayoutsRefresh({ silent: true });
   return true;
+}
+
+function removePayoutFromHistory(id) {
+  state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
+  if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
 }
 
 export function clearPayoutSelection() {
@@ -571,11 +578,8 @@ export function handleAdminEvent(type, payload = {}) {
     void loadStudyGroups();
     return;
   }
-  if (payload.reason === "delete_payout" && payload.payout_id) {
-    const id = Number(payload.payout_id);
-    state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
-    if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
-  }
+  if (payload.reason === "delete_payout" && payload.payout_id)
+    removePayoutFromHistory(Number(payload.payout_id));
   if (type === "payouts_changed") {
     void schedulePayoutsRefresh({ silent: true });
     return;
@@ -718,7 +722,7 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
-  const refresh = refreshSelectedPayout();
+  const refresh = refreshSelectedPayout({ clearMissing: !requireSuccessfulLoad });
   const requestId = state.selectedPayoutRequestId;
   const loaded = await refresh;
   const loadedForTarget =
