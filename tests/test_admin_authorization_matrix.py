@@ -58,6 +58,7 @@ ADMIN_ROUTES = [
     ("POST", "/api/admin/payouts/10/close", None),
     ("POST", "/api/admin/payouts/10/cancel", None),
     ("POST", "/api/admin/payouts/10/recipients/20/retry", None),
+    ("POST", "/api/admin/payouts/10/recipients/20/retry-delivery", {"expected_retry_count": 0}),
     ("GET", "/api/admin/payouts/10/recipients", None),
     ("POST", "/api/admin/payouts/10/recipients/20/mark-paid", {
         "expected_snapshot_version": 1,

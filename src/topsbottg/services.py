@@ -1355,7 +1355,11 @@ async def cancel_recipient(
 
 
 async def retry_failed_recipient(
-    session: AsyncSession, recipient: PayoutRecipient, *, actor_telegram_id: int
+    session: AsyncSession,
+    recipient: PayoutRecipient,
+    *,
+    actor_telegram_id: int,
+    expected_retry_count: int | None = None,
 ) -> PayoutRecipient:
     _log_payout_action(
         "payout_action_requested",
@@ -1374,20 +1378,22 @@ async def retry_failed_recipient(
         if (
             payout is None
             or payout.deleted_at is not None
-            or payout.status
-            in {
-                PayoutStatus.cancelled.value,
-                PayoutStatus.completed.value,
-            }
+            or payout.status not in {PayoutStatus.sending.value, PayoutStatus.partially_failed.value}
         ):
-            raise ValueError("Повторная отправка для закрытой выплаты недоступна.")
+            raise ValueError("Повторная отправка для этой выплаты недоступна.")
         locked_recipient = await session.scalar(
             select(PayoutRecipient)
             .options(selectinload(PayoutRecipient.user), selectinload(PayoutRecipient.payment_replies))
-            .where(PayoutRecipient.id == recipient.id)
+            .where(PayoutRecipient.id == recipient.id, PayoutRecipient.payout_id == payout.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        if (
+            locked_recipient is not None
+            and expected_retry_count is not None
+            and locked_recipient.delivery_retry_count != expected_retry_count
+        ):
+            raise PayoutDeliveryRetryConflict("Статус доставки изменился. Проверьте получателя.")
         if locked_recipient is None or locked_recipient.status != RecipientStatus.failed.value:
             raise ValueError("recipient can only be retried from failed")
         recipient = locked_recipient
@@ -1402,6 +1408,7 @@ async def retry_failed_recipient(
             raise PayoutDeliveryRetryConflict("Исход отправки неизвестен. Проверьте Telegram.")
         if payout.status == PayoutStatus.partially_failed.value:
             payout.status = PayoutStatus.sending.value
+        recipient.delivery_retry_count += 1
         recipient.status = RecipientStatus.pending.value
         recipient.failed_at = None
         recipient.failure_reason = None
