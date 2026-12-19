@@ -59,6 +59,8 @@ class PaymentProfileRevealOut(BaseModel):
 class PayoutCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    require_idempotency: bool = Field(default=False, strict=True)
+
     period_start_day: int
     period_start_month: int
     period_end_day: int

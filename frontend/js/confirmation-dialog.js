@@ -105,27 +105,21 @@ export function showConfirmation({
     }
   };
   confirmButton.onclick = handleConfirm;
-  dialog.addEventListener(
-    "close",
-    () => {
-      if (dialog.open || confirmButton.onclick !== handleConfirm) return;
-      const active = document.activeElement;
-      // The browser restores focus before dispatching close. A later Tab takes precedence.
-      if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
-      if (
-        focusOrigin?.isConnected &&
-        !focusOrigin.closest(".hidden, [hidden]")
-      )
-        focusOrigin.focus();
-      else if (focusFallback && document.querySelector(focusFallback))
-        document.querySelector(focusFallback).focus();
-      else
-        document
-          .querySelector(`[data-mobile-view="${state.activeMobileView}"]`)
-          ?.focus();
-    },
-    { once: true, signal },
-  );
+  const restoreFocus = () => {
+    // A close event from a previous confirmation may arrive after reopening.
+    if (dialog.open || confirmButton.onclick !== handleConfirm) return;
+    dialog.removeEventListener("close", restoreFocus);
+    const active = document.activeElement;
+    // The browser restores focus before dispatching close. A later Tab takes precedence.
+    if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
+    if (focusOrigin?.isConnected && !focusOrigin.closest(".hidden, [hidden]"))
+      focusOrigin.focus();
+    else if (focusFallback && document.querySelector(focusFallback))
+      document.querySelector(focusFallback).focus();
+    else
+      document.querySelector(`[data-mobile-view="${state.activeMobileView}"]`)?.focus();
+  };
+  dialog.addEventListener("close", restoreFocus, { signal });
   // Native Escape restores the element focused immediately before showModal().
   if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
   dialog.showModal();

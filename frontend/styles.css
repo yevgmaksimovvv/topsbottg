@@ -88,6 +88,7 @@ button {
   cursor: pointer;
 }
 button:disabled,
+[data-action="create-payout"][aria-disabled="true"],
 [data-copy-recipient][aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 1;
@@ -97,7 +98,8 @@ button:disabled,
 }
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+#create-success:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
