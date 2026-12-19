@@ -203,8 +203,7 @@ textarea:focus-visible {
 .period-fields legend {
   padding: 0 0 8px;
 }
-.field input,
-.search-field input {
+.field input {
   height: 46px;
   min-width: 0;
   width: 100%;
@@ -398,46 +397,71 @@ textarea::placeholder {
   color: var(--text);
   font-size: 12px;
 }
+.search-field,
+.group-filter-control select {
+  min-height: 46px;
+  padding: 10px 12px;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+}
 .search-field {
   display: flex;
   gap: 8px;
   align-items: center;
-  height: 46px;
-  padding: 0 12px;
-  background: var(--field);
-  border: 1px solid var(--border);
-  border-radius: 10px;
   color: var(--muted);
 }
 .search-field input {
-  height: 42px;
+  width: 100%;
+  min-width: 0;
   background: transparent;
   border: 0;
   padding: 0;
+  color: var(--text);
+}
+.search-field:focus-within,
+.group-filter-control select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.search-field input:focus-visible {
   outline: none;
 }
 .group-filter-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   margin-top: 10px;
   color: var(--muted);
   font-size: 12px;
 }
-.group-filter-field select {
+.group-filter-control {
+  position: relative;
+}
+.group-filter-control::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 14px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+.group-filter-control select {
+  display: block;
   width: 100%;
   min-width: 0;
-  min-height: 44px;
-  padding: 0 12px;
+  padding-inline-end: 34px;
+  -webkit-appearance: none;
+  appearance: none;
+  text-overflow: ellipsis;
   color: var(--text);
-  background: var(--field);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  font: inherit;
-  font-size: 14px;
-}
-.group-filter-field select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 .group-filter-state {
   color: var(--danger);
@@ -513,29 +537,46 @@ textarea::placeholder {
   width: 100%;
   margin-top: 10px;
 }
+[data-screen="users"] {
+  padding-bottom: calc(var(--selection-bar-height, 0px) + var(--keyboard-inset-bottom, 0px));
+}
 .selection-bar {
   position: fixed;
   z-index: 5;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(64px + var(--safe-bottom));
+  bottom: calc(64px + var(--safe-bottom) + var(--keyboard-inset-bottom, 0px));
   width: min(100%, 760px);
   padding: 8px 12px;
   background: var(--surface);
   border-top: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 .selection-bar > div {
   display: flex;
+  flex: 8 1 min-content;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
+  gap: 0 8px;
+}
+.selection-bar strong,
+.selection-bar button {
+  white-space: nowrap;
 }
 .selection-bar strong {
   font-size: 13px;
+}
+.selection-bar .text-button {
+  min-height: 44px;
+  padding-inline: 0;
+  border-radius: 10px;
+}
+.selection-bar .button {
+  flex: 1 0 9em;
+  min-width: max-content;
 }
 .text-button {
   border: 0;
@@ -548,7 +589,7 @@ textarea::placeholder {
 .bottom-nav {
   position: fixed;
   z-index: 6;
-  bottom: 0;
+  bottom: var(--keyboard-inset-bottom, 0px);
   left: 0;
   right: 0;
   min-height: calc(64px + var(--safe-bottom));
@@ -1052,9 +1093,12 @@ textarea::placeholder {
     gap: 8px;
   }
   .selection-bar {
-    bottom: 12px;
+    bottom: calc(12px + var(--safe-bottom) + var(--keyboard-inset-bottom, 0px));
     border: 1px solid var(--border);
     border-radius: 12px;
+  }
+  [data-screen="users"] {
+    padding-bottom: calc(var(--selection-bar-height, 0px) + var(--safe-bottom) + var(--keyboard-inset-bottom, 0px));
   }
   .screen {
     max-width: 760px;
@@ -1088,21 +1132,6 @@ textarea::placeholder {
   .nav-button svg {
     width: 19px;
     height: 19px;
-  }
-  .selection-bar {
-    padding: 6px 8px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) fit-content(65%);
-  }
-  .selection-bar strong {
-    font-size: 12px;
-    overflow-wrap: anywhere;
-  }
-  .selection-bar > div {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0;
   }
   .button {
     padding-inline: 10px;
@@ -1169,22 +1198,6 @@ textarea::placeholder {
     overflow-wrap: anywhere;
   }
 }
-.bottom-nav {
-  bottom: var(--keyboard-inset-bottom, 0px);
-}
-.selection-bar {
-  bottom: calc(64px + var(--safe-bottom) + var(--keyboard-inset-bottom, 0px));
-}
-@media (min-width: 760px) {
-  .bottom-nav {
-    bottom: auto;
-  }
-  .selection-bar {
-    bottom: calc(12px + var(--keyboard-inset-bottom, 0px));
-  }
-}
-
-
 .inbox-opener { position: relative; }
 .inbox-header-badge {
   position: absolute;

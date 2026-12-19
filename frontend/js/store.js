@@ -112,7 +112,7 @@ export const canSendPayout = () =>
 export const payoutMemberIds = (recipients = state.recipients) =>
   new Set(recipients.map((recipient) => Number(recipient.user_id)));
 
-export const additionalSendLabel = (count) =>
+export const additionalSendConfirmLabel = (count) =>
   `Дорассылать ${count} получател${plural(count, "ю", "ям", "ям")}`;
 
 export function savePayoutSelection() {
