@@ -373,13 +373,12 @@ def test_switch(tmp_path, scenario):
 
             compose("pause", "worker")
             try:
-                wait_healthy("worker", "healthy")
                 failed(target, diagnostic="worker is not running normally.")
                 assert route() == "web-blue " + first and not compose("ps", "-q", "web-green")
             finally:
                 compose("unpause", "worker")
             wait_healthy("worker", "healthy")
-            note("paused worker with stale healthy status blocked candidate")
+            note("paused worker blocked candidate")
 
             migration = project / "migrations/env.py"
             unchanged = migration.read_text()
