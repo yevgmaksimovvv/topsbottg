@@ -1,6 +1,8 @@
+import { clearConfirmation } from "./confirmation-dialog.js";
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
   state,
+  $,
   canUseApi,
   clearError,
   payoutMemberIds,
@@ -8,6 +10,7 @@ import {
   setError,
   setLoading,
   setToast,
+  syncComposerFields,
 } from "./store.js";
 import { renderApp } from "./render-app.js";
 import {
@@ -82,6 +85,7 @@ async function readErrorMessage(response) {
     if (isJsonResponse(response)) {
       try {
         const detail = (await response.json())?.detail;
+        if (detail === "payout_create_key_conflict") return "Этот запрос уже использован для других данных. Проверьте историю выплат.";
         if (detail === "payout_closed") return "Выплата закрыта. Отметка оплаты недоступна.";
         if (detail === "payout_cancelled") return "Выплата отменена. Отметка оплаты недоступна.";
         if (detail === "payout_sending") return "Дождитесь завершения рассылки, чтобы скрыть выплату.";
@@ -99,6 +103,7 @@ async function readErrorMessage(response) {
   if (isJsonResponse(response)) {
     try {
       const data = await response.json();
+      if (data?.detail === "payout_create_hidden") return "Созданная ранее выплата скрыта.";
       const detail = safeDetailMessage(data?.detail);
       if (detail) return detail;
       return "Запрос не выполнен.";
@@ -426,6 +431,8 @@ export async function reconcileAdditionalPayout(id, initData) {
 
 function clearPayoutAccess(message) {
   state.initData = "";
+  state.lastCopiedRecipientSnapshot = null;
+  clearConfirmation();
   state.adminRole = null;
   ++state.usersRequestId;
   ++state.payoutsRequestId;
@@ -436,6 +443,12 @@ function clearPayoutAccess(message) {
   state.usersHasMore = false;
   state.payouts = [];
   state.payoutsHasMore = false;
+  state.payoutCreateIntent = null;
+  state.payoutCreateCompleted = false;
+  state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
+  syncComposerFields();
+  $("create-success")?.replaceChildren();
+  $("create-success")?.classList.add("hidden");
   state.studyGroups = [];
   state.recipientRefreshRequired = {};
   state.loading.users = false;
@@ -481,6 +494,7 @@ export function clearPayoutSelection() {
   state.selectedUsersByPayout.clear();
   state.expandedRecipients.clear();
   state.recipientOperationError = {};
+  state.recipientSnapshotChecks.clear();
   state.loading.recipients = false;
   renderApp();
 }
@@ -679,10 +693,13 @@ export async function startAdminEvents(retryTokenRefresh = false) {
     adminEventsRetryTimer = null;
   }
   const generation = adminEventsGeneration;
+  const initData = state.initData;
+  const isCurrentAttempt = () =>
+    generation === adminEventsGeneration && adminEventsDesired && state.initData === initData;
   adminEventsStartPromise = (async () => {
     try {
       await createEventsToken();
-      if (generation !== adminEventsGeneration || !adminEventsDesired) return null;
+      if (!isCurrentAttempt()) return null;
       if (adminEventsSource && adminEventsSource.readyState !== EventSource.CLOSED)
         return adminEventsSource;
       const source = new EventSource("/api/admin/events");
@@ -720,10 +737,9 @@ export async function startAdminEvents(retryTokenRefresh = false) {
       source.onerror = () => handleAdminEventsError(source, openedAt);
       return source;
     } catch (error) {
-      if (generation !== adminEventsGeneration || !adminEventsDesired) return null;
+      if (!isCurrentAttempt()) return null;
       if (error?.status === 401 || error?.status === 403) {
-        disableInboxAccess();
-        stopAdminEvents();
+        clearPayoutAccess(error.message);
         return null;
       }
       stopAdminEvents({ resetRecovery: false });
@@ -817,15 +833,20 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
     renderApp();
     return;
   }
-  if (
-    currentPayout.status === "draft" ||
-    state.recipients.find((item) => Number(item.id) === Number(recipientId))?.status !== "payment_received"
-  ) return;
+  const recipient = state.recipients.find((item) => Number(item.id) === Number(recipientId));
+  if (currentPayout.status === "draft" || recipient?.status !== "payment_received") return;
   const payoutId = Number(state.selectedPayoutId);
   const payoutRequestId = state.selectedPayoutRequestId;
   const id = Number(recipientId);
+  const transferConflict = "Реквизиты изменились. Сверьте уже выполненный перевод с реквизитами этой выплаты. Не переводите повторно.";
   const isCurrentPayout = () => Number(state.selectedPayoutId) === payoutId && state.selectedPayoutRequestId === payoutRequestId;
   const isSelectedPayout = () => Number(state.selectedPayoutId) === payoutId;
+  if (Number(recipient.payment_snapshot_version || 0) !== expectedSnapshotVersion) {
+    state.recipientOperationError[id] = transferConflict;
+    renderApp();
+    return;
+  }
+  if (state.recipientRefreshRequired[id]) return;
   markPaidInFlight = true;
   setLoadingAndRender("markPaid", true);
   state.loadingRecipientId = id;
@@ -869,16 +890,16 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
       } else if (isSelectedPayout()) {
         state.recipientRefreshRequired[id] = true;
         state.expandedRecipients.add(id);
-        state.recipientOperationError[id] = "\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u0438\u0441\u044c. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0430\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u044b\u0435 \u0434\u0430\u043d\u043d\u044b\u0435 \u043f\u0435\u0440\u0435\u0434 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u0435\u043c \u043e\u043f\u043b\u0430\u0442\u044b.";
+        state.recipientOperationError[id] = transferConflict;
         renderApp();
         const refreshed = await refreshSelectedPayout();
         if (!refreshed && isSelectedPayout()) {
           state.recipientRefreshRequired[id] = true;
-          state.recipientOperationError[id] = "\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u0438\u0441\u044c, \u043d\u043e \u0430\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u044b\u0435 \u0434\u0430\u043d\u043d\u044b\u0435 \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044c. \u041e\u0431\u043d\u043e\u0432\u0438\u0442\u0435 \u0432\u044b\u043f\u043b\u0430\u0442\u0443 \u043f\u0435\u0440\u0435\u0434 \u043f\u043e\u0432\u0442\u043e\u0440\u043d\u044b\u043c \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u0435\u043c.";
+          state.recipientOperationError[id] = `${transferConflict} Не удалось загрузить актуальные реквизиты. Обновите выплату.`;
           renderApp();
         }
       } else {
-        setToast(`\u0420\u0435\u043a\u0432\u0438\u0437\u0438\u0442\u044b \u0432 \u0432\u044b\u043f\u043b\u0430\u0442\u0435 #${payoutId} \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u0438\u0441\u044c. \u041e\u0442\u043a\u0440\u043e\u0439\u0442\u0435 \u0432\u044b\u043f\u043b\u0430\u0442\u0443 \u0437\u0430\u043d\u043e\u0432\u043e \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0434\u0430\u043d\u043d\u044b\u0435.`, "warning");
+        setToast(`Выплата #${payoutId}. ${transferConflict}`, "warning");
         renderApp();
       }
     } else if (isCurrentPayout()) {

@@ -1,4 +1,5 @@
-import { extractPaymentSnapshotPhone } from "./payment-details.js";
+import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-details.js";
+import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
 import { historyPayoutAction, renderActionState } from "./render-common.js";
@@ -84,7 +85,8 @@ function bindPeriodInput(id, stateKey) {
 
 async function copyRecipientPhone(recipientId, payoutId) {
   const id = Number(recipientId);
-  if (!canUseApi() || !payoutId || Number(payoutId) !== state.selectedPayoutId)
+  if (!canUseApi() || !payoutId || Number(payoutId) !== state.selectedPayoutId ||
+      state.loading.copyRecipientPhone)
     return;
 
   const recipient = state.recipients.find((item) => Number(item.id) === id);
@@ -103,117 +105,56 @@ async function copyRecipientPhone(recipientId, payoutId) {
     } else if (result.status === "ambiguous") {
       setToast("Найдено несколько номеров. Выберите нужный вручную", "warning");
     } else {
+      const snapshotVersion = Number(recipient.payment_snapshot_version || 0);
+      const initData = state.initData;
+      const selectionRevision = state.payoutSelectionRevision;
+      const isCurrentCard = () =>
+        state.initData === initData &&
+        state.payoutSelectionRevision === selectionRevision &&
+        state.activeMobileView === "recipients" &&
+        document.querySelector(`[data-recipient-details="${id}"]:not(.hidden)`) &&
+        state.recipients.some((item) => Number(item.id) === id &&
+          Number(item.payment_snapshot_version || 0) === snapshotVersion);
+      state.loading.copyRecipientPhone = true;
+      renderRecipients();
       try {
         await navigator.clipboard.writeText(result.phone);
-        setToast("Номер телефона скопирован", "success");
+        if (state.initData !== initData) return;
+        state.lastCopiedRecipientSnapshot = { recipientId: id, version: snapshotVersion };
+        if (state.recipientSnapshotChecks.get(id)?.comparedVersion !== snapshotVersion)
+          state.recipientSnapshotChecks.delete(id);
+        if (isCurrentCard()) setToast("Номер телефона скопирован", "success");
       } catch {
-        setToast("Не удалось скопировать. Выделите данные вручную.", "warning");
+        if (isCurrentCard())
+          setToast("Не удалось скопировать. Выделите данные вручную.", "warning");
+      } finally {
+        state.loading.copyRecipientPhone = false;
+        renderApp();
       }
+      return;
     }
   }
   renderApp();
 }
 
-function showConfirmation({
-  cancelLabel = "Отмена",
-  title,
-  content,
-  warning = "",
-  recipients = null,
-  confirmDisabled = false,
-  hideClose = false,
-  pendingMessage = "",
-  confirmLabel,
-  focusFallback = "",
-  focusOrigin = document.activeElement,
-  onConfirm,
-}) {
-  const dialog = document.getElementById("confirm-dialog");
-  if (dialog.open) return;
-  dialog.querySelector("#dialog-title").textContent = title;
-  dialog.querySelector("#dialog-content").textContent = content;
-  const recipientList = dialog.querySelector("#dialog-recipients");
-  recipientList.replaceChildren();
-  recipientList.classList.toggle("hidden", !recipients?.length);
-  for (const recipient of recipients || []) {
-    const row = document.createElement("li");
-    const name = recipient.full_name || "Пользователь";
-    const note = [recipient.saved ? "в черновике" : "", recipient.registered ? "" : "без регистрации"]
-      .filter(Boolean).join(", ");
-    row.textContent = `${name} · #${recipient.user_id}${note ? ` · ${note}` : ""}`;
-    recipientList.append(row);
-  }
-  const warningNode = dialog.querySelector("#dialog-warning");
-  warningNode.textContent = warning;
-  warningNode.classList.toggle("hidden", !warning);
-  const confirmButton = dialog.querySelector("#dialog-confirm");
-  confirmButton.textContent = confirmLabel;
-  confirmButton.disabled = confirmDisabled;
-  const closeButton = dialog.querySelector(".dialog-close");
-  if (closeButton) closeButton.classList.toggle("hidden", hideClose);
-  const cancelButtons = dialog.querySelectorAll("[data-dialog-cancel]");
-  for (const button of cancelButtons) button.onclick = () => dialog.close("cancel");
-  const progress = dialog.querySelector("#dialog-progress");
-  const setPending = (pending) => {
-    dialog.toggleAttribute("data-pending", pending);
-    if (pending) dialog.setAttribute("closedby", "none");
-    else dialog.removeAttribute("closedby");
-    progress.textContent = pending ? pendingMessage : "";
-    progress.hidden = !pending;
-    if (pending) progress.focus();
-    for (const button of cancelButtons) button.disabled = pending;
-  };
-  setPending(false);
-  dialog.oncancel = (event) => {
-    if (dialog.hasAttribute("data-pending")) event.preventDefault();
-  };
-  const handleConfirm = async () => {
-    if (state.dialogBusy) return;
-    state.dialogBusy = true;
-    confirmButton.disabled = true;
-    if (pendingMessage) setPending(true);
-    try {
-      const reopen = await onConfirm();
-      if (dialog.open && confirmButton.onclick === handleConfirm) {
-        if (typeof reopen === "function") dialog.addEventListener("close", reopen, { once: true });
-        dialog.close("confirm");
-      }
-    } finally {
-      state.dialogBusy = false;
-      if (confirmButton.onclick === handleConfirm) {
-        confirmButton.disabled = confirmDisabled;
-        if (pendingMessage) setPending(false);
-      }
-    }
-  };
-  confirmButton.onclick = handleConfirm;
-  dialog.addEventListener(
-    "close",
-    () => {
-      if (dialog.open || confirmButton.onclick !== handleConfirm) return;
-      const active = document.activeElement;
-      // The browser restores focus before dispatching close. A later Tab takes precedence.
-      if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
-      if (
-        focusOrigin?.isConnected &&
-        !focusOrigin.closest(".hidden, [hidden]")
-      )
-        focusOrigin.focus();
-      else if (focusFallback && document.querySelector(focusFallback))
-        document.querySelector(focusFallback).focus();
-      else
-        document
-          .querySelector(`[data-mobile-view="${state.activeMobileView}"]`)
-          ?.focus();
-    },
-    { once: true },
-  );
-  // Native Escape restores the element focused immediately before showModal().
-  if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
-  dialog.showModal();
-  const cancelButton = dialog.querySelector(".dialog-actions [data-dialog-cancel]");
-  cancelButton.textContent = cancelLabel;
-  cancelButton.focus();
+async function checkRecipientSnapshot(recipientId) {
+  const id = Number(recipientId);
+  const recipient = state.recipients.find((item) => Number(item.id) === id);
+  if (!recipient || state.loading.recipients || recipient.status !== "payment_received") return;
+
+  const selectionRevision = state.payoutSelectionRevision;
+  const initData = state.initData;
+  const version = Number(recipient.payment_snapshot_version || 0);
+  const refreshed = await refreshSelectedPayout({ silent: true });
+  if (state.payoutSelectionRevision !== selectionRevision || state.initData !== initData) return;
+  const current = state.recipients.find((item) => Number(item.id) === id);
+  if (!current || current.status !== "payment_received") return;
+  state.recipientSnapshotChecks.set(id, {
+    checkedVersion: refreshed ? Number(current.payment_snapshot_version || 0) : undefined,
+    comparedVersion: version,
+    failed: !refreshed,
+  });
+  renderRecipients();
 }
 
 function bindEvents() {
@@ -261,16 +202,19 @@ function bindEvents() {
       menu.open = false;
       menu.querySelector("summary").focus();
     }
-    if (event.key === "Enter" && event.repeat && event.target.closest?.("[data-payout-history-menu]")) {
+    if (event.key === "Enter" && event.repeat && (
+      event.target.closest?.("[data-payout-history-menu]") ||
+      (event.target.matches?.("input, button") && event.target.closest('[data-action-form="create-payout"]'))
+    )) {
       event.preventDefault();
     }
   });
-  document.getElementById("confirm-dialog").addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && event.currentTarget.hasAttribute("data-pending")) {
+
+  document.addEventListener("mousedown", (event) => {
+    const create = event.target.closest('[data-action="create-payout"]');
+    if (create && (event.detail > 1 || create.getAttribute("aria-disabled") === "true")) {
       event.preventDefault();
-      event.stopPropagation();
     }
-    if (event.key === "Enter" && event.repeat) event.preventDefault();
   });
 
   document.addEventListener("click", async (event) => {
@@ -371,8 +315,42 @@ function bindEvents() {
           renderNavigation();
           return;
         case "create-payout":
-          await createPayout();
+          event.preventDefault();
+          if (event.detail <= 1) await createPayout();
           return;
+        case "review-create-history":
+          state.activeMobileView = "payouts";
+          renderNavigation();
+          document.querySelector('[data-mobile-view="payouts"]').focus();
+          void schedulePayoutsRefresh({ silent: false });
+          return;
+        case "new-payout-intent": {
+          if (!canUseApi() || state.loading.createPayout) return;
+          if (state.payoutCreateCompleted) {
+            state.payoutCreateCompleted = false;
+            document.getElementById("create-success").classList.add("hidden");
+            clearNotification();
+            renderApp();
+            document.getElementById("period-start").focus();
+            return;
+          }
+          const intent = state.payoutCreateIntent;
+          if (!intent) return;
+          showConfirmation({
+            title: "Начать новую выплату?",
+            content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",
+            confirmLabel: "Начать новую",
+            focusOrigin: action,
+            focusFallback: "#period-start",
+            onConfirm: () => {
+              if (state.payoutCreateIntent === intent && !state.loading.createPayout) {
+                state.payoutCreateIntent = null;
+                renderApp();
+              }
+            },
+          });
+          return;
+        }
         case "go-selection":
           if (goSelectionInFlight) return;
           {
@@ -382,23 +360,26 @@ function bindEvents() {
               renderApp();
               return;
             }
+            const originView = state.activeMobileView;
+            const initData = state.initData;
+            const focusOrigin = document.activeElement;
             goSelectionInFlight = true;
             try {
-              if (Number(state.selectedPayoutId) !== payoutId) {
-                const selected = await selectPayout(payoutId, {
-                  requireSuccessfulLoad: true,
-                });
-                if (!selected) {
-                  setToast(
-                    `Не удалось загрузить выплату #${payoutId}. Вы остались в текущем разделе.`,
-                    "error",
-                  );
-                  renderApp();
-                  return;
-                }
+              const selected = Number(state.selectedPayoutId) === payoutId ||
+                await selectPayout(payoutId, { requireSuccessfulLoad: true });
+              if (state.initData !== initData || state.activeMobileView !== originView ||
+                  document.activeElement !== focusOrigin) return;
+              if (!selected) {
+                setToast(
+                  `Не удалось загрузить выплату #${payoutId}. Вы остались в текущем разделе.`,
+                  "error",
+                );
+                renderApp();
+                return;
               }
               state.activeMobileView = "users";
               renderNavigation();
+              document.querySelector('[data-mobile-view="users"]').focus();
             } finally {
               goSelectionInFlight = false;
             }
@@ -504,6 +485,9 @@ function bindEvents() {
           clearNotification();
           renderApp();
           return;
+        case "check-recipient-snapshot":
+          await checkRecipientSnapshot(action.dataset.recipientId);
+          return;
         case "mark-paid": {
           const recipient = state.recipients.find(
             (item) => Number(item.id) === Number(action.dataset.recipientId),
@@ -511,14 +495,19 @@ function bindEvents() {
           const payout = state.selectedPayoutDetail?.payout;
           if (
             !recipient || !payout || state.loading.markPaid ||
+            state.recipientRefreshRequired[Number(recipient.id)] ||
             recipient.status !== "payment_received" ||
             ["draft", "completed", "cancelled"].includes(payout.status)
           ) return;
           const confirmedPayoutId = Number(payout.id);
+          const details = paymentSnapshotText(recipient.payment_profile_snapshot);
           showConfirmation({
-            title: "Подтвердить выплату?",
-            content: `${recipient.full_name}\nВыплата #${payout.id} · ${payoutPeriodLabel(payout)}`,
-            confirmLabel: "Подтвердить оплату",
+            title: "Отметить выполненный перевод?",
+            content: `${recipient.full_name}\nВыплата #${payout.id} · ${payoutPeriodLabel(payout)}${details ? `\n\n${details}` : ""}`,
+            warning: details
+              ? "Отметьте только перевод, уже выполненный вне бота по показанным реквизитам."
+              : "Отметьте только перевод, уже выполненный вне бота для этого получателя.",
+            confirmLabel: "Отметить выплаченным",
             focusFallback: `[data-expand-recipient="${Number(recipient.id)}"]`,
             onConfirm: () => markPaid(
               Number(recipient.id),

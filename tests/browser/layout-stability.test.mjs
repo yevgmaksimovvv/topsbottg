@@ -313,3 +313,70 @@ for (const width of [390, 1280]) {
     });
   }
 }
+
+test("payout recipient delivery outcomes stay readable in both themes", async () => {
+  const cases = [
+    { id: 91, full_name: "Тест · принят Telegram", status: "sent", sent_at: "2026-12-19T13:00:00Z" },
+    { id: 92, full_name: "Тест · ошибка подготовки", status: "failed", failure_code: "local_error" },
+    { id: 93, full_name: "Тест · отказ Telegram", status: "failed", failure_code: "rejected" },
+    { id: 94, full_name: "Тест · ограничение Telegram", status: "failed", failure_code: "rate_limited",
+      retry_not_before: "2030-01-03T11:22:30Z" },
+    { id: 95, full_name: "Тест · неизвестный исход", status: "failed", failure_code: "outcome_unknown" },
+    { id: 96, full_name: "Тест · прежняя запись", status: "failed" },
+  ].map((row) => row.status === "failed" ? { ...row, failure_reason: "SYNTHETIC_RAW_ERROR" } : row);
+
+  for (const [width, theme] of [[320, "dark"], [390, "light"], [768, "dark"], [1280, "light"]]) {
+    await withApp(width, theme, async ({ page }) => {
+      await selectedPayout(page, true);
+      await page.evaluate(async (recipients) => {
+        const { state } = await import("/miniapp/js/store.js");
+        const { renderApp } = await import("/miniapp/js/render-app.js");
+        state.recipients = recipients;
+        state.selectedPayoutDetail.payout.status = "partially_failed";
+        state.activeMobileView = "recipients";
+        state.expandedRecipients = new Set(recipients.map(({ id }) => id));
+        renderApp();
+      }, cases);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      const cards = page.locator("#recipients-list");
+      for (const [id, message] of [
+        [91, "Telegram принял сообщение."],
+        [92, "Не удалось подготовить сообщение к отправке."],
+        [93, "Telegram отклонил сообщение. Повтор недоступен."],
+        [94, "Telegram ограничил отправку. Повтор возможен с"],
+        [95, "Исход отправки неизвестен. Проверьте Telegram."],
+        [96, "Исход отправки неизвестен. Проверьте Telegram."],
+      ]) {
+        assert.match(await cards.locator(`[data-recipient-details="${id}"]`).innerText(), new RegExp(message));
+      }
+      assert.equal(await cards.locator('[data-recipient-details="94"] time').getAttribute("datetime"),
+        "2030-01-03T11:22:30Z");
+      assert.doesNotMatch(await cards.innerText(), /SYNTHETIC_RAW_ERROR|прочитано/i);
+      await cards.screenshot({
+        path: resolve(evidence, `payout-delivery-${width}-${theme}.png`),
+      });
+      const rateLimited = cards.locator('[data-recipient-details="94"]');
+      const setPayoutStatus = (status) => page.evaluate(async (value) => {
+        const { state } = await import("/miniapp/js/store.js");
+        const { renderApp } = await import("/miniapp/js/render-app.js");
+        state.selectedPayoutDetail.payout.status = value;
+        renderApp();
+      }, status);
+      const retryDate = await rateLimited.locator("time").innerText();
+      for (const status of ["completed", "cancelled"]) {
+        await setPayoutStatus(status);
+        const details = await rateLimited.innerText();
+        assert.match(details, /Telegram ограничил отправку/);
+        assert.match(details, /Повтор недоступен для закрытой выплаты/);
+        assert.doesNotMatch(details, /Повтор возможен/);
+        assert.equal(await rateLimited.locator("time").innerText(), retryDate);
+        assert.equal(await rateLimited.locator("time").getAttribute("datetime"), "2030-01-03T11:22:30Z");
+        await cards.locator('[data-recipient-row="94"]').screenshot({
+          path: resolve(evidence, `payout-delivery-${status}-${width}-${theme}.png`),
+        });
+      }
+      await setPayoutStatus("partially_failed");
+      assert.match(await rateLimited.innerText(), /Повтор возможен с/);
+    });
+  }
+});
