@@ -178,6 +178,15 @@ async def test_pg_personal_read_markers_remain_monotonic_under_races(
     assert (await client.get("/api/admin/conversations/summary", headers=owner)).json() == {"unread_count": 0}
     assert (await client.get("/api/admin/conversations/summary", headers=admin)).json() == {"unread_count": 3}
 
+    history = f"/api/admin/conversations/{conv_id}/messages"
+    for headers, through, first_unread in (
+        (owner, messages[-1], None), (admin, messages[0], messages[1]),
+    ):
+        page = (await client.get(history, headers=headers, params={"limit": 1})).json()
+        assert [item["id"] for item in page["items"]] == messages[-1:]
+        assert page["last_read_message_id"] == through
+        assert page["first_unread_message_id"] == first_unread
+
     async with factory() as session:
         markers = (await session.scalars(
             select(ConversationRead).where(ConversationRead.conversation_id == conv_id)
