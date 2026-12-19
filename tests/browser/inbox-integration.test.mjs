@@ -2357,9 +2357,10 @@ test("Permanent size failure leaves no voice retry before or after refreshed met
     };
     await open();
     const voice = page.locator(`[data-inbox-message="${id}"]`);
-    await voice.getByRole("button", { name: /Голосовое сообщение/ }).click();
+    await voice.getByRole("button", { name: /Голосовое сообщение/ }).press("Enter");
     await voice.getByText("Файл превышает допустимый размер.").waitFor();
     assert.equal(await voice.locator(".inbox-attachment button").count(), 0);
+    assert.equal(await voice.evaluate((message) => message.matches(":focus-visible")), true);
 
     message.attachment.available = false;
     await page.reload();
@@ -2369,6 +2370,66 @@ test("Permanent size failure leaves no voice retry before or after refreshed met
     assert.equal(db.requests.filter((request) => request.path.endsWith(`/${id}/attachment`)).length, 1);
   });
 });
+
+for (const kind of ["voice retry", "photo", "document", "document ticket", "editor"]) {
+  test(`Oversize ${kind} preserves focus when media becomes unavailable`, async () => {
+    await withBackend(async ({ db, createPage }) => {
+      const id = 205;
+      const mediaKind = kind.startsWith("document") ? "document" : kind === "photo" ? "photo" : "voice";
+      db.messages.push({
+        ...incoming(id), kind: mediaKind, text: null,
+        attachment: { kind: mediaKind, filename: "synthetic.pdf", size: null, duration: 2, available: true },
+      });
+      const { page } = await createPage(123, 320);
+      let releaseRead;
+      const holdRead = new Promise((resolve) => { releaseRead = resolve; });
+      const fault = { status: 413, json: { detail: "attachment too large" } };
+      if (kind === "document ticket") {
+        await page.evaluate(() => { Telegram.WebApp.openLink = () => {}; });
+        await page.route(`**/chat-messages/${id}/download-ticket`, (route) => route.fulfill(fault));
+      } else if (kind === "editor" || kind === "photo") {
+        await page.route(`**/chat-messages/${id}/attachment`, async (route) => {
+          await holdRead;
+          await route.fulfill(fault);
+        });
+      } else {
+        db.mediaFaults.set(id, kind === "voice retry" ? 502 : 413);
+      }
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      const article = page.locator(`[data-inbox-message="${id}"]`);
+      const editor = page.locator("#inbox-text");
+      await article.locator(".inbox-attachment button").press("Enter");
+      if (kind === "voice retry") {
+        const retry = article.getByRole("button", { name: "Повторить", exact: true });
+        await retry.waitFor();
+        assert.equal(await retry.evaluate((button) => button === document.activeElement), true);
+        db.mediaFaults.set(id, 413);
+        await page.keyboard.press("Enter");
+      } else if (kind === "editor") {
+        await editor.fill("Продолжаю писать");
+        releaseRead();
+      } else if (kind === "photo") {
+        assert.equal(await article.locator(".inbox-attachment button")
+          .evaluate((button) => button === document.activeElement), true);
+        releaseRead();
+      }
+      await article.getByText("Файл превышает допустимый размер.").waitFor();
+      assert.equal(await article.locator(".inbox-attachment button").count(), 0);
+      if (kind === "editor") {
+        assert.equal(await editor.evaluate((field) => field === document.activeElement), true);
+        assert.equal(await editor.inputValue(), "Продолжаю писать");
+      } else {
+        assert.equal(await article.evaluate((message) => message.matches(":focus-visible")), true);
+        assert.equal(await article.evaluate((message) => getComputedStyle(message).outlineWidth), "2px");
+        if (kind === "voice retry") {
+          await mkdir(screenshots, { recursive: true });
+          await page.screenshot({ path: resolve(screenshots, "voice-keyboard-permanent.png") });
+        }
+      }
+    });
+  });
+}
 
 test("An oversized document ticket gives a permanent failure without a retry prompt", async () => {
   await withBackend(async ({ browser, createPage }) => {

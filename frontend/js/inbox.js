@@ -754,7 +754,11 @@ function reconcileHistory(list, markup, focusFrom) {
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
     if (node !== previous && previous) {
-      if (oldMedia?.contains(active) && active.hasAttribute("data-inbox-download")) {
+      if (active === previous ||
+          (oldMedia?.contains(active) && newMedia?.querySelector(".inbox-media-unavailable"))) {
+        focusFrom = active;
+        focusTo = proposed;
+      } else if (oldMedia?.contains(active) && active.hasAttribute("data-inbox-download")) {
         focusFrom = active;
         focusTo = proposed.querySelector("[data-inbox-download]");
       } else if (focusFrom && previous.contains(focusFrom)) {
