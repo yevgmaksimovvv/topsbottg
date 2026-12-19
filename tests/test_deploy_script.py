@@ -251,7 +251,7 @@ volumes:
 
 
 def _run_deploy(
-    tmp_path: Path, project: Path, sha: str, bin_dir: Path, **extra_env: str
+    tmp_path: Path, project: Path, sha: str, bin_dir: Path, *, phase_clock: Path | None = None, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
     real_docker = shutil.which("docker")
     env = os.environ | extra_env | {
@@ -263,7 +263,16 @@ def _run_deploy(
         "CURL_STATE_DIR": str(tmp_path / "curl-state"),
         "WORKTREE_MODE_LOG": str(tmp_path / "worktree-modes.log"),
     }
-    return subprocess.run(["bash", str(DEPLOY_SCRIPT), sha], env=env, text=True, capture_output=True, timeout=30)
+    command = ["bash", str(DEPLOY_SCRIPT), sha]
+    if phase_clock is not None:
+        env["DEPLOY_TEST_CLOCK"] = str(phase_clock)
+        # Freeze Bash's clock until a real child command advances it at the tested phase.
+        command = [
+            "bash", "-T", "-c",
+            'unset EPOCHSECONDS; trap \'read -r EPOCHSECONDS < "$DEPLOY_TEST_CLOCK"\' DEBUG; source "$@"',
+            "_", str(DEPLOY_SCRIPT), sha,
+        ]
+    return subprocess.run(command, env=env, text=True, capture_output=True, timeout=30)
 
 
 def _release_root(project: Path) -> Path:
@@ -330,7 +339,14 @@ def test_vps_flock_rejects_concurrent_deploy_before_compose_changes(tmp_path: Pa
     assert not (tmp_path / "docker.log").exists()
 
 
-def test_phase_budget_keeps_lock_through_nested_timeout_and_journals(tmp_path: Path) -> None:
+@pytest.fixture
+def phase_clock(tmp_path: Path) -> Path:
+    clock = tmp_path / "clock"
+    clock.write_text("1000\n")
+    return clock
+
+
+def test_phase_budget_keeps_lock_through_nested_timeout_and_journals(tmp_path: Path, phase_clock: Path) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     backup = project / "scripts/backup.sh"
     backup.write_text(
@@ -339,7 +355,7 @@ set -eu
 exec 9>&-
 timeout -k .2s 6s bash -c '
   echo "$$" > child-pid
-  while (( EPOCHSECONDS < DEPLOY_STOP_AT )); do sleep .1; done
+  echo "$DEPLOY_STOP_AT" > "$DEPLOY_TEST_CLOCK"
   flock -n -E 75 .deploy.lock true || echo "$?" > lock-status
   touch phase-finished
 '
@@ -349,7 +365,7 @@ echo 'Backup completed: backups/backup.sql'
 """,
         encoding="utf-8",
     )
-    result = _run_deploy(tmp_path, project, sha, bin_dir, DEPLOY_PHASE_BUDGET_SECONDS="4")
+    result = _run_deploy(tmp_path, project, sha, bin_dir, phase_clock=phase_clock, DEPLOY_PHASE_BUDGET_SECONDS="4")
     assert result.returncode == 76, result.stdout + result.stderr
     assert (project / "phase-finished").exists()
     assert (project / "lock-status").read_text().strip() == "75"
@@ -382,7 +398,7 @@ exit "$status"
     assert subprocess.run(["flock", "-n", str(project / ".deploy.lock"), "true"]).returncode == 0
 
 
-def test_phase_budget_expiring_during_final_publication_preserves_success(tmp_path: Path) -> None:
+def test_phase_budget_expiring_during_final_publication_preserves_success(tmp_path: Path, phase_clock: Path) -> None:
     project, sha, bin_dir = _production_checkout(tmp_path)
     previous = _git(project, "rev-parse", "HEAD")
     (project / ".deployed-sha").write_text(previous + "\n")
@@ -393,14 +409,14 @@ def test_phase_budget_expiring_during_final_publication_preserves_success(tmp_pa
             "#!/usr/bin/env bash\n",
             """#!/usr/bin/env bash
 if [[ $1 == merge ]]; then
-  while (( EPOCHSECONDS < DEPLOY_STOP_AT )); do sleep .1; done
+  echo "$DEPLOY_STOP_AT" > "$DEPLOY_TEST_CLOCK"
   flock -n -E 75 .deploy.lock true || echo "$?" > lock-status
 fi
 """,
             1,
         )
     )
-    result = _run_deploy(tmp_path, project, sha, bin_dir, DEPLOY_PHASE_BUDGET_SECONDS="4")
+    result = _run_deploy(tmp_path, project, sha, bin_dir, phase_clock=phase_clock, DEPLOY_PHASE_BUDGET_SECONDS="4")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (project / "lock-status").read_text().strip() == "75"
     assert (project / ".deployed-sha").read_text().strip() == sha
