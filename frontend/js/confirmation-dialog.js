@@ -2,11 +2,24 @@ import { $, state } from "./store.js";
 
 let confirmationHandlers;
 
+function setPending(dialog, message) {
+  const pending = Boolean(message);
+  dialog.toggleAttribute("data-pending", pending);
+  if (pending) dialog.setAttribute("closedby", "none");
+  else dialog.removeAttribute("closedby");
+  const progress = $("dialog-progress");
+  progress.textContent = message;
+  progress.hidden = !pending;
+  if (pending) progress.focus();
+  for (const button of dialog.querySelectorAll("[data-dialog-cancel]")) button.disabled = pending;
+}
+
 export function clearConfirmation() {
   const dialog = $("confirm-dialog");
   if (!dialog) return;
   confirmationHandlers?.abort();
   confirmationHandlers = null;
+  setPending(dialog, "");
   const confirmButton = $("dialog-confirm");
   confirmButton.onclick = null;
   confirmButton.disabled = true;
@@ -20,12 +33,14 @@ export function clearConfirmation() {
 }
 
 export function showConfirmation({
+  cancelLabel = "Отмена",
   title,
   content,
   warning = "",
   recipients = null,
   confirmDisabled = false,
   hideClose = false,
+  pendingMessage = "",
   confirmLabel,
   focusFallback = "",
   focusOrigin = document.activeElement,
@@ -57,13 +72,24 @@ export function showConfirmation({
   confirmButton.disabled = confirmDisabled;
   const closeButton = dialog.querySelector(".dialog-close");
   if (closeButton) closeButton.classList.toggle("hidden", hideClose);
-  dialog.querySelectorAll("[data-dialog-cancel]").forEach((button) => {
-    button.onclick = () => dialog.close("cancel");
-  });
+  const cancelButtons = dialog.querySelectorAll("[data-dialog-cancel]");
+  for (const button of cancelButtons) button.onclick = () => dialog.close("cancel");
+  setPending(dialog, "");
+  dialog.addEventListener("cancel", (event) => {
+    if (dialog.hasAttribute("data-pending")) event.preventDefault();
+  }, { signal });
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && event.currentTarget.hasAttribute("data-pending")) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (event.key === "Enter" && event.repeat) event.preventDefault();
+  }, { signal });
   const handleConfirm = async () => {
     if (state.dialogBusy) return;
     state.dialogBusy = true;
     confirmButton.disabled = true;
+    if (pendingMessage) setPending(dialog, pendingMessage);
     try {
       const reopen = await onConfirm();
       if (dialog.open && confirmButton.onclick === handleConfirm) {
@@ -72,13 +98,20 @@ export function showConfirmation({
       }
     } finally {
       state.dialogBusy = false;
-      if (confirmButton.onclick === handleConfirm) confirmButton.disabled = confirmDisabled;
+      if (confirmButton.onclick === handleConfirm) {
+        confirmButton.disabled = confirmDisabled;
+        if (pendingMessage) setPending(dialog, "");
+      }
     }
   };
   confirmButton.onclick = handleConfirm;
   dialog.addEventListener(
     "close",
     () => {
+      if (dialog.open || confirmButton.onclick !== handleConfirm) return;
+      const active = document.activeElement;
+      // The browser restores focus before dispatching close. A later Tab takes precedence.
+      if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
       if (
         focusOrigin?.isConnected &&
         !focusOrigin.closest(".hidden, [hidden]")
@@ -96,5 +129,7 @@ export function showConfirmation({
   // Native Escape restores the element focused immediately before showModal().
   if (focusOrigin !== document.activeElement) focusOrigin?.focus({ preventScroll: true });
   dialog.showModal();
-  dialog.querySelector(".dialog-actions [data-dialog-cancel]").focus();
+  const cancelButton = dialog.querySelector(".dialog-actions [data-dialog-cancel]");
+  cancelButton.textContent = cancelLabel;
+  cancelButton.focus();
 }

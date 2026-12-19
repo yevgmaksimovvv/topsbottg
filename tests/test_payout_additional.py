@@ -91,7 +91,9 @@ async def test_additional_api_permissions_and_invalid_users(
     async with session_factory() as session:
         assert [row.id for row in await get_payout_recipients(session, payout.id)] == [row.id for row in old]
         assert await session.scalar(select(AuditLog.id).where(AuditLog.action == "send_additional_payout")) is None
-    assert (await client.delete(f"/api/admin/payouts/{payout.id}", headers=headers)).status_code == 204
+    assert (await client.delete(
+        f"/api/admin/payouts/{payout.id}", headers=headers, params={"expected_status": "partially_failed"}
+    )).status_code == 204
     assert (await client.post(path, json=json, headers=headers)).status_code == 404
 
 

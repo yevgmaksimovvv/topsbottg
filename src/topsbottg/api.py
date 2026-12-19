@@ -68,6 +68,7 @@ from topsbottg.services import (
     AdditionalPayoutConflict,
     InvalidAdditionalRecipients,
     PayoutClosedConflict,
+    PayoutHideConflict,
     PayoutRecipientSetConflict,
     SnapshotVersionConflict,
     add_recipients,
@@ -98,6 +99,7 @@ from topsbottg.services import (
     send_selected_payout,
     update_payout,
 )
+from topsbottg.worker import worker_heartbeat_status
 
 logger = logging.getLogger(__name__)
 
@@ -379,10 +381,11 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
                     app.state.telegram_health_checked_until = now + 60
                 telegram_ready = app.state.telegram_health_ok and not bot_task.done()
             worker_task = getattr(app.state, "worker_task", None)
-            last_heartbeat = getattr(app.state, "worker_heartbeat", None)
             worker_alive = (
                 worker_task is not None and not worker_task.done()
-                and (last_heartbeat is None or now - last_heartbeat <= 30)
+                and worker_heartbeat_status(
+                    getattr(app.state, "worker_heartbeat", None), now, getattr(app.state, "worker_progress", None),
+                ) != "heartbeat_stale"
             )
             checks = {
                 "database": "ok" if await check_database_ready(session_factory) else "failed",
@@ -966,20 +969,27 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             ],
         }
 
+    # Resolve authorization before validating the destructive operation's expected status.
+    async def require_payout_hide_admin(
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> int:
+        return await _require_admin(x_telegram_init_data, settings, session)
+
     @app.delete("/api/admin/payouts/{payout_id}", status_code=204)
     async def admin_delete_payout(
         payout_id: int,
+        expected_status: PayoutStatus = Query(description="Payout status shown at confirmation."),
+        actor_id: int = Depends(require_payout_hide_admin),
         session: AsyncSession = Depends(get_session),
-        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> None:
-        actor_id = await _require_admin(x_telegram_init_data, settings, session)
         async with payout_send_lock(payout_id, session):
             payout = await get_payout(session, payout_id)
             if payout is None:
                 raise HTTPException(status_code=404, detail="payout not found")
             try:
-                await delete_payout(session, payout, actor_telegram_id=actor_id)
-            except PayoutClosedConflict as exc:
+                await delete_payout(session, payout, actor_telegram_id=actor_id, expected_status=expected_status)
+            except PayoutHideConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

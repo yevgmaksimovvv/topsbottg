@@ -7,6 +7,7 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { installResponseCheckpoints, waitForResponseCheckpoint } from "./response-checkpoint.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend");
 const screenshots = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
@@ -63,8 +64,8 @@ async function withBackend(run) {
     nextConversationId: 13,
     lastKey: null,
     delayedQuery: null,
-    delayedOpenUserId: null,
-    releaseOpen: null,
+    delayedOpen: null,
+    delayedHistoryPage: null,
     groups: [{ id: 9, code: "Г-9" }, { id: 10, code: "Г-10" }],
     campaigns: [],
     campaignKeys: new Map(),
@@ -78,8 +79,8 @@ async function withBackend(run) {
     detailFailureIds: new Set(),
   };
 
-  const json = (route, payload, status = 200) => route.fulfill({
-    status, contentType: "application/json", body: JSON.stringify(payload),
+  const json = (route, payload, status = 200, headers) => route.fulfill({
+    status, headers, contentType: "application/json", body: JSON.stringify(payload),
   });
   const messagesFor = (id) => db.messages.filter((message) => message.conversation_id === id);
   const unreadFor = (admin, id) =>
@@ -130,6 +131,7 @@ async function withBackend(run) {
     page.setDefaultTimeout(12000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    await installResponseCheckpoints(page);
     await page.addInitScript((id) => {
       const callbacks = {};
       const backHandlers = new Set();
@@ -152,7 +154,7 @@ async function withBackend(run) {
           this.readyState = 1;
           this.listeners = new Map();
           window.__sse.push(this);
-          setTimeout(() => this.emit("open", {}), 0);
+          queueMicrotask(() => this.emit("open", {}));
         }
         addEventListener(event, handler) {
           const list = this.listeners.get(event) || [];
@@ -318,7 +320,7 @@ async function withBackend(run) {
       if (path === "/api/admin/conversations" && method === "GET") {
         if (db.failList) return json(route, { detail: "Список временно недоступен" }, 503);
         const query = url.searchParams.get("query") || "";
-        if (query === db.delayedQuery) await new Promise((done) => setTimeout(done, 800));
+        if (query === db.delayedQuery?.query) await db.delayedQuery.response;
         const group = url.searchParams.get("study_group_id");
         const cursor = url.searchParams.get("cursor");
         const limit = Math.min(50, Number(url.searchParams.get("limit") || 50));
@@ -334,12 +336,12 @@ async function withBackend(run) {
       }
       if (path === "/api/admin/conversations" && method === "POST") {
         const { user_id } = JSON.parse(req.postData() || "{}");
-        if (db.delayedOpenUserId === user_id)
-          await new Promise((resolve) => { db.releaseOpen = resolve; });
+        const held = db.delayedOpen?.userId === user_id ? db.delayedOpen : null;
+        if (held) await held.response;
         if (!db.users.find((u) => u.id === user_id)) return json(route, { detail: "not found" }, 404);
         let conv = db.conversations.find((c) => c.user_id === user_id);
         if (!conv) { conv = { id: db.nextConversationId++, user_id }; db.conversations.push(conv); }
-        return json(route, { conversation_id: conv.id });
+        return json(route, { conversation_id: conv.id }, 200, held ? { "x-test-checkpoint": "late-open" } : undefined);
       }
       const match = /^\/api\/admin\/conversations\/(\d+)\/(messages|read|attachments)$/.exec(path);
       if (match) {
@@ -347,6 +349,7 @@ async function withBackend(run) {
         if (!db.conversations.some((conv) => conv.id === cid)) return json(route, { detail: "not found" }, 404);
         if (action === "messages" && method === "GET") {
           const before = url.searchParams.get("before");
+          if (before === db.delayedHistoryPage?.before) await db.delayedHistoryPage.response;
           const limit = Number(url.searchParams.get("limit") || 50);
           const all = messagesFor(cid).filter((message) => before === null ||
             message.id < Number(before)).sort((a, b) => a.id - b.id);
@@ -517,12 +520,22 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(555);
     await page.locator("#inbox-open").click();
-    db.delayedQuery = "Анна";
+    const held = Promise.withResolvers();
+    db.delayedQuery = { query: "Анна", response: held.promise };
+    const started = page.waitForRequest((request) =>
+      new URL(request.url()).searchParams.get("query") === "Анна");
     await page.locator("#inbox-search").fill("Анна");
-    await page.waitForTimeout(340);
-    await page.locator("#inbox-search").fill("Иван");
-    await page.locator("#inbox-conversations").getByText("Иван Иванов").waitFor();
-    await page.waitForTimeout(900);
+    await started;
+    const staleCancelled = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).searchParams.get("query") === "Анна",
+    });
+    try {
+      await page.locator("#inbox-search").fill("Иван");
+      await page.locator("#inbox-conversations").getByText("Иван Иванов").waitFor();
+      await staleCancelled;
+    } finally {
+      held.resolve();
+    }
     assert.equal(await page.locator("#inbox-conversations").getByText("Анна Петрова").count(), 0);
 
     await page.locator("#inbox-search").fill("");
@@ -637,7 +650,7 @@ test("Failed or superseded history cannot use fresh list data to advance the mar
       releaseResponse();
       await page.unroute(historyUrl, delayHistory);
     }
-    assert.equal(await page.locator("#inbox-title").textContent(), "Иван Иванов");
+    assert.equal(await page.locator("#inbox-conversation-name").textContent(), "Иван Иванов");
     assert.equal(await page.locator("#inbox-messages article").count(), 0);
     assert.equal(unreadFor(123, 11), 2);
 
@@ -691,25 +704,68 @@ test("More than 50 unread messages require continuous actual viewing; other admi
     assert.equal(unreadFor(555, 11), 120);
     assert.equal(db.requests.filter((r) => r.path === "/api/admin/conversations/11/read").length, 0);
 
-    await a.locator("#inbox-older").click();
-    await a.locator("#inbox-history [data-inbox-message='21']").waitFor();
-    assert.equal(unreadFor(123, 11), 120);
-    await a.locator("#inbox-older").click();
+    const held = Promise.withResolvers();
+    db.delayedHistoryPage = { before: "21", response: held.promise };
+    const thirdPage = a.waitForRequest((request) => {
+      const { pathname, searchParams } = new URL(request.url());
+      return pathname === "/api/admin/conversations/11/messages" && searchParams.get("before") === "21";
+    });
+    try {
+      await a.locator("#inbox-older").click();
+      await a.locator("#inbox-history [data-inbox-message='21']").waitFor();
+      assert.equal(unreadFor(123, 11), 120);
+      // Crossing the scroll threshold can already have started the next page.
+      await a.locator("#inbox-history").evaluate((history) => {
+        history.scrollTop = 0;
+        history.dispatchEvent(new Event("scroll"));
+      });
+      await thirdPage;
+      assert.equal(await a.locator("#inbox-history .is-incoming").count(), 100);
+      assert.equal(unreadFor(123, 11), 120);
+      // Restore the viewport to message 21 before the oldest page is prepended.
+      await a.locator("#inbox-history [data-inbox-message='21']").scrollIntoViewIfNeeded();
+    } finally {
+      held.resolve();
+    }
     await a.locator("#inbox-history [data-inbox-message='1']").waitFor();
     assert.equal(await a.locator("#inbox-history .is-incoming").count(), 120);
     assert.equal(unreadFor(123, 11), 120,
       "Loading a page is not equivalent to viewing its messages");
 
+    const readPath = "/api/admin/conversations/11/read";
+    const firstRead = a.waitForResponse((response) =>
+      new URL(response.url()).pathname === readPath && response.ok());
     await a.locator("#inbox-history [data-inbox-message='1']").scrollIntoViewIfNeeded();
     await a.waitForFunction(() => document.querySelector("#inbox-history").scrollTop < 60);
-    await a.waitForTimeout(150);
-    assert.ok(unreadFor(123, 11) > 0, "Reading only the first page must leave later messages unread");
+    const { unread_count: partialUnread, last_read_message_id: partialMarker } = await (await firstRead).json();
+    assert.ok(partialUnread > 0 && partialUnread < 120,
+      "Reading only the first page must leave later messages unread");
+    await a.locator(`.inbox-unread-divider + [data-inbox-message="${partialMarker + 1}"]`)
+      .waitFor({ state: "attached" });
     assert.equal(unreadFor(555, 11), 120);
 
+    await a.clock.install();
+    await a.evaluate((path) => {
+      const fetch = window.fetch;
+      window.__jumpReadAttempts = [];
+      window.fetch = (url, options) => {
+        if (url === path && options?.method === "POST") {
+          window.__jumpReadAttempts.push(JSON.parse(options.body).last_read_message_id);
+        }
+        return fetch(url, options);
+      };
+    }, readPath);
     await a.locator("#inbox-history [data-inbox-message='120']").scrollIntoViewIfNeeded();
-    await a.waitForTimeout(150);
-    assert.ok(unreadFor(123, 11) > 0,
+    await a.waitForFunction(() => {
+      const history = document.querySelector("#inbox-history");
+      return history.scrollHeight - history.clientHeight - history.scrollTop < 20;
+    });
+    await a.locator("#inbox-history").dispatchEvent("scroll");
+    // Observe client calls through a virtual second of deferred scroll work before viewing the middle.
+    await a.clock.runFor(1000);
+    assert.deepEqual(await a.evaluate(() => window.__jumpReadAttempts), [],
       "Jumping to the newest message cannot skip the unviewed middle");
+    assert.equal(unreadFor(123, 11), partialUnread);
     assert.equal(unreadFor(555, 11), 120);
 
     await a.evaluate(async () => {
@@ -718,7 +774,7 @@ test("More than 50 unread messages require continuous actual viewing; other admi
       for (let top = 0; top <= list.scrollHeight + step; top += step) {
         list.scrollTop = top;
         list.dispatchEvent(new Event("scroll"));
-        await new Promise((resolve) => setTimeout(resolve, 12));
+        await new Promise(requestAnimationFrame);
       }
       list.scrollTop = list.scrollHeight;
       list.dispatchEvent(new Event("scroll"));
@@ -735,20 +791,40 @@ test("More than 50 unread messages require continuous actual viewing; other admi
 test("Late conversation creation cannot replace a manually selected chat and draft", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123);
-    db.delayedOpenUserId = 3;
+    const held = Promise.withResolvers();
+    db.delayedOpen = { userId: 3, response: held.promise };
+    // Let this fixture finish the POST after the client requests cancellation
+    // so the test exercises the stale-result guard as well as the abort.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === "/api/admin/conversations" && options?.method === "POST") {
+          window.__lateOpenSignal = options.signal;
+          return fetch(url, { ...options, signal: undefined });
+        }
+        return fetch(url, options);
+      };
+    });
     await page.locator('[data-mobile-view="users"]').click();
     assert.equal(await page.locator("[data-inbox-write]").count(), 0);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-new").click();
-    await page.locator("#inbox-new-users [data-inbox-new-user='3']").click();
-    await page.waitForFunction(() => window.document.querySelector("#inbox-new-screen:not([hidden])"));
-    await page.locator("#inbox-back").click();
-    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
-    await page.locator("#inbox-history [data-inbox-message='202']").waitFor();
-    await page.locator("#inbox-text").fill("Черновик выбранного диалога");
-    db.releaseOpen?.();
-    await page.waitForTimeout(350);
-    assert.equal(await page.locator("#inbox-title").innerText(), "Анна Петрова");
+    const openStarted = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/api/admin/conversations" && request.method() === "POST");
+    try {
+      await page.locator("#inbox-new-users [data-inbox-new-user='3']").click();
+      await openStarted;
+      await page.locator("#inbox-new-screen").waitFor();
+      await page.locator("#inbox-back").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await page.locator("#inbox-history [data-inbox-message='202']").waitFor();
+      await page.locator("#inbox-text").fill("Черновик выбранного диалога");
+      assert.equal(await page.evaluate(() => window.__lateOpenSignal?.aborted), true);
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "late-open");
+    assert.equal(await page.locator("#inbox-conversation-name").innerText(), "Анна Петрова");
     assert.equal(await page.locator("#inbox-text").inputValue(), "Черновик выбранного диалога");
     assert.equal(await page.locator("#inbox-dialog").isVisible(), true);
     assert.deepEqual(errors, []);
@@ -971,6 +1047,89 @@ test("SSE users refresh clears loading left by a superseded request", async () =
   });
 });
 
+test("Both personal inbox filters fit the default group label at 320px", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    for (const id of ["inbox-group", "inbox-new-group"]) {
+      const layout = await page.locator("#" + id).evaluate((select) => {
+        const input = select.parentElement.querySelector("input");
+        const style = getComputedStyle(select);
+        const context = document.createElement("canvas").getContext("2d");
+        context.font = style.font;
+        const label = select.selectedOptions[0].textContent;
+        const width = context.measureText(label).width;
+        // Reserve room for Chromium's native select arrow.
+        const available = select.clientWidth - parseFloat(style.paddingLeft) -
+          parseFloat(style.paddingRight) - 20;
+        return { label, width, available, selectHeight: select.offsetHeight, inputHeight: input.offsetHeight };
+      });
+      assert.equal(layout.label, "Все группы");
+      assert.ok(layout.width <= layout.available, JSON.stringify(layout));
+      assert.equal(layout.selectHeight, layout.inputHeight);
+      assert.ok(layout.selectHeight >= 44);
+      if (id === "inbox-group") await page.locator("#inbox-new").click();
+    }
+    assert.equal(await page.locator("#inbox-title").evaluate((title) =>
+      title.scrollWidth <= title.clientWidth), true);
+  });
+});
+
+test("Long names stay distinguishable in the picker and an open dialog at 320px", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const prefix = "ДлиннаяСинтетическаяФамилия".repeat(4);
+    const candidates = [
+      { id: 4, full_name: prefix + " Анна Первая", study_group: null },
+      { id: 5, full_name: prefix + " Мария Вторая", study_group: null },
+    ];
+    db.users.push(...candidates);
+    const { page, errors } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-new").click();
+    const search = page.locator("#inbox-new-search");
+    assert.equal(await search.evaluate((input) => {
+      const style = getComputedStyle(input);
+      const canvas = document.createElement("canvas").getContext("2d");
+      canvas.font = style.font;
+      const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return canvas.measureText(input.placeholder).width <= available;
+    }), true);
+    await search.fill("Длинная");
+
+    // The distinguishing suffix must be painted within its container, including at the narrowest width.
+    const suffixFits = (node) => {
+      const lastText = node.lastChild;
+      const suffix = document.createRange();
+      suffix.setStart(lastText, lastText.length - 6);
+      suffix.setEnd(lastText, lastText.length);
+      const bounds = node.getBoundingClientRect();
+      const rects = [...suffix.getClientRects()];
+      return rects.length > 0 && rects.every((rect) =>
+        rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+        rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1);
+    };
+    const header = page.locator(".inbox-panel-header");
+    const headerHeight = await header.evaluate((node) => node.offsetHeight);
+    for (const candidate of candidates) {
+      const row = page.getByRole("button", { name: candidate.full_name, exact: true });
+      await row.waitFor();
+      assert.equal(await row.locator("strong").evaluate(suffixFits), true);
+    }
+    for (const candidate of candidates) {
+      await page.getByRole("button", { name: candidate.full_name, exact: true }).click();
+      const name = page.getByRole("heading", { name: candidate.full_name, exact: true });
+      await name.waitFor();
+      assert.equal(await name.evaluate(suffixFits), true);
+      assert.equal(await header.evaluate((node) => node.offsetHeight), headerHeight);
+      assert.equal(await page.locator("#inbox-text").isVisible(), true);
+      await page.locator("#inbox-back").click();
+      await page.locator("#inbox-new").click();
+      await search.fill("Длинная");
+    }
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("New dialog search is paginated and isolated from payout selection", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.users.push(...Array.from({ length: 120 }, (_, index) => ({
@@ -985,7 +1144,7 @@ test("New dialog search is paginated and isolated from payout selection", async 
       state.selectedUsersByPayout.set(71, new Set([1, 2]));
     });
     await page.locator("#inbox-open").click();
-    await page.locator("#inbox-new").click();
+    await page.getByRole("button", { name: "Начать диалог" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".inbox-new-user").length === 50);
     await page.locator("#inbox-new-more").click();
     await page.waitForFunction(() => document.querySelectorAll(".inbox-new-user").length === 100);
@@ -1004,9 +1163,15 @@ test("New dialog search is paginated and isolated from payout selection", async 
     await page.waitForFunction(() => document.querySelectorAll("#inbox-new-users .inbox-new-user").length === 1);
     assert.equal(await page.locator(".inbox-new-user").count(), 1);
     await page.locator("[data-inbox-new-user='3']").click();
-    await page.locator("#inbox-title").getByText("Новый Пользователь").waitFor();
+    await page.locator("#inbox-conversation-name").getByText("Новый Пользователь").waitFor();
     await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "Сообщений пока нет.");
 
+    await page.locator("#inbox-text").fill("Личный ответ");
+    await page.locator("#inbox-composer button[type=submit]").click();
+    await page.locator("#inbox-history").getByText("Личный ответ", { exact: true }).waitFor();
+    assert.equal(db.requests.filter((request) =>
+      request.method === "POST" && request.path.endsWith("/messages")).length, 1);
+    assert.equal(db.requests.some((request) => request.path.includes("/message-campaigns")), false);
     assert.deepEqual(await page.evaluate(async () => {
       const { state } = await import("/miniapp/js/store.js");
       return [state.selectedPayoutId, [...state.selectedUsers], [...state.selectedUsersByPayout.get(71)]];
@@ -1511,21 +1676,42 @@ test("Campaign preview uses the server union, invalidates on selection changes a
       state.selectedUsersByPayout.set(71, new Set([1, 3]));
     });
     await page.locator("#inbox-open").click();
-    await page.locator("#inbox-campaign-new").click();
+    const posts = () => db.requests.filter((entry) =>
+      entry.method === "POST" && entry.path.startsWith("/api/admin/message-campaigns"));
+    await page.getByRole("button", { name: "Создать рассылку" }).click();
+    assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
     await page.locator('[data-campaign-group="9"]').waitFor();
     await page.locator('[data-campaign-user="1"]').check();
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-user-search").fill("Иван");
     await page.locator('[data-campaign-user="2"]').waitFor();
+    await page.locator("#campaign-user-search").press("Enter");
+    await page.locator("#campaign-user-filter").selectOption("10");
+    await page.locator("#campaign-users").getByText("Пользователи не найдены.").waitFor();
+    assert.equal(await page.locator('[data-campaign-group="10"]').isChecked(), false);
+    assert.equal(await page.locator("#campaign-hidden-users").innerText(), "Анна Петрова");
+    assert.deepEqual(posts(), []);
+    await page.locator("#campaign-user-filter").selectOption("");
     await page.locator('[data-campaign-user="2"]').check();
     await page.locator("#campaign-text").fill("Расписание встреч обновлено");
-    await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview-button").press("Enter");
     await page.locator("#campaign-preview").waitFor({ state: "visible" });
     assert.match(await page.locator("#campaign-preview-count").innerText(), /2$/);
     assert.equal(await page.locator(".campaign-preview-user").count(), 2);
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Иван Иванов/);
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Анна Петрова/);
 
+    assert.equal(await page.locator("#campaign-preview-button").isVisible(), false);
+    assert.equal(posts().length, 1);
+    assert.equal(posts()[0].path, "/api/admin/message-campaigns/preview");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "campaign-review-title");
+    await page.keyboard.press("Enter");
+    assert.equal(posts().length, 1);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#campaign-editor").isVisible(), true);
+    assert.equal(await page.locator("#campaign-user-search").inputValue(), "Иван");
+    assert.equal(await page.locator("#campaign-hidden-users").innerText(), "Анна Петрова");
+    assert.equal(await page.locator("#campaign-text").inputValue(), "Расписание встреч обновлено");
     await page.locator('[data-campaign-group="10"]').check();
     assert.equal(await page.locator("#campaign-preview").isVisible(), false,
       "Criteria changes after preview require a new server preview");
@@ -1533,13 +1719,20 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     await page.locator("#campaign-preview").waitFor({ state: "visible" });
     assert.match(await page.locator("#campaign-preview-count").innerText(), /3$/);
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Ольга Сидорова/);
+    await page.getByRole("button", { name: "Назад к редактированию рассылки" }).click();
+    await page.locator("#campaign-text").fill("Расписание встреч уточнено");
+    assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
+    await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview-text").getByText("Расписание встреч уточнено").waitFor();
+    const reached = new Promise((done) => { db.createWaitReached = done; });
     db.createWait = true;
     await page.evaluate(() => {
       const button = document.getElementById("campaign-confirm-button");
       button.click();
       button.click();
     });
-    await page.waitForFunction(() => document.getElementById("campaign-confirm-button").disabled);
+    await reached;
+    assert.equal(await page.locator("#campaign-confirm-button").isDisabled(), true);
     assert.equal(await page.locator('[data-campaign-group="9"]').isDisabled(), true,
       "Cannot change a campaign's source criteria while confirmation is in flight");
     assert.equal(await page.locator("#campaign-text").isDisabled(), true);
@@ -1554,7 +1747,7 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     assert.deepEqual(db.campaigns[0].recipients.map((r) => r.user_id), [1, 2, 4]);
     const post = db.campaignKeys.values().next().value;
     assert.deepEqual(post.payload, {
-      user_ids: [1, 2], study_group_ids: [9, 10], text: "Расписание встреч обновлено",
+      user_ids: [1, 2], study_group_ids: [9, 10], text: "Расписание встреч уточнено",
       recipient_set_sha256: createHash("sha256").update("[1,2,4]").digest("hex"),
     });
     assert.deepEqual(await page.evaluate(async () => {
@@ -1642,8 +1835,6 @@ test("Campaign composition, preview and history have mobile and desktop screensh
     await page.locator("#campaign-user-search").fill("Иван");
     await page.locator('[data-campaign-user="2"]').check();
     await page.locator("#campaign-text").fill("Добрый день!\nНачинаем мероприятие в 12:00.");
-    await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
     await mkdir(screenshots, { recursive: true });
     for (const theme of ["light", "dark"]) {
       await page.evaluate((value) => {
@@ -1658,17 +1849,21 @@ test("Campaign composition, preview and history have mobile and desktop screensh
         });
         assert.equal(await page.evaluate(() =>
           document.documentElement.scrollWidth <= window.innerWidth + 1), true);
-        assert.equal(await page.locator("#campaign-confirm-button").isVisible(), true);
+        assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
+        await page.screenshot({ path: resolve(screenshots,
+          "campaign-selection-" + theme + "-" + width + ".png") });
+        await page.locator("#campaign-preview-button").click();
+        await page.locator("#campaign-confirm-button").waitFor();
         await page.locator("#campaign-preview").scrollIntoViewIfNeeded();
         await page.screenshot({ path: resolve(screenshots,
           "campaign-preview-" + theme + "-" + width + ".png") });
+        await page.locator("#campaign-edit-button").click();
         await page.evaluate(() => {
           document.querySelector("#inbox-campaign-compose-screen .campaign-content").scrollTop = 0;
         });
-        await page.screenshot({ path: resolve(screenshots,
-          "campaign-selection-" + theme + "-" + width + ".png") });
       }
     }
+    await page.locator("#campaign-preview-button").click();
     await page.locator("#campaign-confirm-button").click();
     await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
     await page.locator('[data-campaign-id="1"]').click();
@@ -1751,6 +1946,31 @@ test("Late retry of campaign A must not override selected campaign B or expose s
 });
 
 
+
+test("An empty draft and an empty resolved group cannot send a campaign", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page, errors } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-campaign-new").click();
+    await page.locator("#campaign-text").fill("Группа без участников");
+    await page.locator("#campaign-preview-button").click();
+    await page.getByRole("alert").getByText("Выберите пользователя или группу.").waitFor();
+    assert.equal(db.requests.some((request) => request.path.includes("/message-campaigns")), false);
+
+    await page.locator('[data-campaign-group="10"]').check();
+    await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview-count").getByText("Уникальных получателей: 0").waitFor();
+    assert.equal(await page.locator("#campaign-confirm-button").isDisabled(), true);
+    await page.locator("#campaign-edit-button").click();
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-campaign-new").click();
+    assert.equal(await page.locator("#campaign-preview").isVisible(), false);
+    assert.equal(await page.locator('[data-campaign-group="10"]').isChecked(), true);
+    assert.equal(await page.locator("#campaign-text").inputValue(), "Группа без участников");
+    assert.equal(db.campaigns.length, 0);
+    assert.deepEqual(errors, []);
+  });
+});
 
 test("Changed campaign recipients require a new explicit confirmation", async () => {
   await withBackend(async ({ db, createPage }) => {

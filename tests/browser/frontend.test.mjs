@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { installResponseCheckpoints, waitForResponseCheckpoint } from "./response-checkpoint.mjs";
 
 const repository = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const frontend = resolve(repository, "frontend");
@@ -16,7 +17,7 @@ const mime = {
   ".js": "text/javascript; charset=utf-8",
 };
 
-test("responsive Mini App and payout workflows", async (t) => {
+async function withPayoutFixture(run, { existingDraft = false } = {}) {
   let users = [];
   let payout40Recipients = [];
   let sentRecipients = [];
@@ -96,18 +97,33 @@ test("responsive Mini App and payout workflows", async (t) => {
       period_label: "25.10 – 31.10",
     },
   ];
+  const draftPayout = (id, body) => ({
+    id,
+    status: "draft",
+    workflow_state: "draft",
+    paid_recipient_count: 0,
+    recipient_count: 0,
+    period_start_day: body.period_start_day,
+    period_start_month: body.period_start_month,
+    period_end_day: body.period_end_day,
+    period_end_month: body.period_end_month,
+    period_label: `${String(body.period_start_day).padStart(2, "0")}.${String(body.period_start_month).padStart(2, "0")} – ${String(body.period_end_day).padStart(2, "0")}.${String(body.period_end_month).padStart(2, "0")}`,
+  });
+  if (existingDraft) payouts.unshift(draftPayout(39, {
+    period_start_day: 1, period_start_month: 11,
+    period_end_day: 7, period_end_month: 11,
+  }));
   const requestLog = [];
   const unhandledApiRequests = [];
   const delayedRequests = new Map();
+  let nextCheckpoint = 0;
   const delayNextRequest = (path) => {
-    let release;
-    const promise = new Promise((resolve) => {
-      release = resolve;
-    });
+    const id = String(++nextCheckpoint);
+    const { promise, resolve } = Promise.withResolvers();
     const queue = delayedRequests.get(path) || [];
-    queue.push(promise);
+    queue.push({ promise, id });
     delayedRequests.set(path, queue);
-    return { release: (result = null) => release(result) };
+    return { id, release: resolve };
   };
   let sendCalls = 0;
   const sentUserIds = [];
@@ -115,7 +131,7 @@ test("responsive Mini App and payout workflows", async (t) => {
   let staleMarkPaid = false;
   let failConflictRefresh = false;
   let conflictRefreshShouldFail = false;
-  let createPayoutCalls = 0;
+  let createPayoutCalls = existingDraft ? 1 : 0;
   const failedPayoutDetails = new Set();
   let server;
   let browser;
@@ -162,6 +178,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     page.setDefaultTimeout(5000);
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
+    await installResponseCheckpoints(page);
     await page.addInitScript(() => {
       const callbacks = {};
       const NativeEventSource = window.EventSource;
@@ -246,11 +263,13 @@ test("responsive Mini App and payout workflows", async (t) => {
       const requestQueue = delayedRequests.get(path);
       const delayedRequest = requestQueue?.shift();
       if (requestQueue && !requestQueue.length) delayedRequests.delete(path);
+      const headers = delayedRequest ? { "x-test-checkpoint": delayedRequest.id } : undefined;
       if (delayedRequest) {
-        const result = await delayedRequest;
+        const result = await delayedRequest.promise;
         if (result?.status) {
           return route.fulfill({
             status: result.status,
+            headers,
             contentType: "application/json",
             body: JSON.stringify({ detail: result.detail || "Request failed" }),
           });
@@ -321,18 +340,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       else if (path.endsWith("/admin/payouts") && method === "POST") {
         const body = req.postDataJSON();
         const payoutId = createPayoutCalls++ === 0 ? 39 : 41;
-        data = {
-          id: payoutId,
-          status: "draft",
-          workflow_state: "draft",
-          paid_recipient_count: 0,
-          recipient_count: 0,
-          period_start_day: body.period_start_day,
-          period_start_month: body.period_start_month,
-          period_end_day: body.period_end_day,
-          period_end_month: body.period_end_month,
-          period_label: `${String(body.period_start_day).padStart(2, "0")}.${String(body.period_start_month).padStart(2, "0")} – ${String(body.period_end_day).padStart(2, "0")}.${String(body.period_end_month).padStart(2, "0")}`,
-        };
+        data = draftPayout(payoutId, body);
         payouts.unshift(data);
       } else if (/\/admin\/payouts\/\d+$/.test(path)) {
         const id = Number(path.split("/").at(-1));
@@ -351,7 +359,6 @@ test("responsive Mini App and payout workflows", async (t) => {
         }
         data = { 38: historicalRecipients, 39: sentRecipients, 40: payout40Recipients }[payoutId] ?? [];
       } else if (path.endsWith("/send-selected")) {
-        await new Promise((done) => setTimeout(done, 100));
         const payout = payouts.find(
           (item) => item.id === Number(path.split("/").at(-2)),
         );
@@ -376,6 +383,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       }
       return route.fulfill({
         status: 200,
+        headers,
         contentType: "application/json",
         body: JSON.stringify(data),
       });
@@ -386,6 +394,414 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page
       .locator('[data-screen="composer"]')
       .waitFor({ state: "visible" });
+    const openPayoutUsers = async (id) => {
+      await page.locator('[data-mobile-view="payouts"]').click();
+      await page.locator(`.payout-row[data-payout-id="${id}"]`).click();
+      await page.locator('[data-mobile-view="users"]').click();
+      await page.waitForFunction(async (id) => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.selectedPayoutDetail?.payout?.id === id && !state.loading.recipients;
+      }, id);
+    };
+    const assertVisibleSelection = async (expected) => {
+      const observed = await page.locator("input[data-user-id]").evaluateAll((inputs) =>
+        inputs.filter((input) => input.checked).map((input) => Number(input.dataset.userId)),
+      );
+      assert.deepEqual(observed, expected);
+      const classes = await page.locator("[data-user-row]").evaluateAll((rows) =>
+        rows.filter((row) => row.classList.contains("selected")).map((row) => Number(row.dataset.userRow)),
+      );
+      assert.deepEqual(classes, expected);
+      assert.equal(await page.locator("#selected-count").innerText(), `${expected.length} ${expected.length === 1 ? "получатель" : "получателя"}`);
+    };
+    const copyPhone = page.locator('[data-copy-recipient="501"]');
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const waitForToast = (message) => page.locator("#toast").getByText(message, { exact: true }).waitFor();
+    await run({
+      page, payouts, originalDetails, requestLog, delayNextRequest, openPayoutUsers,
+      assertVisibleSelection, copyPhone, clipboard, waitForToast, eventStream: () => eventStream,
+      updateHistoricalRecipients: (update) => { historicalRecipients = update(historicalRecipients); },
+      getHistoricalRecipients: () => historicalRecipients,
+      setPayout40Recipients: (recipients) => { payout40Recipients = recipients; },
+      resetSentRecipients: () => { sentRecipients = []; },
+      renameUser: (id) => { renamedUserId = id; },
+      sendCalls: () => sendCalls, sentUserIds, markPaidCalls: () => markPaidCalls,
+      failedPayoutDetails,
+      failMarkPaid: ({ refresh = false } = {}) => { staleMarkPaid = true; failConflictRefresh = refresh; },
+    });
+    assert.deepEqual(unhandledApiRequests, [], `Unexpected mocked API routes: ${unhandledApiRequests.join(', ')}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  } finally {
+    await browser?.close();
+    await new Promise((done, reject) =>
+      server.close((error) => (error ? reject(error) : done())),
+    );
+  }
+}
+
+
+test("Mini App editor and creation", async () => {
+  await withPayoutFixture(async ({ page, requestLog }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-mobile-view="composer"]').click();
+    await page.locator("#period-start").fill("31.04");
+    await page.locator('[data-action="create-payout"]').click();
+    assert.match(
+      await page.locator("#payout-validation").innerText(),
+      /Проверьте даты/,
+    );
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    const editor = page.locator("#message-before");
+    await editor.fill("A🙂B");
+    await editor.press("ControlOrMeta+A");
+    await editor.pressSequentially("🙂x");
+    await editor.press("ControlOrMeta+Z");
+    await editor.press("ControlOrMeta+Z");
+    assert.equal(await editor.inputValue(), "A🙂B");
+    const redo = process.platform === "darwin" ? "Meta+Shift+Z" : "Control+Y";
+    await editor.press(redo);
+    await editor.press(redo);
+    assert.equal(await editor.inputValue(), "🙂x");
+    await page.evaluate(() => navigator.clipboard.writeText("🙂".repeat(4000)));
+    await editor.press("ControlOrMeta+A");
+    await editor.press("ControlOrMeta+V");
+    assert.equal(
+      Number(
+        (await page.locator("#message-count").innerText()).split(" / ")[0],
+      ),
+      3500,
+    );
+    await editor.evaluate((element) => {
+      element.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      );
+      element.value = "Ω".repeat(4000);
+      element.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertCompositionText",
+          data: "Ω",
+          isComposing: true,
+        }),
+      );
+      element.dispatchEvent(
+        new CompositionEvent("compositionend", { bubbles: true, data: "Ω" }),
+      );
+    });
+    await page.waitForFunction(() => {
+      const value = document.querySelector("#message-before").value;
+      return value.startsWith("Ω") && value.length < 4000 &&
+        Number(document.querySelector("#message-count").innerText.split(" / ")[0]) === 3500;
+    });
+    assert.ok(
+      Number(
+        (await page.locator("#message-count").innerText()).split(" / ")[0],
+      ) <= 3500,
+    );
+    await editor.press("End");
+    await editor.pressSequentially("x");
+    assert.ok(
+      Number(
+        (await page.locator("#message-count").innerText()).split(" / ")[0],
+      ) <= 3500,
+    );
+    await editor.press("Backspace");
+    assert.ok(
+      Number(
+        (await page.locator("#message-count").innerText()).split(" / ")[0],
+      ) < 3500,
+    );
+    await editor.fill("Длинный текст 🙂\n".repeat(50));
+    await page.locator("#period-start").fill("31.04");
+    assert.equal(
+      await page.locator("#period-start").evaluate((node) => node === document.activeElement),
+      true,
+    );
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("08.11");
+    assert.equal(
+      await page.locator("#period-end").evaluate((node) => node !== document.activeElement),
+      true,
+    );
+    await page.locator('[data-action="toggle-preview"]').click();
+    assert.equal(await page.locator("#preview-dialog").evaluate((dialog) => dialog.open), true);
+    assert.ok(await page.locator("#preview").evaluate((node) => node.scrollHeight > node.clientHeight));
+    assert.ok((await page.locator("#preview").innerText()).length > 1000);
+    await page.screenshot({ path: resolve(evidence, "light-preview-dialog.png") });
+    await page.evaluate(() => {
+      const webApp = window.Telegram.WebApp;
+      webApp.colorScheme = "dark";
+      for (const callback of webApp.__callbacks.themeChanged || []) callback();
+    });
+    await page.screenshot({ path: resolve(evidence, "dark-preview-dialog.png") });
+    await page.evaluate(() => {
+      const webApp = window.Telegram.WebApp;
+      webApp.colorScheme = "light";
+      for (const callback of webApp.__callbacks.themeChanged || []) callback();
+    });
+    await page.locator('[data-action="close-preview"]').click();
+    assert.equal(await page.locator('[data-action="toggle-preview"]').evaluate((node) => node === document.activeElement), true);
+    assert.ok((await editor.inputValue()).length > 100);
+    await page.locator("#period-end").fill("07.11");
+    const createdPayoutRefresh = ["/api/admin/payouts/39", "/api/admin/payouts/39/recipients"].map((path) =>
+      page.waitForResponse((response) => new URL(response.url()).pathname === path));
+    await page.locator('[data-action="create-payout"]').click();
+    await page.locator("#create-success").waitFor({ state: "visible" });
+    assert.match(
+      await page.locator("#create-success").innerText(),
+      /Выплата #39 создана/,
+    );
+    await Promise.all(createdPayoutRefresh);
+    assert.equal(requestLog.filter(({ path, method }) =>
+      path === "/api/admin/payouts" && method === "POST").length, 1);
+    const payout39RequestsBeforeGo = requestLog.filter(
+      ({ path, method }) =>
+        (path === "/api/admin/payouts/39" ||
+          path === "/api/admin/payouts/39/recipients") &&
+        method === "GET",
+    ).length;
+    await page.locator('[data-action="go-selection"]').click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".nav-button.active")?.dataset.mobileView ===
+        "users",
+    );
+
+    assert.equal(
+      await page
+        .locator('#create-success [data-action="go-selection"]')
+        .getAttribute("data-payout-id"),
+      "39",
+    );
+    assert.deepEqual(
+      await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return [
+          Number(state.selectedPayoutId),
+          Number(state.selectedPayoutDetail?.payout?.id || 0),
+        ];
+      }),
+      [39, 39],
+    );
+    assert.equal(
+      requestLog.filter(
+        ({ path, method }) =>
+          (path === "/api/admin/payouts/39" ||
+            path === "/api/admin/payouts/39/recipients") &&
+          method === "GET",
+      ).length,
+      payout39RequestsBeforeGo,
+    );
+
+  });
+});
+
+test("Mini App payout selection", async () => {
+  await withPayoutFixture(async ({ page, requestLog, delayNextRequest, openPayoutUsers, assertVisibleSelection, renameUser }) => {
+    await openPayoutUsers(39);
+    const initiallyDisabledSend = page.locator('[data-action="send-payout"]');
+    assert.equal(await initiallyDisabledSend.isDisabled(), true);
+    await initiallyDisabledSend.evaluate((button) =>
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true })),
+    );
+    assert.equal(await page.locator("#confirm-dialog").isVisible(), false);
+
+    await page.locator("#users-search").fill("ФИО сохраняется");
+    await page.locator('[data-user-row="901"]').waitFor();
+    assert.equal(await page.locator("[data-user-row]").count(), 1);
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    assert.equal(
+      await page.locator("#users-search").inputValue(),
+      "ФИО сохраняется",
+    );
+    await page.locator("#users-search").fill("empty");
+    await page.locator("#users-state").getByText(/не найдены/).waitFor();
+    assert.match(await page.locator("#users-state").innerText(), /не найдены/);
+    await page.locator("#users-search").fill("load-error");
+    await page.locator("#users-state").getByText(/Не удалось загрузить пользователей/).waitFor();
+    assert.match(
+      await page.locator("#users-state").innerText(),
+      /Не удалось загрузить пользователей/,
+    );
+    await page.locator("#users-search").fill("");
+    await page.locator('[data-user-row="50"]').waitFor();
+    assert.ok(
+      requestLog.some(
+        ({ path, search }) =>
+          path.endsWith("/admin/users") && search === "ФИО сохраняется",
+      ),
+    );
+    await page.locator('[data-action="load-more-users"]').click();
+    await page.locator("input[data-user-id='100']").waitFor();
+    assert.equal(await page.locator("input[data-user-id]").count(), 100);
+    await page.locator('input[data-user-id="1"]').check();
+    await page.locator('input[data-user-id="2"]').check();
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="40"]').click();
+    await page.locator("#history-current-context .history-payout-actions").waitFor();
+    for (const width of [320, 359, 390, 768, 1024]) {
+      await page.setViewportSize({ width, height: 844 });
+      const bounds = await page.locator("#history-current-context").evaluate((context) => {
+        const rect = (selector) => {
+          const box = context.querySelector(selector).getBoundingClientRect();
+          return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height };
+        };
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          viewportWidth: innerWidth,
+          label: rect(":scope > span"),
+          actions: rect(".history-payout-actions"),
+          clear: rect('[data-action="clear-payout"]'),
+          more: rect(".history-payout-menu summary"),
+        };
+      });
+      assert.ok(bounds.scrollWidth <= bounds.viewportWidth, `horizontal overflow in payout actions at ${width}px`);
+      assert.ok(bounds.clear.left >= bounds.actions.left - 1, `clear button outside its container at ${width}px`);
+      assert.ok(bounds.more.right <= bounds.actions.right + 1, `more button outside its container at ${width}px`);
+      assert.ok(bounds.clear.right <= bounds.more.left + 1, `payout buttons overlap at ${width}px`);
+      assert.ok(Math.abs(bounds.clear.top - bounds.more.top) <= 1, `payout buttons not aligned at ${width}px`);
+      assert.ok(Math.abs(bounds.clear.height - bounds.more.height) <= 1, `payout buttons have different heights at ${width}px`);
+      assert.ok(bounds.clear.height >= 44, `payout button tap target too small at ${width}px`);
+      if (width < 760) {
+        assert.ok(bounds.actions.top >= bounds.label.bottom - 1, `payout actions overlap description at ${width}px`);
+      } else {
+        assert.ok(bounds.actions.left >= bounds.label.right - 1, `payout actions overlap description at ${width}px`);
+      }
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-mobile-view="users"]').click();
+    assert.equal(await page.locator("#selected-count").innerText(), "0 получателей");
+    assert.equal(await page.locator("#selection-bar").isHidden(), true);
+    await page.locator('input[data-user-id="2"]').check();
+    await page.locator('input[data-user-id="3"]').check();
+    await assertVisibleSelection([2, 3]);
+    assert.equal(await page.locator('[data-user-row="1"] .user-group').innerText(), "Группа не указана");
+    assert.equal(await page.locator('[data-user-row="2"] .user-group').innerText(), "Группа: М3О-207СВ-25");
+    await page.locator("#users-group-filter").selectOption("1");
+    await page.locator('[data-user-row="2"]').waitFor();
+    await page.waitForFunction(() => document.querySelectorAll('[data-user-row="3"]').length === 0);
+    assert.equal(await page.locator('[data-user-row="2"] input').isChecked(), true);
+    assert.equal(await page.locator("#selected-count").innerText(), "2 получателя");
+    assert.ok(requestLog.some((item) => item.path === "/api/admin/users" && item.studyGroupId === "1"));
+
+    const staleGroupRequest = delayNextRequest("/api/admin/users");
+    try {
+      await Promise.all([
+        page.waitForRequest((request) => {
+          const { pathname, searchParams } = new URL(request.url());
+          return pathname === "/api/admin/users" && searchParams.get("study_group_id") === "2";
+        }),
+        page.locator("#users-group-filter").selectOption("2"),
+      ]);
+      await page.locator("#users-group-filter").selectOption("1");
+      await page.locator('[data-user-row="2"]').waitFor();
+    } finally {
+      staleGroupRequest.release();
+    }
+    await waitForResponseCheckpoint(page, staleGroupRequest.id);
+    assert.equal(await page.locator("#users-group-filter").inputValue(), "1");
+    assert.equal(await page.locator('[data-user-row="3"]').count(), 0);
+
+    await page.locator("#users-group-filter").selectOption("2");
+    await page.locator('[data-user-row="3"]').waitFor();
+    assert.equal(await page.locator('[data-user-row="3"] input').isChecked(), true);
+    await page.locator("#users-search").fill("Иван");
+    await page.locator("#users-state").getByText(/не найдены/).waitFor();
+    assert.equal(await page.locator("[data-user-row]").count(), 0);
+    assert.ok(requestLog.some((item) => item.search === "Иван" && item.studyGroupId === "2"));
+    await page.locator("#users-search").fill("");
+    await page.locator('[data-user-row="3"]').waitFor();
+    await page.locator("#users-group-filter").selectOption("");
+    await page.locator('input[data-user-id="3"]').waitFor();
+    await assertVisibleSelection([2, 3]);
+
+    await page.setViewportSize({ width: 320, height: 640 });
+    const narrowBar = await page.locator("#selection-bar").evaluate((bar) => {
+      const rect = (element) => {
+        const box = element.getBoundingClientRect();
+        return { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+      };
+      return {
+        container: rect(bar),
+        clear: rect(bar.querySelector('[data-action="clear-selection"]')),
+        send: rect(bar.querySelector('[data-action="send-payout"]')),
+        viewportWidth: innerWidth,
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    assert.ok(narrowBar.documentWidth <= narrowBar.viewportWidth, "horizontal overflow in narrow selection bar");
+    for (const button of [narrowBar.clear, narrowBar.send]) {
+      assert.ok(button.left >= narrowBar.container.left - 1 && button.right <= narrowBar.container.right + 1, "selection action outside bar");
+      assert.ok(button.top >= narrowBar.container.top - 1 && button.bottom <= narrowBar.container.bottom + 1, "selection action vertically outside bar");
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="39"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    await assertVisibleSelection([1, 2]);
+    const selectedCheckbox = page.locator('input[data-user-id="1"]');
+    renameUser(1);
+    await page.evaluate(() =>
+      window.__adminEvents.dispatchEvent(
+        new MessageEvent("users_changed", { data: "{}" }),
+      ),
+    );
+    await page.waitForFunction(() =>
+      document.querySelector('[data-user-row="1"] .user-name')?.textContent.startsWith("Новое ФИО"),
+    );
+    assert.equal(await selectedCheckbox.isChecked(), true);
+    assert.equal(await selectedCheckbox.evaluate((checkbox) => checkbox === document.querySelector('input[data-user-id="1"]')), true);
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="40"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    await assertVisibleSelection([2, 3]);
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="39"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    await assertVisibleSelection([1, 2]);
+
+    await page.setViewportSize({ width: 390, height: 420 });
+    await page.locator("#users-search").focus();
+    const keyboardLayout = await page.evaluate(() => ({
+      navTop: document.querySelector(".bottom-nav").getBoundingClientRect().top,
+      barBottom: document
+        .querySelector("#selection-bar")
+        .getBoundingClientRect().bottom,
+      searchBottom: document
+        .querySelector("#users-search")
+        .getBoundingClientRect().bottom,
+    }));
+    assert.ok(keyboardLayout.barBottom <= keyboardLayout.navTop);
+    assert.ok(keyboardLayout.searchBottom < keyboardLayout.navTop);
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="37"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    assert.equal(
+      await page.locator("input[data-user-id]").first().isEnabled(),
+      true,
+    );
+    assert.equal(
+      await page.locator("#selected-count").innerText(),
+      "0 получателей",
+    );
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="39"]').click();
+    await page.locator('[data-mobile-view="users"]').click();
+    assert.equal(
+      await page.locator('input[data-user-id="1"]').isChecked(),
+      true,
+    );
+
+  }, { existingDraft: true });
+});
+
+test("Mini App responsive lists and recipient details", async () => {
+  await withPayoutFixture(async ({ page, originalDetails, delayNextRequest, eventStream, updateHistoricalRecipients, copyPhone, clipboard, waitForToast }) => {
     assert.equal(await page.locator("[data-mobile-view]").count(), 4);
     assert.deepEqual(
       (await page.locator("[data-mobile-view]").allTextContents()).map(
@@ -453,391 +869,6 @@ test("responsive Mini App and payout workflows", async (t) => {
       }
     }
 
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator('[data-mobile-view="composer"]').click();
-    await page.locator("#period-start").fill("31.04");
-    await page.locator('[data-action="create-payout"]').click();
-    assert.match(
-      await page.locator("#payout-validation").innerText(),
-      /Проверьте даты/,
-    );
-    await page.locator("#period-start").fill("01.11");
-    await page.locator("#period-end").fill("07.11");
-    const editor = page.locator("#message-before");
-    await editor.fill("A🙂B");
-    await editor.press("Control+A");
-    await editor.pressSequentially("🙂x");
-    await editor.press("Control+Z");
-    await editor.press("Control+Z");
-    assert.equal(await editor.inputValue(), "A🙂B");
-    await editor.press("Control+Y");
-    await editor.press("Control+Y");
-    assert.equal(await editor.inputValue(), "🙂x");
-    await page.evaluate(() => navigator.clipboard.writeText("🙂".repeat(4000)));
-    await editor.press("Control+A");
-    await editor.press("Control+V");
-    assert.equal(
-      Number(
-        (await page.locator("#message-count").innerText()).split(" / ")[0],
-      ),
-      3500,
-    );
-    await editor.evaluate((element) => {
-      element.dispatchEvent(
-        new CompositionEvent("compositionstart", { bubbles: true }),
-      );
-      element.value = "Ω".repeat(4000);
-      element.dispatchEvent(
-        new InputEvent("input", {
-          bubbles: true,
-          inputType: "insertCompositionText",
-          data: "Ω",
-          isComposing: true,
-        }),
-      );
-      element.dispatchEvent(
-        new CompositionEvent("compositionend", { bubbles: true, data: "Ω" }),
-      );
-    });
-    await page.waitForTimeout(20);
-    assert.ok(
-      Number(
-        (await page.locator("#message-count").innerText()).split(" / ")[0],
-      ) <= 3500,
-    );
-    await editor.press("End");
-    await editor.pressSequentially("x");
-    assert.ok(
-      Number(
-        (await page.locator("#message-count").innerText()).split(" / ")[0],
-      ) <= 3500,
-    );
-    await editor.press("Backspace");
-    assert.ok(
-      Number(
-        (await page.locator("#message-count").innerText()).split(" / ")[0],
-      ) < 3500,
-    );
-    await editor.fill("Длинный текст 🙂\n".repeat(50));
-    await page.locator("#period-start").fill("31.04");
-    assert.equal(
-      await page.locator("#period-start").evaluate((node) => node === document.activeElement),
-      true,
-    );
-    await page.locator("#period-start").fill("01.11");
-    await page.locator("#period-end").fill("08.11");
-    assert.equal(
-      await page.locator("#period-end").evaluate((node) => node !== document.activeElement),
-      true,
-    );
-    await page.locator('[data-action="toggle-preview"]').click();
-    assert.equal(await page.locator("#preview-dialog").evaluate((dialog) => dialog.open), true);
-    assert.ok(await page.locator("#preview").evaluate((node) => node.scrollHeight > node.clientHeight));
-    assert.ok((await page.locator("#preview").innerText()).length > 1000);
-    await page.screenshot({ path: resolve(evidence, "light-preview-dialog.png") });
-    await page.evaluate(() => {
-      const webApp = window.Telegram.WebApp;
-      webApp.colorScheme = "dark";
-      for (const callback of webApp.__callbacks.themeChanged || []) callback();
-    });
-    await page.screenshot({ path: resolve(evidence, "dark-preview-dialog.png") });
-    await page.evaluate(() => {
-      const webApp = window.Telegram.WebApp;
-      webApp.colorScheme = "light";
-      for (const callback of webApp.__callbacks.themeChanged || []) callback();
-    });
-    await page.locator('[data-action="close-preview"]').click();
-    assert.equal(await page.locator('[data-action="toggle-preview"]').evaluate((node) => node === document.activeElement), true);
-    assert.ok((await editor.inputValue()).length > 100);
-    await page.locator("#period-end").fill("07.11");
-    await page.locator('[data-action="create-payout"]').click();
-    await page.locator("#create-success").waitFor({ state: "visible" });
-    assert.match(
-      await page.locator("#create-success").innerText(),
-      /Выплата #39 создана/,
-    );
-    await page.waitForTimeout(30);
-    const payout39RequestsBeforeGo = requestLog.filter(
-      ({ path, method }) =>
-        (path === "/api/admin/payouts/39" ||
-          path === "/api/admin/payouts/39/recipients") &&
-        method === "GET",
-    ).length;
-    await page.locator('[data-action="go-selection"]').click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector(".nav-button.active")?.dataset.mobileView ===
-        "users",
-    );
-
-    assert.equal(
-      await page
-        .locator('#create-success [data-action="go-selection"]')
-        .getAttribute("data-payout-id"),
-      "39",
-    );
-    assert.deepEqual(
-      await page.evaluate(async () => {
-        const { state } = await import("/miniapp/js/store.js");
-        return [
-          Number(state.selectedPayoutId),
-          Number(state.selectedPayoutDetail?.payout?.id || 0),
-        ];
-      }),
-      [39, 39],
-    );
-    assert.equal(
-      requestLog.filter(
-        ({ path, method }) =>
-          (path === "/api/admin/payouts/39" ||
-            path === "/api/admin/payouts/39/recipients") &&
-          method === "GET",
-      ).length,
-      payout39RequestsBeforeGo,
-    );
-
-    const initiallyDisabledSend = page.locator('[data-action="send-payout"]');
-    assert.equal(await initiallyDisabledSend.isDisabled(), true);
-    await initiallyDisabledSend.evaluate((button) =>
-      button.dispatchEvent(new MouseEvent("click", { bubbles: true })),
-    );
-    assert.equal(await page.locator("#confirm-dialog").isVisible(), false);
-
-    await page.locator("#users-search").fill("ФИО сохраняется");
-    await page.waitForTimeout(350);
-    assert.equal(await page.locator("[data-user-row]").count(), 1);
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    assert.equal(
-      await page.locator("#users-search").inputValue(),
-      "ФИО сохраняется",
-    );
-    await page.locator("#users-search").fill("empty");
-    await page.waitForTimeout(350);
-    assert.match(await page.locator("#users-state").innerText(), /не найдены/);
-    await page.locator("#users-search").fill("load-error");
-    await page.waitForTimeout(350);
-    assert.match(
-      await page.locator("#users-state").innerText(),
-      /Не удалось загрузить пользователей/,
-    );
-    await page.locator("#users-search").fill("");
-    await page.waitForTimeout(350);
-    assert.ok(
-      requestLog.some(
-        ({ path, search }) =>
-          path.endsWith("/admin/users") && search === "ФИО сохраняется",
-      ),
-    );
-    await page.locator('[data-action="load-more-users"]').click();
-    await page.locator("input[data-user-id='100']").waitFor();
-    assert.equal(await page.locator("input[data-user-id]").count(), 100);
-    await page.locator('input[data-user-id="1"]').check();
-    await page.locator('input[data-user-id="2"]').check();
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="40"]').click();
-    await page.locator("#history-current-context .history-payout-actions").waitFor();
-    for (const width of [320, 359, 390, 768, 1024]) {
-      await page.setViewportSize({ width, height: 844 });
-      const bounds = await page.locator("#history-current-context").evaluate((context) => {
-        const rect = (selector) => {
-          const box = context.querySelector(selector).getBoundingClientRect();
-          return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height };
-        };
-        return {
-          scrollWidth: document.documentElement.scrollWidth,
-          viewportWidth: innerWidth,
-          label: rect(":scope > span"),
-          actions: rect(".history-payout-actions"),
-          clear: rect('[data-action="clear-payout"]'),
-          remove: rect('[data-action="delete-payout"]'),
-        };
-      });
-      assert.ok(bounds.scrollWidth <= bounds.viewportWidth, `horizontal overflow in payout actions at ${width}px`);
-      assert.ok(bounds.clear.left >= bounds.actions.left - 1, `clear button outside its container at ${width}px`);
-      assert.ok(bounds.remove.right <= bounds.actions.right + 1, `delete button outside its container at ${width}px`);
-      assert.ok(bounds.clear.right <= bounds.remove.left + 1, `payout buttons overlap at ${width}px`);
-      assert.ok(Math.abs(bounds.clear.top - bounds.remove.top) <= 1, `payout buttons not aligned at ${width}px`);
-      assert.ok(Math.abs(bounds.clear.height - bounds.remove.height) <= 1, `payout buttons have different heights at ${width}px`);
-      assert.ok(bounds.clear.height >= 44, `payout button tap target too small at ${width}px`);
-      if (width < 760) {
-        assert.ok(bounds.actions.top >= bounds.label.bottom - 1, `payout actions overlap description at ${width}px`);
-      } else {
-        assert.ok(bounds.actions.left >= bounds.label.right - 1, `payout actions overlap description at ${width}px`);
-      }
-    }
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator('[data-mobile-view="users"]').click();
-    assert.equal(await page.locator("#selected-count").innerText(), "0 получателей");
-    assert.equal(await page.locator("#selection-bar").isHidden(), true);
-    await page.locator('input[data-user-id="2"]').check();
-    await page.locator('input[data-user-id="3"]').check();
-    const assertVisibleSelection = async (expected) => {
-      const observed = await page.locator("input[data-user-id]").evaluateAll((inputs) =>
-        inputs.filter((input) => input.checked).map((input) => Number(input.dataset.userId)),
-      );
-      assert.deepEqual(observed, expected);
-      const classes = await page.locator("[data-user-row]").evaluateAll((rows) =>
-        rows.filter((row) => row.classList.contains("selected")).map((row) => Number(row.dataset.userRow)),
-      );
-      assert.deepEqual(classes, expected);
-      assert.equal(await page.locator("#selected-count").innerText(), `${expected.length} ${expected.length === 1 ? "получатель" : "получателя"}`);
-    };
-    await assertVisibleSelection([2, 3]);
-    assert.equal(await page.locator('[data-user-row="1"] .user-group').innerText(), "Группа не указана");
-    assert.equal(await page.locator('[data-user-row="2"] .user-group').innerText(), "Группа: М3О-207СВ-25");
-    await page.locator("#users-group-filter").selectOption("1");
-    await page.locator('[data-user-row="2"]').waitFor();
-    await page.waitForFunction(() => document.querySelectorAll('[data-user-row="3"]').length === 0);
-    assert.equal(await page.locator('[data-user-row="2"] input').isChecked(), true);
-    assert.equal(await page.locator("#selected-count").innerText(), "2 получателя");
-    assert.ok(requestLog.some((item) => item.path === "/api/admin/users" && item.studyGroupId === "1"));
-
-    const staleGroupRequest = delayNextRequest("/api/admin/users");
-    await page.locator("#users-group-filter").selectOption("2");
-    await page.waitForTimeout(60);
-    await page.locator("#users-group-filter").selectOption("1");
-    await page.locator('[data-user-row="2"]').waitFor();
-    staleGroupRequest.release();
-    await page.waitForTimeout(60);
-    assert.equal(await page.locator("#users-group-filter").inputValue(), "1");
-    assert.equal(await page.locator('[data-user-row="3"]').count(), 0);
-
-    await page.locator("#users-group-filter").selectOption("2");
-    await page.locator('[data-user-row="3"]').waitFor();
-    assert.equal(await page.locator('[data-user-row="3"] input').isChecked(), true);
-    await page.locator("#users-search").fill("Иван");
-    await page.waitForTimeout(350);
-    assert.equal(await page.locator("[data-user-row]").count(), 0);
-    assert.ok(requestLog.some((item) => item.search === "Иван" && item.studyGroupId === "2"));
-    await page.locator("#users-search").fill("");
-    await page.waitForTimeout(350);
-    await page.locator("#users-group-filter").selectOption("");
-    await page.locator('input[data-user-id="3"]').waitFor();
-    await assertVisibleSelection([2, 3]);
-
-    await page.setViewportSize({ width: 320, height: 640 });
-    const narrowBar = await page.locator("#selection-bar").evaluate((bar) => {
-      const rect = (element) => {
-        const box = element.getBoundingClientRect();
-        return { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
-      };
-      return {
-        container: rect(bar),
-        clear: rect(bar.querySelector('[data-action="clear-selection"]')),
-        send: rect(bar.querySelector('[data-action="send-payout"]')),
-        viewportWidth: innerWidth,
-        documentWidth: document.documentElement.scrollWidth,
-      };
-    });
-    assert.ok(narrowBar.documentWidth <= narrowBar.viewportWidth, "horizontal overflow in narrow selection bar");
-    for (const button of [narrowBar.clear, narrowBar.send]) {
-      assert.ok(button.left >= narrowBar.container.left - 1 && button.right <= narrowBar.container.right + 1, "selection action outside bar");
-      assert.ok(button.top >= narrowBar.container.top - 1 && button.bottom <= narrowBar.container.bottom + 1, "selection action vertically outside bar");
-    }
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="39"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    await assertVisibleSelection([1, 2]);
-    const selectedCheckbox = page.locator('input[data-user-id="1"]');
-    renamedUserId = 1;
-    await page.evaluate(() =>
-      window.__adminEvents.dispatchEvent(
-        new MessageEvent("users_changed", { data: "{}" }),
-      ),
-    );
-    await page.waitForFunction(() =>
-      document.querySelector('[data-user-row="1"] .user-name')?.textContent.startsWith("Новое ФИО"),
-    );
-    assert.equal(await selectedCheckbox.isChecked(), true);
-    assert.equal(await selectedCheckbox.evaluate((checkbox) => checkbox === document.querySelector('input[data-user-id="1"]')), true);
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="40"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    await assertVisibleSelection([2, 3]);
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="39"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    await assertVisibleSelection([1, 2]);
-
-    await page.setViewportSize({ width: 390, height: 420 });
-    await page.locator("#users-search").focus();
-    const keyboardLayout = await page.evaluate(() => ({
-      navTop: document.querySelector(".bottom-nav").getBoundingClientRect().top,
-      barBottom: document
-        .querySelector("#selection-bar")
-        .getBoundingClientRect().bottom,
-      searchBottom: document
-        .querySelector("#users-search")
-        .getBoundingClientRect().bottom,
-    }));
-    assert.ok(keyboardLayout.barBottom <= keyboardLayout.navTop);
-    assert.ok(keyboardLayout.searchBottom < keyboardLayout.navTop);
-    await page.setViewportSize({ width: 390, height: 844 });
-
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="37"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    assert.equal(
-      await page.locator("input[data-user-id]").first().isEnabled(),
-      true,
-    );
-    assert.equal(
-      await page.locator("#selected-count").innerText(),
-      "0 получателей",
-    );
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="39"]').click();
-    await page.locator('[data-mobile-view="users"]').click();
-    assert.equal(
-      await page.locator('input[data-user-id="1"]').isChecked(),
-      true,
-    );
-
-    const sendButton = page.locator('[data-action="send-payout"]');
-    assert.equal(await sendButton.innerText(), "Разослать");
-    assert.equal(await sendButton.getAttribute("aria-describedby"), "selected-count");
-    await sendButton.click();
-    const sendDialog = page.locator("#confirm-dialog");
-    await sendDialog.waitFor({ state: "visible" });
-    assert.equal(await page.locator("#dialog-title").innerText(), "\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c \u0440\u0430\u0441\u0441\u044b\u043b\u043a\u0443");
-    assert.equal(await page.locator("#dialog-content").innerText(), "\u0412\u044b\u043f\u043b\u0430\u0442\u0430: #39\n\u041f\u0435\u0440\u0438\u043e\u0434: 01.11 \u2013 07.11\n\u041f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439: 2");
-    assert.equal(await page.locator("#dialog-warning").isVisible(), false);
-    assert.equal(await page.locator(".dialog-close").isVisible(), false);
-    assert.equal(await page.locator("#dialog-confirm").innerText(), "\u0420\u0430\u0437\u043e\u0441\u043b\u0430\u0442\u044c 2 \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f\u043c");
-    await page.screenshot({ path: resolve(evidence, "light-broadcast-confirm.png") });
-    await page.evaluate(() => {
-      const webApp = window.Telegram.WebApp;
-      webApp.colorScheme = "dark";
-      for (const callback of webApp.__callbacks.themeChanged || []) callback();
-    });
-    await page.screenshot({ path: resolve(evidence, "dark-broadcast-confirm.png") });
-    await page.evaluate(() => {
-      const webApp = window.Telegram.WebApp;
-      webApp.colorScheme = "light";
-      for (const callback of webApp.__callbacks.themeChanged || []) callback();
-    });
-    assert.equal(
-      await page
-        .locator(".dialog-actions [data-dialog-cancel]")
-        .evaluate((element) => element === document.activeElement),
-      true,
-    );
-    await page.keyboard.press("Escape");
-    assert.equal(await sendDialog.isVisible(), false);
-    assert.equal(
-      await sendButton.evaluate(
-        (element) => element === document.activeElement,
-      ),
-      true,
-    );
-    await sendButton.click();
-    await page.locator("#dialog-confirm").dblclick();
-    await page.waitForTimeout(200);
-    assert.equal(sendCalls, 1);
-    assert.deepEqual(sentUserIds[0], [1, 2]);
-
     await page.locator('[data-mobile-view="payouts"]').click();
     await page.locator('.payout-row[data-payout-id="38"]').click();
     await page.locator('[data-mobile-view="recipients"]').click();
@@ -859,10 +890,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       return true;
     });
     assert.equal(retainedNodes, true);
-    const copyPhone = page.locator('[data-copy-recipient="501"]');
     const cardDetails = page.locator("[data-recipient-details='501'] pre");
-    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
-    const waitForToast = (message) => page.locator("#toast").getByText(message, { exact: true }).waitFor();
     assert.equal(await copyPhone.innerText(), "Копировать телефон");
     assert.equal(await cardDetails.textContent(), originalDetails);
     await copyPhone.click();
@@ -894,15 +922,15 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await clipboard(), "+79110073893");
 
     const notifySnapshotChange = () => {
-      assert.ok(eventStream && !eventStream.destroyed, "SSE fixture is connected");
-      eventStream.write('event: payout_recipients_changed\ndata: {"payout_id":38}\n\n');
+      assert.ok(eventStream() && !eventStream().destroyed, "SSE fixture is connected");
+      eventStream().write('event: payout_recipients_changed\ndata: {"payout_id":38}\n\n');
     };
     const replaceSnapshot = (text) => {
-      historicalRecipients = historicalRecipients.map((recipient) =>
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
         recipient.id === 501
           ? { ...recipient, payment_profile_snapshot: { raw_payment_details: text } }
           : recipient,
-      );
+      ));
     };
     const newDetails = "9110073893 — ИНН, +79110000001";
     replaceSnapshot(newDetails);
@@ -1000,11 +1028,11 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await copyPhone.focus();
     await page.evaluate(() => window.scrollTo(0, 80));
-    historicalRecipients = historicalRecipients
+    updateHistoricalRecipients((recipients) => recipients
       .filter((recipient) => recipient.id !== 729)
       .map((recipient) =>
         recipient.id === 502 ? { ...recipient, status: "paid" } : recipient,
-      );
+      ));
     await page.evaluate(() =>
       window.__adminEvents.dispatchEvent(
         new MessageEvent("payout_recipients_changed", {
@@ -1054,6 +1082,76 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     assert.ok(Math.abs((await page.evaluate(() => window.scrollY)) - 80) < 4);
 
+  });
+});
+
+test("Mini App send and payment confirmation", async (t) => {
+  await withPayoutFixture(async ({ page, payouts, requestLog, delayNextRequest, openPayoutUsers, assertVisibleSelection, copyPhone, clipboard, waitForToast, updateHistoricalRecipients, getHistoricalRecipients, setPayout40Recipients, resetSentRecipients, sendCalls, sentUserIds, markPaidCalls, failedPayoutDetails, failMarkPaid }) => {
+    await openPayoutUsers(40);
+    await page.locator('input[data-user-id="2"]').check();
+    await page.locator('input[data-user-id="3"]').check();
+    await openPayoutUsers(39);
+    await page.locator('input[data-user-id="1"]').check();
+    await page.locator('input[data-user-id="2"]').check();
+    const sendButton = page.locator('[data-action="send-payout"]');
+    assert.equal(await sendButton.innerText(), "Разослать");
+    assert.equal(await sendButton.getAttribute("aria-describedby"), "selected-count");
+    await sendButton.click();
+    const sendDialog = page.locator("#confirm-dialog");
+    await sendDialog.waitFor({ state: "visible" });
+    assert.equal(await page.locator("#dialog-title").innerText(), "\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c \u0440\u0430\u0441\u0441\u044b\u043b\u043a\u0443");
+    assert.equal(await page.locator("#dialog-content").innerText(), "\u0412\u044b\u043f\u043b\u0430\u0442\u0430: #39\n\u041f\u0435\u0440\u0438\u043e\u0434: 01.11 \u2013 07.11\n\u041f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439: 2");
+    assert.equal(await page.locator("#dialog-warning").isVisible(), false);
+    assert.equal(await page.locator(".dialog-close").isVisible(), false);
+    assert.equal(await page.locator("#dialog-confirm").innerText(), "\u0420\u0430\u0437\u043e\u0441\u043b\u0430\u0442\u044c 2 \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f\u043c");
+    await page.screenshot({ path: resolve(evidence, "light-broadcast-confirm.png") });
+    await page.evaluate(() => {
+      const webApp = window.Telegram.WebApp;
+      webApp.colorScheme = "dark";
+      for (const callback of webApp.__callbacks.themeChanged || []) callback();
+    });
+    await page.screenshot({ path: resolve(evidence, "dark-broadcast-confirm.png") });
+    await page.evaluate(() => {
+      const webApp = window.Telegram.WebApp;
+      webApp.colorScheme = "light";
+      for (const callback of webApp.__callbacks.themeChanged || []) callback();
+    });
+    assert.equal(
+      await page
+        .locator(".dialog-actions [data-dialog-cancel]")
+        .evaluate((element) => element === document.activeElement),
+      true,
+    );
+    await page.keyboard.press("Escape");
+    assert.equal(await sendDialog.isVisible(), false);
+    assert.equal(
+      await sendButton.evaluate(
+        (element) => element === document.activeElement,
+      ),
+      true,
+    );
+    await sendButton.click();
+    const pendingSend = delayNextRequest("/api/admin/payouts/39/send-selected");
+    try {
+      await Promise.all([
+        page.waitForRequest((request) =>
+          new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected"),
+        page.locator("#dialog-confirm").dblclick(),
+      ]);
+    } finally {
+      pendingSend.release();
+    }
+    await page.waitForFunction(async () => {
+      const { state } = await import("/miniapp/js/store.js");
+      return !state.loading.sendPayout && state.selectedPayoutDetail?.payout?.status === "sent";
+    });
+    assert.equal(sendCalls(), 1);
+    assert.deepEqual(sentUserIds[0], [1, 2]);
+
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="38"]').click();
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator("[data-expand-recipient='501']").click();
     await page.locator('[data-action="mark-paid"]').click();
     assert.equal(
       await page.locator("#dialog-title").innerText(),
@@ -1069,7 +1167,7 @@ test("responsive Mini App and payout workflows", async (t) => {
         document.querySelector('[data-recipient-row="501"] .badge')
           ?.textContent === "Выплачено",
     );
-    assert.equal(markPaidCalls, 1);
+    assert.equal(markPaidCalls(), 1);
 
     const selectPayout = async (id) => {
       const requestStarted = page.waitForRequest(
@@ -1128,7 +1226,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     staleFailure.release({ status: 503, detail: "stale failure" });
     await staleFailureResponse;
-    await page.waitForTimeout(30);
+    await waitForResponseCheckpoint(page, staleFailure.id);
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator("#toast").innerText(), toastBeforeStaleFailure);
     assert.doesNotMatch(await page.locator("#toast").getAttribute("class"), /toast-error/);
@@ -1146,7 +1244,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     staleSuccess.release();
     await staleSuccessResponse;
-    await page.waitForTimeout(30);
+    await waitForResponseCheckpoint(page, staleSuccess.id);
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #38/);
     assert.equal(
       requestLog.filter(({ path }) => path === "/api/admin/payouts/40/recipients").length,
@@ -1164,6 +1262,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     oldWhileNewLoading.release({ status: 503, detail: "old request failed" });
     await oldLoadingResponse;
+    await waitForResponseCheckpoint(page, oldWhileNewLoading.id);
     assert.match(await page.locator("#recipients-state").innerText(), /Загрузка получателей/);
     const newLoadingResponse = page.waitForResponse(
       (response) => new URL(response.url()).pathname === "/api/admin/payouts/40",
@@ -1191,7 +1290,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await selectPayout(38);
     await selectPayout(40);
     await waitForPayoutContext(40);
-    payout40Recipients = [
+    setPayout40Recipients([
       {
         id: 940,
         user_id: 9,
@@ -1199,7 +1298,7 @@ test("responsive Mini App and payout workflows", async (t) => {
         status: "pending",
         payment_profile_snapshot: { phone: "9110000002", reply: "9110073893" },
       },
-    ];
+    ]);
     await page.evaluate(() =>
       window.__adminEvents.dispatchEvent(
         new MessageEvent("payout_recipients_changed", {
@@ -1217,7 +1316,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     staleForSse.release({ status: 503, detail: "stale SSE race" });
     await staleForSseResponse;
-    await page.waitForTimeout(30);
+    await waitForResponseCheckpoint(page, staleForSse.id);
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
     assert.equal(await page.locator("#recipients-state").innerText(), "");
@@ -1230,7 +1329,7 @@ test("responsive Mini App and payout workflows", async (t) => {
 
     // Failed send for #39 reports its own payout and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
-    sentRecipients = [];
+    resetSentRecipients();
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await page.locator('input[data-user-id="1"]').check();
@@ -1267,7 +1366,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal((await readPayoutState()).selectedPayoutId, 40);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);
-    assert.equal(sendCalls, 2);
+    assert.equal(sendCalls(), 2);
 
     // A late successful send updates #39's history but not #40's recipients or selection.
     await selectPayout(39);
@@ -1305,15 +1404,15 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
     assert.equal(payouts.find((payout) => payout.id === 39).status, "sent");
-    assert.equal(sendCalls, 3);
+    assert.equal(sendCalls(), 3);
     assert.deepEqual(sentUserIds.slice(-2), [[1, 2], [1, 2]]);
 
     // Late payment success for #38 keeps #40 visible and does not optimistically change status.
-    historicalRecipients = historicalRecipients.map((recipient) =>
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
       recipient.id === 501
         ? { ...recipient, status: "payment_received" }
         : recipient,
-    );
+    ));
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator("[data-expand-recipient='501']").click();
@@ -1351,15 +1450,15 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);
     assert.deepEqual((await readPayoutState()).selectedUsers, [2, 3]);
     assert.equal((await readPayoutState()).detailPayoutId, 40);
-    assert.equal(historicalRecipients.find((recipient) => recipient.id === 501).status, "paid");
+    assert.equal(getHistoricalRecipients().find((recipient) => recipient.id === 501).status, "paid");
     assert.equal((await readPayoutState()).markPaidErrorIds.includes(501), false);
 
     // A late payment error is attributed to #38 without adding an error to #40's recipient state.
-    historicalRecipients = historicalRecipients.map((recipient) =>
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
       recipient.id === 501
         ? { ...recipient, status: "payment_received" }
         : recipient,
-    );
+    ));
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator("[data-expand-recipient='501']").click();
@@ -1396,7 +1495,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal((await readPayoutState()).markPaidErrorIds.includes(501), false);
     assert.equal((await readPayoutState()).markPaidLoading, false);
     assert.equal((await readPayoutState()).loadingRecipientId, null);
-    assert.equal(markPaidCalls, 3);
+    assert.equal(markPaidCalls(), 3);
 
     // An old #38 refresh cannot occupy the scheduler after a quick #38 → #40 → #38 switch.
     await selectPayout(38);
@@ -1420,11 +1519,11 @@ test("responsive Mini App and payout workflows", async (t) => {
     const detailRequestsBeforeSse = requestLog.filter(
       ({ path, method }) => path === "/api/admin/payouts/38" && method === "GET",
     ).length;
-    historicalRecipients = historicalRecipients.map((recipient) =>
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
       recipient.id === 501
         ? { ...recipient, full_name: "Получатель обновлён по SSE", status: "paid" }
         : recipient,
-    );
+    ));
     const sseRefresh = delayNextRequest("/api/admin/payouts/38");
     const firstSseRefresh = page.waitForRequest(
       (request) =>
@@ -1466,6 +1565,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     oldScheduled38.release({ status: 503, detail: "obsolete refresh" });
     await oldRefreshResponse;
+    await waitForResponseCheckpoint(page, oldScheduled38.id);
     assert.ok(
       requestLog.filter(
         ({ path, method }) => path === "/api/admin/payouts/38" && method === "GET",
@@ -1474,8 +1574,8 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await page.locator("#recipients-state").innerText(), "");
     assert.match(await page.locator('[data-recipient-row="501"] .badge').innerText(), /Выплачено/);
     assert.deepEqual((await readPayoutState()).recipientIds[0], 501);
-    assert.equal(sendCalls, 3);
-    assert.equal(markPaidCalls, 3);
+    assert.equal(sendCalls(), 3);
+    assert.equal(markPaidCalls(), 3);
 
     // A late create response adds history without replacing the payout selected meanwhile.
     await page.locator('[data-mobile-view="composer"]').click();
@@ -1510,7 +1610,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       requestLog.filter(
         ({ path, method }) => path === "/api/admin/payouts" && method === "POST",
       ).length,
-      2,
+      1,
     );
 
     // The created payout CTA selects its explicit target, and a failed or repeated
@@ -1596,22 +1696,18 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.equal(await page.locator("#recipient-filters").isVisible(), false);
     assert.equal(await page.locator("#recipients-list").isVisible(), false);
     delayedClearRefresh.release();
-    const delayedClearResponse = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/api/admin/payouts/41",
-    );
-    await delayedClearResponse;
+    await waitForResponseCheckpoint(page, delayedClearRefresh.id);
     await page.evaluate(() => window.__adminEvents.dispatchEvent(
       new MessageEvent("payout_recipients_changed", { data: JSON.stringify({ payout_id: 41 }) }),
     ));
-    await page.waitForTimeout(30);
     assert.equal((await readPayoutState()).selectedPayoutId, 0);
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator('[data-action="open-history"]').click();
     assert.equal(await page.locator('.nav-button.active').getAttribute("data-mobile-view"), "payouts");
 
-    historicalRecipients = historicalRecipients.map((recipient) => recipient.id === 501
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) => recipient.id === 501
       ? { ...recipient, status: "payment_received", payment_snapshot_version: 1, payment_snapshot_updated_at: null }
-      : recipient);
+      : recipient));
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator('[data-recipient-row="501"]').waitFor();
@@ -1630,7 +1726,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     );
     await page.locator("#dialog-confirm").click();
     await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
-    assert.equal(markPaidCalls, 3);
+    assert.equal(markPaidCalls(), 3);
     assert.match(await page.locator("#toast").innerText(), /Выплата закрыта/);
 
     closedPayout.status = "sent";
@@ -1653,7 +1749,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       document.querySelector("#recipients-context")?.textContent.includes("Закрыта") &&
       document.querySelector('[data-recipient-row="501"]')?.textContent.includes("Выплата закрыта"),
     );
-    assert.equal(markPaidCalls, 4);
+    assert.equal(markPaidCalls(), 4);
     assert.equal(await page.locator('[data-recipient-row="501"] [data-action="mark-paid"]').count(), 0);
     assert.doesNotMatch(await page.locator('[data-recipient-row="501"]').innerText(), /Реквизиты изменились/);
 
@@ -1663,7 +1759,7 @@ test("responsive Mini App and payout workflows", async (t) => {
       new MessageEvent("payout_changed", { data: JSON.stringify({ payout_id: 38 }) }),
     ));
     await page.locator('[data-action="mark-paid"]').waitFor();
-    staleMarkPaid = true;
+    failMarkPaid();
     await page.locator('[data-action="mark-paid"]').click();
     await page.locator("#dialog-confirm").click();
     await page.waitForFunction(() => document.querySelector("[data-recipient-details='501']")?.textContent.includes("Updated details"));
@@ -1674,9 +1770,8 @@ test("responsive Mini App and payout workflows", async (t) => {
     assert.match(await page.locator('[data-recipient-row="501"] .field-error').innerText(), /Сверьте уже выполненный перевод.*Не переводите повторно/);
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Реквизиты обновлены/);
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
-    assert.equal(markPaidCalls, 5);
-    failConflictRefresh = true;
-    staleMarkPaid = true;
+    assert.equal(markPaidCalls(), 5);
+    failMarkPaid({ refresh: true });
     const failedRefreshResponse = page.waitForResponse((response) => response.status() === 503 && new URL(response.url()).pathname === "/api/admin/payouts/38/recipients");
     await page.locator('[data-action="mark-paid"]').click();
     await page.locator("#dialog-confirm").click();
@@ -1687,7 +1782,7 @@ test("responsive Mini App and payout workflows", async (t) => {
     await copyPhone.click();
     await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
     assert.equal(await clipboard(), beforeStaleCopy);
-    assert.equal(markPaidCalls, 6);
+    assert.equal(markPaidCalls(), 6);
     await selectPayout(37);
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
@@ -1696,11 +1791,11 @@ test("responsive Mini App and payout workflows", async (t) => {
     await page.locator("#dialog-confirm").click();
     await page.waitForFunction(async () => { const { state } = await import("/miniapp/js/store.js"); return state.recipients.find((recipient) => recipient.id === 501)?.status === "paid"; });
     assert.equal(requestLog.filter((request) => request.path.endsWith("/mark-paid") && request.method === "POST").at(-1).body.expected_snapshot_version, 2);
-    historicalRecipients = historicalRecipients.map((recipient) => recipient.id === 501 ? { ...recipient, status: "payment_received" } : recipient);
+    updateHistoricalRecipients((recipients) => recipients.map((recipient) => recipient.id === 501 ? { ...recipient, status: "payment_received" } : recipient));
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
     if (await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded") !== "true") await page.locator("[data-expand-recipient='501']").click();
-    staleMarkPaid = true;
+    failMarkPaid();
     await page.locator('[data-action="mark-paid"]').waitFor();
     const delayedConflict = delayNextRequest("/api/admin/payouts/38/recipients/501/mark-paid");
     const conflictStarted = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/admin/payouts/38/recipients/501/mark-paid");
@@ -1759,17 +1854,70 @@ test("responsive Mini App and payout workflows", async (t) => {
         }
       }
     }
-    assert.deepEqual(unhandledApiRequests, [], `Unexpected mocked API routes: ${unhandledApiRequests.join(', ')}`);
-    assert.deepEqual(pageErrors, []);
-    assert.equal(sendCalls, 3);
-    assert.equal(markPaidCalls, 8);
+    assert.equal(sendCalls(), 3);
+    assert.equal(markPaidCalls(), 8);
+    t.diagnostic(`Mobile, tablet, and desktop light/dark screenshots saved to ${evidence}`);
+  }, { existingDraft: true });
+});
 
-    await t.diagnostic(`Mobile, tablet, and desktop light/dark screenshots saved to ${evidence}`);
-    await context.close();
-  } finally {
-    await browser?.close();
-    await new Promise((done, reject) =>
-      server.close((error) => (error ? reject(error) : done())),
-    );
-  }
+test("Mini App payout hide and status conflict", async () => {
+  await withPayoutFixture(async ({ page, payouts, waitForToast }) => {
+    await page.locator('[data-mobile-view="payouts"]').click();
+    await page.locator('.payout-row[data-payout-id="37"]').click();
+    const payoutToHide = payouts.find((payout) => payout.id === 37);
+    const historyMenu = page.locator('[data-payout-history-menu="37"]');
+    const more = historyMenu.locator("summary");
+    const hide = historyMenu.locator('[data-action="delete-payout"]');
+    const confirmDialog = page.locator("#confirm-dialog");
+    const confirmHide = confirmDialog.locator("#dialog-confirm");
+    const hideRequests = [];
+    await page.route(/\/api\/admin\/payouts\/37\?expected_status=/, async (route) => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      const expectedStatus = new URL(route.request().url()).searchParams.get("expected_status");
+      hideRequests.push([route.request().method(), expectedStatus]);
+      if (expectedStatus !== payoutToHide.status) {
+        return route.fulfill({ status: 409, json: { detail: "payout_status_changed" } });
+      }
+      payouts.splice(payouts.indexOf(payoutToHide), 1);
+      return route.fulfill({ status: 204 });
+    });
+    await more.waitFor();
+    assert.equal(await hide.isVisible(), false);
+    await more.press("Enter");
+    await hide.waitFor();
+    assert.equal(await hide.innerText(), "Отменить и скрыть");
+    await hide.press("Escape");
+    assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await hide.isVisible(), false);
+
+    await more.click();
+    await hide.click();
+    assert.equal(await confirmHide.innerText(), "Отменить и скрыть");
+    assert.match(await confirmDialog.locator("#dialog-content").innerText(), /#37.*25.10.*31.10/);
+    const cancelHide = confirmDialog.getByRole("button", { name: "Назад", exact: true });
+    assert.equal(await cancelHide.evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await confirmDialog.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
+    assert.deepEqual(hideRequests, []);
+
+    await more.click();
+    await hide.click();
+    payoutToHide.status = "completed";
+    payoutToHide.workflow_state = "closed";
+    await confirmHide.click();
+    await confirmDialog.waitFor({ state: "hidden" });
+    await waitForToast("Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.");
+    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
+    assert.deepEqual(hideRequests, [["DELETE", "sent"]]);
+    await historyMenu.getByRole("button", { name: "Скрыть из истории", includeHidden: true }).waitFor({ state: "attached" });
+    await more.click();
+    await hide.click();
+    assert.equal(await confirmDialog.getByRole("button", { name: "Отмена", exact: true }).isVisible(), true);
+    await confirmHide.click();
+    await confirmDialog.waitFor({ state: "hidden" });
+    await page.locator('.payout-row[data-payout-id="37"]').waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
+    assert.deepEqual(hideRequests, [["DELETE", "sent"], ["DELETE", "completed"]]);
+  });
 });
