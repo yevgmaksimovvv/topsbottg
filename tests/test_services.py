@@ -34,7 +34,7 @@ from topsbottg.services import (
     retry_failed_recipient,
     save_payment_reply,
     save_profile_and_snapshot,
-    set_payout_sending,
+    send_selected_payout,
     soft_delete_payment_profile,
     start_user,
     update_payout,
@@ -1082,7 +1082,7 @@ async def test_audit_log_does_not_store_payment_details(session_factory):
 
 
 @pytest.mark.asyncio
-async def test_set_payout_sending_requires_draft_status(session_factory):
+async def test_send_selected_requires_draft_status(session_factory):
     async with session_factory() as session:
         payout = await create_payout(
             session,
@@ -1092,7 +1092,9 @@ async def test_set_payout_sending_requires_draft_status(session_factory):
         payout.status = PayoutStatus.sent.value
         await session.commit()
         with pytest.raises(ValueError, match="payout can only be sent from draft"):
-            await set_payout_sending(session, payout, actor_telegram_id=123)
+            await send_selected_payout(
+                session, payout.id, actor_telegram_id=123, user_ids=[], confirmed_user_ids=[]
+            )
 
 
 def test_services_source_has_no_legacy_payment_helper():
