@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
 from sqlalchemy import select
 
@@ -32,6 +34,7 @@ from topsbottg.models import (
     RecipientStatus,
     User,
 )
+from topsbottg.payout_notice import MAX_TELEGRAM_MESSAGE_LENGTH
 from topsbottg.services import (
     add_recipients,
     create_payout,
@@ -594,17 +597,45 @@ async def test_fill_payment_callback_uses_callback_user_identity(session_factory
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edit_result", "details_length"),
+    [
+        ("success", 779), ("rejected", 779), ("unknown", 779),
+        ("not_modified", 779), ("success", 4096), ("rejected", 4096),
+    ],
+)
 async def test_confirm_profile_callback_refreshes_stale_and_confirms_only_new_display(
-    session_factory, settings, caplog: pytest.LogCaptureFixture
+    session_factory, settings, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    edit_result: str, details_length: int,
 ):
     caplog.set_level(logging.INFO)
     actor_telegram_id = 81001
     bot, recording_session = _make_bot()
     dispatcher = _make_dispatcher(session_factory, settings)
+    current_details = "synthetic revision B" + "B" * (details_length - len("synthetic revision B"))
+    old_details = "synthetic A"
+    original_template = "x" * (3444 - len("\n\nПлатёжные данные:\n") - len(old_details))
+    original_request = recording_session.make_request
+
+    async def failing_edit(bot, method, timeout=None):
+        if isinstance(method, EditMessageText) and method.text.endswith(current_details):
+            recording_session.methods.append(method)
+            if edit_result == "unknown":
+                raise TelegramNetworkError(method=method, message="Synthetic network failure")
+            reason = (
+                "Bad Request: message is not modified: same text"
+                if edit_result == "not_modified" else "message can't be edited"
+            )
+            raise TelegramBadRequest(method=method, message=reason)
+        return await original_request(bot, method, timeout)
+
+    if edit_result != "success":
+        monkeypatch.setattr(recording_session, "make_request", failing_edit)
     async with session_factory() as session:
         user = await get_or_create_user(session, actor_telegram_id, "Synthetic user")
-        await upsert_payment_profile(session, user, "synthetic revision A")
+        await upsert_payment_profile(session, user, old_details)
         payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        payout.message_template = original_template
         payout.status = PayoutStatus.sending.value
         [recipient] = await add_recipients(session, payout, [user.id])
         recipient.status = RecipientStatus.sending.value
@@ -612,12 +643,14 @@ async def test_confirm_profile_callback_refreshes_stale_and_confirms_only_new_di
 
     await process_recipient(bot, session_factory, settings, recipient.id)
     notice = recording_session.methods[-1]
-    assert "synthetic revision A" in notice.text
+    assert old_details in notice.text
+    assert len(notice.text) == 3444
+    assert len(notice.text) - len(old_details) + 779 == 4212
     original_button = notice.reply_markup.inline_keyboard[0][0].callback_data
     assert len(original_button.encode()) <= 64
 
     async with session_factory() as session:
-        await save_profile_and_snapshot(session, user=user, payload="synthetic revision B", active_recipient=None)
+        await save_profile_and_snapshot(session, user=user, payload=current_details, active_recipient=None)
         await session.commit()
 
     async def click(data, update_id, actor_id=actor_telegram_id):
@@ -636,13 +669,33 @@ async def test_confirm_profile_callback_refreshes_stale_and_confirms_only_new_di
     await click(original_button, 2, actor_id=81002)
     assert recording_session.methods[-1].text == "Не удалось подтвердить данные."
 
+    calls_before_refresh = len(recording_session.methods)
     await click(original_button, 3)
-    updated_notice, answer = recording_session.methods[-2:]
-    assert updated_notice.__class__.__name__ == "EditMessageText"
-    assert "synthetic revision B" in updated_notice.text
-    assert "synthetic revision A" not in updated_notice.text
+    attempts = recording_session.methods[calls_before_refresh:]
+    assert isinstance(attempts[0], EditMessageText)
+    assert sum(isinstance(method, SendMessage) for method in attempts) == (edit_result == "rejected")
+    assert len(attempts) == (3 if edit_result == "rejected" else 2)
+    if edit_result == "unknown":
+        assert "Откройте уведомление" in attempts[-1].text
+        async with session_factory() as session:
+            current = await session.get(type(recipient), recipient.id)
+            assert current.payment_profile_snapshot is None
+        return
+
+    updated_notice, answer = attempts[-2:]
+    if edit_result == "rejected":
+        assert updated_notice.chat_id == actor_telegram_id
+    confirm_button = updated_notice.reply_markup.inline_keyboard[0][0]
+    if details_length == MAX_TELEGRAM_MESSAGE_LENGTH:
+        assert updated_notice.text == current_details
+        assert "01.03 – 31.03" in confirm_button.text
+    else:
+        assert "01.03 – 31.03" in updated_notice.text
+        assert updated_notice.text.endswith(current_details)
+    assert len(updated_notice.text) <= MAX_TELEGRAM_MESSAGE_LENGTH
+    assert old_details not in updated_notice.text
     assert "Сверьте" in answer.text
-    new_button = updated_notice.reply_markup.inline_keyboard[0][0].callback_data
+    new_button = confirm_button.callback_data
     assert new_button != original_button
     assert len(new_button.encode()) <= 64
 
@@ -666,7 +719,7 @@ async def test_confirm_profile_callback_refreshes_stale_and_confirms_only_new_di
     async with session_factory() as session:
         current = await session.get(type(recipient), recipient.id)
         assert current.status == RecipientStatus.payment_received.value
-        assert current.payment_profile_snapshot["raw_payment_details"] == "synthetic revision B"
+        assert current.payment_profile_snapshot["raw_payment_details"] == current_details
         assert current.payment_snapshot_version == 1
 
     assert sum(event.get("event") == "bot_profile_confirmed" for event in _events(caplog)) == 1

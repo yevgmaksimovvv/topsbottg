@@ -4,6 +4,7 @@ import logging
 from contextlib import suppress
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -32,12 +33,12 @@ from topsbottg.payout_notice import CONFIRM_PROFILE_PREFIX, build_payout_notice
 from topsbottg.services import (
     ProfileConfirmationStatus,
     confirm_saved_profile,
+    format_payout_period_label,
     get_latest_active_recipient,
     get_or_create_user,
     get_payment_profile,
     get_user_by_telegram_id,
     get_user_study_group,
-    render_message_template,
     save_profile_and_snapshot,
     set_user_study_group,
     start_user,
@@ -746,10 +747,25 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
                 and callback.message.chat.id == actor_id
             ):
                 try:
-                    text, keyboard = build_payout_notice(
-                        render_message_template(result.payout), recipient_id, result.profile,
+                    payout = result.payout
+                    period = format_payout_period_label(
+                        payout.period_start_day,
+                        payout.period_start_month,
+                        payout.period_end_day,
+                        payout.period_end_month,
                     )
-                    await callback.message.edit_text(text, reply_markup=keyboard)
+                    text, keyboard = build_payout_notice(
+                        f"Сверьте платёжные данные для выплаты за период {period}.",
+                        recipient_id,
+                        result.profile,
+                        review_period=period,
+                    )
+                    try:
+                        await callback.message.edit_text(text, reply_markup=keyboard)
+                    except TelegramBadRequest as exc:
+                        # Telegram reports identical edits as errors even though the review is already visible.
+                        if "message is not modified" not in exc.message.lower():
+                            await callback.message.answer(text, reply_markup=keyboard)
                     refreshed = True
                 except Exception as exc:  # noqa: BLE001
                     log_event(
@@ -763,7 +779,7 @@ def build_router(session_factory: async_sessionmaker, _settings) -> Router:
             await _safe_callback_answer(
                 callback,
                 actor_id,
-                "Сверьте платёжные данные в обновлённом сообщении."
+                "Сверьте платёжные данные в сообщении от бота."
                 if refreshed else "Откройте уведомление о выплате в личном чате с ботом и сверьте данные заново.",
                 show_alert=False,
             )
