@@ -133,12 +133,12 @@ def web_health(containers, slot, expected):
         return result("failed", "web_revision_mismatch", **fields)
     # The combined public health includes background checks. Report them via
     # their own probe, so an unavailable worker cannot be attributed to web.
+    if health == "starting":
+        return result("starting", "healthcheck_starting", **fields)
     if slot == "app":
         return result("ok", "container_running", **fields)
     if health == "healthy":
         return result("ok", "verified", **fields)
-    if health == "starting":
-        return result("starting", "healthcheck_starting", **fields)
     if health == "unhealthy":
         return result("failed", "web_unready", **fields)
     return result("unknown", "web_health_unavailable", **fields)
@@ -174,7 +174,7 @@ def background_health(ids, names):
     return {name: signal(checks[name]) for name in names}
 
 
-def http_health(bound):
+def http_health(bound, *, starting):
     if not bound:
         return result("unknown", "listener_unverified")
     connection = HTTPConnection("127.0.0.1", 18080, timeout=5)
@@ -183,6 +183,8 @@ def http_health(bound):
         response = connection.getresponse()
         if response.status == 200 and json.loads(response.read(1024))["status"] == "ok":
             return result("ok", "ready")
+        if response.status == 503 and starting:
+            return result("starting", "http_starting")
         return result("failed", "http_unready")
     except (OSError, HTTPException):
         return result("failed", "http_unreachable")
@@ -228,7 +230,7 @@ def diagnose(project, root):
             checks.update(background_health(containers[name], (name,)))
     else:
         checks.update(background_health(containers["app"], BACKGROUND))
-    checks["http"] = http_health(bound)
+    checks["http"] = http_health(bound, starting=checks["web"]["status"] == "starting")
     try:
         if containers != inventory(project) or (
             split and slot and local_route(containers["edge"][0]) != (slot, checks["route"]["revision"])

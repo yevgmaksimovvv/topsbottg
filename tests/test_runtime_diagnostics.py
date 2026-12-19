@@ -1,5 +1,6 @@
 """Diagnostic acceptance on an isolated Linux Docker host with loopback 18080 free."""
 
+import asyncio
 import json
 import os
 import runpy
@@ -7,12 +8,18 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 from test_bluegreen_deploy import FAKE_RUNTIME
 from test_deploy_script import ROOT
+
+from topsbottg import api
+from topsbottg.models import AdminInvitation
+from topsbottg.worker import WORKER_SEND_HEALTH_WINDOW, WorkerProgress, run_worker
 
 SCRIPT = ROOT / "scripts/check-runtime.py"
 SHA = "a" * 40
@@ -49,6 +56,114 @@ def test_role_signal(health, probe, status, reason, monkeypatch):
     assert evaluate(["a" * 64], ("polling",))["polling"] == {
         "status": status, "reason": reason, "revision": SHA,
     }
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(("health", "http_status", "worker_signal", "expected"), [
+    ("starting", 503, "ok", 2),
+    ("starting", 503, "heartbeat_stale", 1),
+    ("starting", 502, "ok", 1),
+    ("healthy", 503, "ok", 1),
+])
+def test_http_startup_status(split, health, http_status, worker_signal, expected, tmp_path, monkeypatch, capsys):
+    namespace = runpy.run_path(str(SCRIPT))
+    main = namespace["main"]
+    scope = main.__globals__
+    active = "web-blue" if split else "app"
+    gateway = "edge" if split else "nginx"
+    services = (active, gateway, "polling", "worker") if split else (active, gateway)
+    containers = {service: [service] if service in services else [] for service in namespace["SERVICES"]}
+    monkeypatch.setitem(scope, "inventory", lambda *_: containers)
+    monkeypatch.setitem(scope, "inspect", lambda ids: (
+        (SHA, health if ids[0] == active else "healthy", [{"HostIp": "127.0.0.1", "HostPort": "18080"}]), None,
+    ))
+    monkeypatch.setitem(scope, "local_route", lambda *_: (active, SHA))
+    monkeypatch.setitem(scope, "verified_route", lambda *_: (active, SHA, SHA))
+
+    def docker_probe(*args):
+        checks = {"polling": "ok", "worker": worker_signal}
+        return json.dumps({args[1]: checks[args[1]]} if split else checks)
+
+    monkeypatch.setitem(scope, "docker", docker_probe)
+    monkeypatch.setitem(scope, "HTTPConnection", lambda *_a, **_kw: SimpleNamespace(
+        request=lambda *_: None, close=lambda: None, getresponse=lambda: SimpleNamespace(status=http_status),
+    ))
+    (tmp_path / ".deployed-sha").write_text(SHA)
+    if split:
+        (tmp_path / ".deploy").mkdir()
+        (tmp_path / ".deploy/bluegreen.enabled").write_text("enabled")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "synthetic"])
+
+    assert main() == expected
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert checks["http"]["status"] == ("starting" if health == "starting" and http_status == 503 else "failed")
+    if worker_signal == "heartbeat_stale":
+        assert checks["worker"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_worker_health_allows_each_bounded_send(session_factory, settings, monkeypatch):
+    async with session_factory() as session:
+        invites = [
+            AdminInvitation(target_telegram_id=target, created_by_owner_id=123,
+                            expires_at=datetime.now(UTC) + timedelta(hours=1))
+            for target in (1001, 1002)
+        ]
+        session.add_all(invites)
+        await session.commit()
+
+    progress = WorkerProgress()
+    sends = asyncio.Queue()
+    stop = asyncio.Event()
+    release = [asyncio.Event(), asyncio.Event()]
+
+    class NetworkStub:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            index = chat_id - 1001
+            sends.put_nowait(index)
+            await release[index].wait()
+            if index == 1:
+                stop.set()
+
+    app = api.create_app(settings, session_factory)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        api, "asyncio", SimpleNamespace(get_running_loop=lambda: SimpleNamespace(time=lambda: clock.now)),
+    )
+    app.state.telegram_health_checked_until = float("inf")
+    app.state.telegram_health_ok = True
+    task = asyncio.create_task(run_worker(NetworkStub(), session_factory, settings, stop, progress=progress))
+    app.state.bot_task = app.state.worker_task = task
+    app.state.worker_progress = progress
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            for index in range(2):
+                assert await asyncio.wait_for(sends.get(), 3) == index
+                deadline = progress.send_deadline
+                assert deadline is not None
+                clock.now = deadline - WORKER_SEND_HEALTH_WINDOW + 32
+                app.state.worker_heartbeat = clock.now - 32
+                healthy = await client.get("/healthz")
+                assert healthy.status_code == 200 and healthy.json()["checks"]["worker"] == "ok"
+
+                clock.now = deadline + .01
+                stale = await client.get("/healthz")
+                assert stale.status_code == 503 and stale.json()["checks"]["worker"] == "failed"
+                release[index].set()
+        await asyncio.wait_for(task, 3)
+    finally:
+        stop.set()
+        for event in release:
+            event.set()
+        await asyncio.wait_for(task, 3)
+
+    assert progress.send_deadline is None and progress.last_send_finished is not None
+    async with session_factory() as session:
+        for invite in invites:
+            settled = await session.get(AdminInvitation, invite.id)
+            assert settled.delivery_state == "delivered"
 
 
 @pytest.mark.skipif(os.getenv("TOPSBOT_RUNTIME_TEST") != "1", reason="requires isolated Linux Docker")

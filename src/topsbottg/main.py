@@ -20,14 +20,14 @@ from topsbottg.config import Settings, get_settings
 from topsbottg.db import make_engine, make_session_factory
 from topsbottg.fsm_storage import DatabaseFSMStorage
 from topsbottg.logging_utils import log_event
-from topsbottg.worker import run_worker
+from topsbottg.worker import WorkerProgress, run_worker, worker_heartbeat_status
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 ROLE_LOCK_CHECK_INTERVAL = 3
 ROLE_LOCK_CHECK_TIMEOUT = 3
-HEARTBEAT_MAX_AGE = {"polling": 60, "worker": 30}
+POLLING_HEARTBEAT_MAX_AGE = 60
 # Let the former owner detect a broken connection and cancel its long poll.
 POLLING_HANDOVER_SECONDS = ROLE_LOCK_CHECK_INTERVAL + ROLE_LOCK_CHECK_TIMEOUT + 0.25
 
@@ -248,10 +248,12 @@ def create_runtime(settings: Settings) -> FastAPI:
                     )
                     app.state.bot_task.add_done_callback(restart_if_background_task_stops)
                 if worker:
+                    app.state.worker_progress = WorkerProgress()
                     app.state.worker_task = asyncio.create_task(
                         run_worker(
                             bot, session_factory, settings, stop_event,
                             heartbeat=lambda stamp: setattr(app.state, "worker_heartbeat", stamp),
+                            progress=app.state.worker_progress,
                         ),
                         name="delivery-worker",
                     )
@@ -283,9 +285,12 @@ def create_runtime(settings: Settings) -> FastAPI:
         if task is None or task.done():
             return "task_stopped"
         stamp = getattr(app.state, f"{name}_heartbeat", None)
+        now = asyncio.get_running_loop().time()
+        if name == "worker":
+            return worker_heartbeat_status(stamp, now, app.state.worker_progress)
         if stamp is None:
             return "heartbeat_missing"
-        if asyncio.get_running_loop().time() - stamp > HEARTBEAT_MAX_AGE[name]:
+        if now - stamp > POLLING_HEARTBEAT_MAX_AGE:
             return "heartbeat_stale"
         return "ok"
 
