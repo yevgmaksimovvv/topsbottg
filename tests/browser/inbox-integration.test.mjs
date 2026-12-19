@@ -1135,6 +1135,62 @@ test("Long photo history evicts offscreen Blob URLs and reloads them on demand",
   });
 });
 
+test("Attachment control shows keyboard focus and opens the file chooser", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage();
+    let chooserCount = 0;
+    // Keep interception enabled even between individual file chooser waits.
+    page.on("filechooser", () => { chooserCount += 1; });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator("#inbox-history").getByText("Входящее 202").waitFor();
+    const text = page.locator("#inbox-text");
+    const attach = page.locator(".inbox-attach-button");
+    const focusIndicator = () => attach.evaluate((label) => {
+      const { outlineStyle, outlineWidth } = getComputedStyle(label);
+      return outlineStyle !== "none" && parseFloat(outlineWidth) > 0;
+    });
+    const composer = page.locator("#inbox-composer");
+
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        window.Telegram.WebApp.colorScheme = theme;
+        for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+      }, theme);
+      assert.equal(await page.locator(":root").getAttribute("data-theme"), theme);
+      await text.focus();
+      assert.equal(await focusIndicator(), false);
+      const composerBox = await composer.boundingBox();
+      const attachBox = await attach.boundingBox();
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await page.locator(":focus").getAttribute("id"), "inbox-file");
+      assert.equal(await focusIndicator(), true, `Visible outline in ${theme} theme`);
+      assert.deepEqual(await composer.boundingBox(), composerBox);
+      assert.deepEqual(await attach.boundingBox(), attachBox);
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, `inbox-attachment-focus-${theme}.png`) });
+
+      assert.equal(await page.locator(":focus").getAttribute("id"), "inbox-file");
+      const beforeKeyboard = chooserCount;
+      const keyboardChooserPromise = page.waitForEvent("filechooser");
+      await page.keyboard.press("Enter");
+      const keyboardChooser = await keyboardChooserPromise;
+      assert.equal(await keyboardChooser.element().getAttribute("id"), "inbox-file");
+      await keyboardChooser.setFiles([]);
+      await page.keyboard.press("Tab");
+      assert.equal(await page.locator(":focus").getAttribute("id"), "inbox-text");
+      assert.equal(await focusIndicator(), false);
+      assert.equal(chooserCount, beforeKeyboard + 1);
+
+      const [mouseChooser] = await Promise.all([page.waitForEvent("filechooser"), attach.click()]);
+      assert.equal(await mouseChooser.element().getAttribute("id"), "inbox-file");
+      await mouseChooser.setFiles([]);
+      assert.equal(chooserCount, beforeKeyboard + 2);
+    }
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("Multipart upload preserves caption, file and key across 202 loss, rejects 413/415", async () => {
   await withBackend(async ({ db, createPage }) => {
     const { page, errors } = await createPage(123, 390);
