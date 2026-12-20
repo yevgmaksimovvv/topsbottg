@@ -59,7 +59,7 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _message_out(message: ChatMessage) -> ChatMessageOut:
+def _message_out(message: ChatMessage, *, reader_id: int | None = None) -> ChatMessageOut:
     outbox = message.outbox
     return ChatMessageOut(
         id=message.id,
@@ -72,6 +72,8 @@ def _message_out(message: ChatMessage) -> ChatMessageOut:
         author_admin_telegram_id=message.author_admin_telegram_id,
         telegram_message_id=message.telegram_message_id,
         reply_to_telegram_message_id=message.reply_to_telegram_message_id,
+        reply_to_message_id=outbox.reply_to_message_id if outbox else None,
+        own_request_key=outbox.idempotency_key if outbox and outbox.admin_telegram_id == reader_id else None,
         delivery_status=outbox.status if outbox else None,
         delivery_error_code=outbox.error_code if outbox else None,
         delivery_outcome_uncertain=outbox.outcome_uncertain if outbox else False,
@@ -377,7 +379,7 @@ def register_conversation_routes(
             "v": 1, "conversation_id": conversation_id, "before_id": next_id,
         }) if next_id is not None else None
         return ChatMessagePageOut(
-            items=[_message_out(message) for message in messages],
+            items=[_message_out(message, reader_id=actor_id) for message in messages],
             next_cursor=next_cursor,
             last_read_message_id=last_read_id,
             first_unread_message_id=first_unread_id,
