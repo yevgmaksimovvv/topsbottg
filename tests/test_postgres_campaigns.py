@@ -169,7 +169,19 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
         assert statuses == ["sending", "sending"]
 
     async with factory() as session:
-        assert await settle_chat_outbox(session, claim, telegram_message_id=901)
+        assert await settle_chat_outbox(
+            session, claim, error_code="timeout", outcome_uncertain=True,
+        )
+        job = await session.get(ChatMessageOutbox, claim.id)
+        retry_at = job.retry_at
+        await session.commit()
+    async with factory() as session:
+        [retry] = await claim_chat_outbox(session, now=retry_at)
+        assert retry.id == claim.id
+        assert retry.attempts == 2
+        await session.commit()
+    async with factory() as session:
+        assert await settle_chat_outbox(session, retry, telegram_message_id=901)
         await session.commit()
     async with factory() as session:
         detail = await session.scalar(
@@ -184,7 +196,12 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
     mixed = (await client.get(f"/api/admin/message-campaigns/{cid}", headers=headers)).json()
     assert mixed["status"] == "partially_failed"
     assert mixed["sent_count"] == mixed["failed_count"] == 1
-    assert {r["status"] for r in mixed["recipients"]} == {"sent", "failed"}
+    assert mixed["delivery_outcome_uncertain_count"] == 1
+    assert {
+        r["status"]: r["delivery_outcome_uncertain"] for r in mixed["recipients"]
+    } == {"sent": True, "failed": False}
+    history = (await client.get("/api/admin/message-campaigns", headers=headers)).json()
+    assert history["items"][0]["delivery_outcome_uncertain_count"] == 1
 
     # Two simultaneous retry requests must never create two jobs.
     retried = await asyncio.wait_for(asyncio.gather(

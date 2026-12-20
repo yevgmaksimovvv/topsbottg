@@ -98,6 +98,11 @@ async def test_postgres_legacy_payout_survives_upgrade_to_head():
                 VALUES (2, 1, 2, 'failed', 'SYNTHETIC_OLD_ERROR', CURRENT_TIMESTAMP)
             """))
 
+            await connection.execute(text("""
+                INSERT INTO audit_log (actor_telegram_id, action, entity_type, entity_id)
+                VALUES (123, 'retry_failed_recipient', 'payout_recipient', '1')
+            """))
+
         await db_engine.dispose()
         db_engine = None
         upgrade("head")
@@ -202,6 +207,7 @@ async def verify_legacy_delivery_sql(connection):
     assert existing.failure_code is None
     assert existing.retry_not_before is None
     assert existing.failure_reason == "SYNTHETIC_OLD_ERROR"
+    assert await connection.scalar(text("SELECT delivery_retry_count FROM payout_recipients WHERE id = 1")) == 1
 
     old_worker = (await connection.execute(text("""
         UPDATE payout_recipients
@@ -245,3 +251,4 @@ async def verify_legacy_delivery_sql(connection):
         WHERE id = 1
     """))
     assert await old_api_retry() == ("pending", None, None, None, None)
+    assert await connection.scalar(text("SELECT delivery_retry_count FROM payout_recipients WHERE id = 1")) == 2

@@ -1,4 +1,4 @@
-﻿import { state, canUseApi, $, payoutSendMode, payoutSendRecipientCount } from "./store.js";
+﻿import { state, canUseApi, $, payoutSendMode, payoutSendRecipientCount, pendingPayoutSend } from "./store.js";
 import { escapeHtml, plural } from "./utils.js";
 import { renderActionState } from "./render-common.js";
 function userGroupLabel(user) {
@@ -31,6 +31,14 @@ function renderStudyGroupFilter() {
   }
   dropdown.value = state.usersStudyGroupId;
   dropdown.disabled = !canUseApi();
+  const disclosure = $("selected-study-group");
+  const groupName = $("selected-study-group-name");
+  const selected = dropdown.value ? dropdown.selectedOptions[0]?.textContent : "";
+  if (selected !== groupName.textContent) {
+    disclosure.open = false;
+    groupName.textContent = selected || "";
+  }
+  disclosure.classList.toggle("hidden", !selected || dropdown.disabled);
   const status = $("study-groups-state");
   if (status) status.textContent = state.studyGroupsLoadError || "";
 }
@@ -38,8 +46,10 @@ export function renderUsersInto() {
   const root = $("users-list");
   if (!root) return;
   const payout = state.selectedPayoutDetail?.payout;
+  $("users-open-history")?.classList.toggle("hidden", Boolean(state.selectedPayoutId));
   const mode = payoutSendMode();
-  const locked = !mode || state.loading.sendPayout;
+  const intent = pendingPayoutSend();
+  const locked = !mode || state.loading.sendPayout || Boolean(intent);
   const draft = payout?.status === "draft";
   const members = new Map(state.recipients.map((recipient) => [Number(recipient.user_id), recipient.status]));
   const note = $("users-lock-note");
@@ -104,11 +114,14 @@ export function renderUsersInto() {
   root.dataset.selectedUsers = [...state.selectedUsers].sort((a, b) => a - b).join(",");
   const count = $("selected-count");
   if (count) {
-    const total = payoutSendRecipientCount(draft ? "initial" : mode);
+    const total = intent?.count ?? payoutSendRecipientCount(draft ? "initial" : mode);
     count.textContent = `${total} ${plural(total, "получатель", "получателя", "получателей")}`;
   }
   const clear = document.querySelector('[data-action="clear-selection"]');
-  if (clear) clear.disabled = !state.selectedUsers.size;
+  if (clear) {
+    clear.disabled = Boolean(intent) || !state.selectedUsers.size;
+    clear.classList.toggle("hidden", Boolean(intent));
+  }
   renderActionState();
   document
     .querySelector('[data-action="load-more-users"]')

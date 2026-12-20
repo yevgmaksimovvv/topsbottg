@@ -4,6 +4,9 @@ import { formatPayoutPeriodLabel, plural } from "./utils.js";
 
 export { formatPayoutPeriodLabel } from "./utils.js";
 
+export const PAYMENT_MARK_UNCONFIRMED =
+  "Сервер не подтвердил отметку оплаты. Сверьте статус получателя и уже выполненный перевод. Не переводите повторно.";
+
 export const state = {
   isTelegramEnvironment: Boolean(window.Telegram?.WebApp),
   initData: "",
@@ -25,6 +28,7 @@ export const state = {
   selectionGenerationByPayout: new Map(),
   payoutSelectionRevision: 0,
   pendingPayoutPreview: null,
+  pendingPayoutSends: new Map(),
   selectedPayoutId: null,
   selectedPayoutDetail: null,
   composer: {
@@ -33,6 +37,8 @@ export const state = {
     messageBefore: "",
     messageAfter: "",
   },
+  payoutCreateIntent: null,
+  payoutCreateCompleted: false,
   usersLimit: USERS_LIMIT,
   usersOffset: 0,
   usersHasMore: false,
@@ -44,6 +50,7 @@ export const state = {
   recipientFilter: "all",
   expandedRecipients: new Set(),
   recipientOperationError: {},
+  unconfirmedPaymentMarks: new Set(),
   recipientRefreshRequired: {},
   recipientSnapshotChecks: new Map(),
   lastCopiedRecipientSnapshot: null,
@@ -54,11 +61,13 @@ export const state = {
     createPayout: false,
     sendPayout: false,
     markPaid: false,
+    retryRecipient: false,
     copyRecipientPhone: false,
   },
   loadingRecipientId: null,
   error: null,
   notification: null,
+  deferredPayoutNotices: new Map(),
   usersRequestId: 0,
   payoutRequestId: 0,
   payoutsRequestId: 0,
@@ -96,6 +105,8 @@ export function refreshTelegramAuthState() {
   if (state.initData !== initData) {
     state.lastCopiedRecipientSnapshot = null;
     state.recipientSnapshotChecks.clear();
+    state.pendingPayoutSends.clear();
+    state.unconfirmedPaymentMarks.clear();
   }
   state.initData = initData;
   state.authStatus = !webApp
@@ -124,6 +135,10 @@ export function payoutSendRecipientCount(mode) {
     else ids.delete(id);
   }
   return ids.size;
+}
+
+export function pendingPayoutSend() {
+  return state.pendingPayoutSends.get(Number(state.selectedPayoutId));
 }
 
 export function canSendPayout() {
@@ -179,10 +194,10 @@ export function clearNotification() {
   }
 }
 
-export function setToast(message, kind = "info") {
+export function setToast(message, kind = "info", { dismissOnView, payoutId } = {}) {
   clearNotificationTimer();
   const text = String(message || "").trim();
-  state.notification = text ? { kind, message: text } : null;
+  state.notification = text ? { kind, message: text, dismissOnView, payoutId } : null;
   if (text) {
     state.toastTimer = window.setTimeout(
       clearNotification,
