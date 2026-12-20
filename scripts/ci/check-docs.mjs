@@ -107,7 +107,8 @@ function headingSlug(heading) {
 }
 
 const quotePrefix = /^ {0,3}> ?/u;
-const itemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?! )/u;
+// Five or more spaces leave an indented code block after the one-space list padding.
+const itemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| )/u;
 const thematicBreak = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 
 function openContainers(source, containers) {

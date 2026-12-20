@@ -240,3 +240,19 @@ test("indentation deeper than a list item still starts indented code", () => {
     "README.md:15: missing repository path 'root-prose.md'",
   ]);
 });
+
+test("list padding of one to four spaces starts prose and five or more starts indented code", () => {
+  for (const prefix of ["-", "> -", "10."]) {
+    const lines = [
+      ...[1, 2, 3, 4, 5, 6].map((spaces) =>
+        `${prefix}${" ".repeat(spaces)}[link](padding-${spaces}.md)`),
+      "",
+      "[real](after-list.md)",
+    ];
+    assert.deepEqual(check({ "README.md": lines.join("\n") }), [
+      ...[1, 2, 3, 4].map((spaces) =>
+        `README.md:${spaces}: missing repository path 'padding-${spaces}.md'`),
+      "README.md:8: missing repository path 'after-list.md'",
+    ], prefix);
+  }
+});
