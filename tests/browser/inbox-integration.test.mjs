@@ -2959,7 +2959,6 @@ test("attachment retry replays the exact lost upload, then uses a new key after 
     });
     await composer.fill("Новый черновик");
     await page.locator('[data-inbox-reply="201"]').click();
-    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
     await page.locator(`[data-inbox-retry="pending-${firstKey}"]`).click();
     await page.locator('[data-inbox-message="300"]').waitFor();
     const uploads = () => db.requests.filter((r) => r.path.endsWith("/attachments") && r.method === "POST");
@@ -3345,5 +3344,172 @@ test("replaying one send preserves another pending error until SSE confirms its 
     await page.locator('[data-inbox-message="301"]').getByText("Отправлено").waitFor();
     assert.equal(await feedback.textContent(), "");
     assert.equal(await composer.inputValue(), "Другой черновик");
+  });
+});
+
+test("matching history settles a lost POST as queued and keeps its attachment for a later failed delivery", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-reply="202"]').click();
+    const composer = page.locator("#inbox-text");
+    const file = page.locator("#inbox-file");
+    const original = { name: "original.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\noriginal") };
+    db.failUpload = true;
+    await file.setInputFiles(original);
+    await composer.fill("Исходная подпись");
+    await page.locator("#inbox-send").click();
+    const status = page.locator("#inbox-compose-status");
+    await status.getByText(/Результат запроса неизвестен/).waitFor();
+    await file.setInputFiles({ name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("independent") });
+    await composer.fill("Независимый черновик");
+    await page.locator('[data-inbox-reply="201"]').click();
+    const [key, first] = [...db.uploadByKey.entries()][0];
+    const accepted = page.locator('[data-inbox-message="300"]');
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await accepted.getByText("В очереди").waitFor();
+    assert.equal(await status.textContent(), "");
+    assert.equal(await page.locator(`[data-inbox-retry="pending-${key}"]`).count(), 0);
+    assert.equal(db.uploadByKey.size, 1);
+
+    first.message.delivery_status = "failed";
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await accepted.locator("[data-inbox-retry]").click();
+    await page.locator('[data-inbox-message="301"]').getByText("В очереди").waitFor();
+    const [newKey, second] = [...db.uploadByKey.entries()][1];
+    assert.notEqual(newKey, key);
+    assert.equal(second.reply, "202");
+    assert.equal(second.filename, "original.pdf");
+    assert.ok(second.raw.includes("%PDF-1.7\noriginal"));
+    assert.equal(await composer.inputValue(), "Независимый черновик");
+    assert.equal(await file.evaluate((node) => node.files[0]?.name), "draft.txt");
+    assert.match(await page.locator("#inbox-reply").textContent(), /Входящее 201/);
+  });
+});
+
+test("matching sending snapshot wins over a later POST error without claiming delivery", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123, 320);
+    const held = Promise.withResolvers();
+    const posted = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const { text } = request.postDataJSON();
+      const own_request_key = request.headers()["idempotency-key"];
+      db.messages.push({
+        ...incoming(300), text, direction: "outgoing", author_admin_telegram_id: 123,
+        telegram_message_id: null, delivery_status: "sending", own_request_key,
+      });
+      posted.resolve(own_request_key);
+      await held.promise;
+      return route.abort("failed");
+    });
+    try {
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      const composer = page.locator("#inbox-text");
+      await composer.fill("Исходный текст");
+      await page.locator("#inbox-send").click();
+      const key = await posted.promise;
+      await composer.fill("Новый черновик");
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      const row = page.locator('[data-inbox-message="300"]');
+      await row.getByText("Отправляется").waitFor();
+      held.resolve();
+      await page.waitForFunction(() => !document.querySelector("#inbox-send").disabled);
+      assert.equal(await row.getByText("Отправлено", { exact: true }).count(), 0);
+      assert.equal(await page.locator("#inbox-compose-status").textContent(), "");
+      assert.equal(await page.locator(`[data-inbox-message="pending-${key}"]`).count(), 0);
+      assert.equal(await composer.inputValue(), "Новый черновик");
+    } finally { held.resolve(); }
+  });
+});
+
+test("keyboard retry of an older row keeps pending and accepted focus visible without reading through a gap", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(203), direction: "outgoing", text: "Синтетический ответ из начала истории",
+      telegram_message_id: null, delivery_status: "failed", delivery_outcome_uncertain: true,
+      reply_to_message_id: 202,
+    }, ...Array.from({ length: 34 }, (_, index) => incoming(204 + index)));
+    const { page } = await createPage(123, 320);
+    await page.setViewportSize({ width: 320, height: 480 });
+    await page.evaluate(() => {
+      window.Telegram.WebApp.viewportHeight = innerHeight;
+      for (const callback of window.Telegram.WebApp.__callbacks.viewportChanged || []) callback();
+    });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="237"]').waitFor();
+    const retry = page.locator('[data-inbox-retry="203"]');
+    await retry.scrollIntoViewIfNeeded();
+    await retry.press("Enter");
+    const holding = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      started.resolve();
+      await holding.promise;
+      return route.fallback();
+    });
+    const checkFocus = (row) => row.evaluate((node) => {
+      const view = document.querySelector("#inbox-history").getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return document.activeElement === node && box.top >= view.top + 4 && box.bottom <= view.bottom - 4;
+    });
+    try {
+      const confirmation = page.getByRole("dialog", { name: "Повторная отправка" });
+      await confirmation.getByRole("button", { name: "Отправить заново" }).press("Enter");
+      await started.promise;
+      if (process.env.BROWSER_EVIDENCE_DIR) {
+        await mkdir(screenshots, { recursive: true });
+        await page.screenshot({ path: resolve(screenshots, "older-retry-pending-320x480.png") });
+      }
+      assert.equal(await checkFocus(page.locator('[data-inbox-message^="pending-"]')), true);
+      holding.resolve();
+      const accepted = page.locator('[data-inbox-message="300"]');
+      await accepted.waitFor();
+      if (process.env.BROWSER_EVIDENCE_DIR) {
+        await page.screenshot({ path: resolve(screenshots, "older-retry-accepted-320x480.png") });
+      }
+      assert.equal(await checkFocus(accepted), true);
+      assert.ok((db.seen.get(123).get(11) ?? 0) < 225);
+    } finally { holding.resolve(); }
+  });
+});
+
+test("history needs the same author, conversation and key before it reconciles a lost send", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    db.failSend = true;
+    await page.locator("#inbox-text").fill("Текст с потерянным ответом");
+    await page.locator("#inbox-send").click();
+    const status = page.locator("#inbox-compose-status");
+    await status.getByText(/Результат запроса неизвестен/).waitFor();
+    const [key, row] = [...db.sendByKey.entries()][0];
+    const historyPath = /\/api\/admin\/conversations\/11\/messages\?/;
+    const rejectedRows = [
+      { ...row, id: 401, conversation_id: 12, text: "Другой диалог" },
+      { ...row, id: 402, author_admin_telegram_id: 555, text: "Другой автор" },
+      { ...row, id: 403, own_request_key: "different-key", text: "Другой ключ" },
+    ];
+    await page.route(historyPath, (route) => route.fulfill({ json: {
+      items: [incoming(201), incoming(202), ...rejectedRows],
+      last_read_message_id: 202, first_unread_message_id: null, next_cursor: null,
+    } }));
+    const refresh = () => page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await refresh();
+    await page.locator('[data-inbox-message="403"]').waitFor();
+    assert.equal(await page.locator(`[data-inbox-retry="pending-${key}"]`).count(), 1);
+    assert.match(await status.textContent(), /Результат запроса неизвестен/);
+    await page.unroute(historyPath);
+    await refresh();
+    await page.locator('[data-inbox-message="300"]').getByText("В очереди").waitFor();
+    assert.equal(await page.locator(`[data-inbox-retry="pending-${key}"]`).count(), 0);
+    assert.equal(await status.textContent(), "");
   });
 });

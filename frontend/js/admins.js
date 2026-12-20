@@ -355,11 +355,14 @@ export function bindAdminControls() {
 
 export async function initAdminControls() {
   if (!canUseApi()) return;
+  let actorId = null;
   try {
     const me = await api("/admin/me");
+    actorId = me.telegram_user_id;
     state.adminRole = me.role === "owner" ? "owner" : "admin";
   } catch {
     state.adminRole = null;
   }
   $("admins-open")?.classList.toggle("hidden", state.adminRole !== "owner");
+  return actorId;
 }

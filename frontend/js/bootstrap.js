@@ -625,8 +625,8 @@ export async function bootstrap() {
   window.addEventListener("beforeunload", stopAdminEvents);
   if (!canUseApi()) return;
   void startAdminEvents();
-  const authTask = initAdminControls().then(() => {
-    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api));
+  const authTask = initAdminControls().then((actorId) => {
+    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api), { actorId });
   });
   await Promise.allSettled([
     authTask, loadStudyGroups(), loadUsers({ reset: true }), loadPayouts(),

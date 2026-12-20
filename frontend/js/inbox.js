@@ -9,6 +9,7 @@ import {
 
 const inbox = {
   client: null,
+  actorId: null,
   conversations: [],
   nextCursor: null,
   listRequest: 0,
@@ -904,8 +905,19 @@ function reconcileHistory(list, markup, focusFrom, retryFocus) {
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
   if (transferFocus) focusTo.focus({ preventScroll: true });
+  return transferFocus && retryFocus?.from === active ? focusTo : null;
 }
 
+function revealHistoryFocus(history, target) {
+  if (target === history) return;
+  const view = history.getBoundingClientRect();
+  const row = target.getBoundingClientRect();
+  const style = getComputedStyle(history);
+  const top = view.top + (parseFloat(style.scrollPaddingTop) || 0);
+  const bottom = view.bottom - (parseFloat(style.scrollPaddingBottom) || 0);
+  if (row.top < top || row.height > bottom - top) history.scrollTop += row.top - top;
+  else if (row.bottom > bottom) history.scrollTop += row.bottom - bottom;
+}
 
 function pendingInHistory() {
   return [...inbox.pendingSends.values()].filter((row) => row.conversation_id === inbox.current?.id);
@@ -927,9 +939,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = 
     }
   }
   const multipleAuthors = inbox.authorLabels.size > 1;
-  const pending = pendingInHistory();
-  const pendingKeys = new Set(pending.map((row) => row._sendRequest.idempotency_key));
-  const rows = [...inbox.messages.filter((row) => !pendingKeys.has(row.own_request_key)), ...pending];
+  const rows = [...inbox.messages, ...pendingInHistory()];
   const markup = rows.map((message, index) => {
     const outgoing = message.direction === "outgoing";
     const delivery = outgoing && message.delivery_status ? message.delivery_status : null;
@@ -983,7 +993,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = 
         '>' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
       '</span></article>';
   }).join("");
-  reconcileHistory(list, markup, focusFrom, retryFocus);
+  const focusedRetry = reconcileHistory(list, markup, focusFrom, retryFocus);
   el("inbox-send").disabled = inbox.sending.has(inbox.current?.id);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
   if (el("inbox-older")) el("inbox-older").disabled = inbox.historyLoading;
@@ -991,6 +1001,10 @@ function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = 
     ? "Загружаем сообщения…" : inbox.historyError || (rows.length ? "" : "Сообщений пока нет."));
   renderReply();
   syncMedia();
+  if (focusedRetry) {
+    revealHistoryFocus(scroll, focusedRetry);
+    return true;
+  }
   if (preserveScroll) scroll.scrollTop = oldTop + scroll.scrollHeight - oldHeight;
   else if (atBottom || !oldHeight) scroll.scrollTop = scroll.scrollHeight;
   else scroll.scrollTop = oldTop;
@@ -1026,9 +1040,14 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     let retryFocus = null;
     for (const row of page) {
       if (row.delivery_status === "sent") inbox.sentFiles.delete(row.id);
-      if (row.delivery_status !== "failed" && row.delivery_status !== "sent") continue;
+      // History exposes own_request_key only when the authenticated reader owns the request.
+      if (row.direction !== "outgoing" || row.author_admin_telegram_id == null ||
+          (inbox.actorId != null && row.author_admin_telegram_id !== inbox.actorId) ||
+          !Object.hasOwn(statusText, row.delivery_status)) continue;
       const attempt = inbox.pendingSends.get(row.own_request_key);
-      if (attempt?.delivery_status === "failed") retryFocus = acceptPending(attempt, row) ?? retryFocus;
+      if (attempt?.conversation_id === conversationId && row.conversation_id === conversationId) {
+        retryFocus = acceptPending(attempt, row) ?? retryFocus;
+      }
     }
     if (refresh && !continuous) inbox.seenIncoming.clear();
     if (!older) inbox.historyNewestId = page.at(-1)?.id ?? null;
@@ -1046,10 +1065,11 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     for (const seenId of inbox.seenIncoming) {
       if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
     }
-    renderHistory({ retryFocus });
-    if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
-    else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
-    else list.scrollTop = oldTop;
+    if (!renderHistory({ retryFocus })) {
+      if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
+      else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
+      else list.scrollTop = oldTop;
+    }
   } catch (error) {
     if (generation === inbox.historyRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.historyError = error?.message || "Не удалось загрузить сообщения.";
@@ -1282,6 +1302,10 @@ async function deliverPending(pending, { draftEdit = null, retry = false, retryF
   try {
     const { message } = request.file ? await client.upload(id, request) : await client.send(id, request);
     if (client !== inbox.client) return;
+    if (pending._accepted) {
+      if (isCurrent() && draftEdit != null) clearSubmittedFile(pending, draftEdit);
+      return;
+    }
     if (isCurrent()) {
       // An SSE snapshot may already have a newer delivery status than the POST.
       const snapshot = inbox.messages.find((row) => row.id === message.id);
@@ -1294,14 +1318,10 @@ async function deliverPending(pending, { draftEdit = null, retry = false, retryF
     }
     accepted = true;
   } catch (error) {
-    if (client !== inbox.client || handleRequestError(error)) return;
+    if (client !== inbox.client || handleRequestError(error) || pending._accepted) return;
     pending.delivery_status = "failed";
     pending._replyUnavailable = error?.status === 404 && request.reply_to_message_id != null;
-    const snapshot = isCurrent() && inbox.messages.find((row) => row.own_request_key === request.idempotency_key);
-    if (snapshot && ["sent", "failed"].includes(snapshot.delivery_status)) {
-      retryFocus = acceptPending(pending, snapshot);
-      accepted = true;
-    } else if (isCurrent()) {
+    if (isCurrent()) {
       const message = pending._replyUnavailable
         ? "Исходная цитата недоступна. Выберите действие у сообщения."
         : error?.status && error.status < 500 ? error.message
@@ -1565,7 +1585,7 @@ function cleanup() {
   clearMedia();
 }
 
-export function configureInboxClient(client) {
+export function configureInboxClient(client, { actorId = null } = {}) {
   if (client !== null && (!client || ["summary", "conversations", "users", "open", "messages", "send", "upload", "download", "read"].some((method) => typeof client[method] !== "function")))
     throw new TypeError("Inbox client does not implement contract #24");
   if (isOpen()) closeInbox();
@@ -1574,6 +1594,7 @@ export function configureInboxClient(client) {
   inbox.replacedRetries.clear();
   inbox.sentFiles.clear();
   inbox.client = client;
+  inbox.actorId = client ? actorId : null;
   inbox.unread = 0;
   if (!client) {
     leaveCampaignScreens();
