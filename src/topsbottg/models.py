@@ -239,6 +239,9 @@ class ChatMessageOutbox(Base, TimestampMixin):
     )
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="queued", server_default="queued")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    outcome_uncertain: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(48), nullable=True)
