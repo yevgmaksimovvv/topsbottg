@@ -6,7 +6,7 @@ import json
 import logging
 import secrets
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -56,6 +56,8 @@ from topsbottg.models import (
     StudyGroup,
     User,
 )
+from topsbottg.payout_notice import MAX_TELEGRAM_MESSAGE_LENGTH, PayoutNoticeTooLong, build_payout_notice
+from topsbottg.payout_notice import profile_confirmation_token as profile_confirmation_token
 from topsbottg.schemas import PayoutLifecycleConfirmation, PayoutSendPreviewOut, PayoutSendPreviewRecipientOut
 from topsbottg.study_groups import normalize_study_group_code
 
@@ -1075,6 +1077,37 @@ async def preview_payout_send(
     return PayoutSendPreviewOut(recipient_count=len(recipients), recipients=recipients)
 
 
+class PayoutNoticesTooLong(ValueError):
+    def __init__(self, recipient_count: int) -> None:
+        super().__init__(
+            f"Итоговое уведомление превышает {MAX_TELEGRAM_MESSAGE_LENGTH} символов. "
+            f"Проблемных получателей — {recipient_count}."
+        )
+
+
+async def _validate_payout_notices(session: AsyncSession, payout: Payout, user_ids: Iterable[int]) -> None:
+    try:
+        message = render_message_template(payout)
+    except (AttributeError, IndexError, KeyError, ValueError):
+        # Keep the existing worker handling for malformed legacy templates.
+        return
+
+    invalid_count = 0
+    for batch in batched(user_ids, 500):
+        profiles = {
+            profile.user_id: profile
+            for profile in await session.scalars(select(PaymentProfile).where(PaymentProfile.user_id.in_(batch)))
+            if _has_payment_details(profile)
+        }
+        for user_id in batch:
+            try:
+                build_payout_notice(message, None, profiles.get(user_id))
+            except PayoutNoticeTooLong:
+                invalid_count += 1
+    if invalid_count:
+        raise PayoutNoticesTooLong(invalid_count)
+
+
 async def send_selected_payout(
     session: AsyncSession,
     payout_id: int,
@@ -1107,6 +1140,7 @@ async def send_selected_payout(
         raise PayoutRecipientSetConflict("payout_recipients_unregistered", preview)
     if locked_ids != confirmed:
         raise PayoutRecipientSetConflict("payout_recipient_set_changed", preview)
+    await _validate_payout_notices(session, payout, confirmed)
     new_ids = [recipient.user_id for recipient in preview.recipients if not recipient.saved]
     if new_ids:
         await add_recipients(session, payout, new_ids)
@@ -1154,6 +1188,7 @@ async def send_additional_payout(
             ))
             if len(registered_ids) != len(batch):
                 raise InvalidAdditionalRecipients("Users must exist and be registered")
+        await _validate_payout_notices(session, payout, added)
         session.add_all(
             PayoutRecipient(payout_id=payout_id, user_id=user_id, status=RecipientStatus.pending.value)
             for user_id in added
@@ -1750,12 +1785,6 @@ class ProfileConfirmation:
     status: ProfileConfirmationStatus
     payout: Payout | None = None
     profile: PaymentProfile | None = None
-
-
-def profile_confirmation_token(recipient_id: int, profile: PaymentProfile) -> str:
-    # The revision is random and remains server-side. The token binds it to this user and recipient.
-    message = f"confirm_profile:{profile.user_id}:{recipient_id}".encode()
-    return hmac.digest(bytes.fromhex(profile.details_revision), message, "sha256")[:16].hex()
 
 
 async def confirm_saved_profile(
