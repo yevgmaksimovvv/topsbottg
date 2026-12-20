@@ -1,8 +1,7 @@
-import hmac
-
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from topsbottg.models import PaymentProfile
+from topsbottg.payment_profiles import profile_confirmation_token as profile_confirmation_token
 
 CONFIRM_PROFILE_PREFIX = "verify_profile:"
 MAX_TELEGRAM_MESSAGE_LENGTH = 4096
@@ -11,12 +10,6 @@ MAX_TELEGRAM_MESSAGE_LENGTH = 4096
 class PayoutNoticeTooLong(ValueError):
     def __init__(self) -> None:
         super().__init__(f"Telegram message exceeds the {MAX_TELEGRAM_MESSAGE_LENGTH}-character limit.")
-
-
-def profile_confirmation_token(recipient_id: int, profile: PaymentProfile) -> str:
-    # The revision is random and remains server-side. The token binds it to this user and recipient.
-    message = f"confirm_profile:{profile.user_id}:{recipient_id}".encode()
-    return hmac.digest(bytes.fromhex(profile.details_revision), message, "sha256")[:16].hex()
 
 
 def build_payout_notice(
