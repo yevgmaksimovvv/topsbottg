@@ -919,6 +919,8 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
   const markup = inbox.messages.map((message, index) => {
     const outgoing = message.direction === "outgoing";
     const delivery = outgoing && message.delivery_status ? message.delivery_status : null;
+    const retryWarningId = delivery === "failed" && message.delivery_outcome_uncertain
+      ? "inbox-retry-warning-" + text(message.id) : null;
     const body = message.text || message.caption || "";
     const isUnread = unreadStart === message.id;
     const authorId = message.author_admin_telegram_id;
@@ -952,6 +954,12 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       (delivery ? '<span class="inbox-delivery' + (["failed", "unconfirmed"].includes(delivery) ? ' inbox-failed' : "") +
         '">' + text(statusText[delivery] || delivery) + '</span>' : "") +
       '</span>' +
+      (outgoing && message.delivery_outcome_uncertain
+        ? '<span class="inbox-delivery-warning"' +
+          (retryWarningId ? ' id="' + retryWarningId + '"' : "") + ">" +
+          (retryWarningId ? "Сообщение могло дойти. Повтор может создать дубль."
+            : delivery === "sent" ? "Возможен дубль: исход одной из попыток неизвестен."
+              : "Исход одной из попыток неизвестен. Возможна доставка.") + "</span>" : "") +
       (delivery === "unconfirmed"
         ? '<button type="button" class="button button-quiet inbox-check-send" data-inbox-retry="' +
           text(message.id) + '">Сверить и повторить</button>'
@@ -960,7 +968,8 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
             '<button type="button" data-inbox-reply="' + text(message.id) +
             '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +
             (delivery === "failed" ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
-              text(message.id) + '">Отправить заново</button>' : "") + '</span>') +
+              text(message.id) + '"' + (retryWarningId ? ' aria-describedby="' + retryWarningId + '"' : "") +
+              '>Отправить заново</button>' : "") + '</span>') +
       '</article>';
   }).join("");
   reconcileHistory(list, markup, focusFrom);

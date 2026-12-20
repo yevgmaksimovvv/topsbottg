@@ -69,6 +69,16 @@ const RETRY_DELIVERY_ERRORS = new Map([
   ["Исход отправки неизвестен. Проверьте Telegram.", "Исход отправки неизвестен. Проверьте Telegram."],
 ]);
 
+function payoutNoticeLengthMessage(detail) {
+  if (typeof detail !== "string") return null;
+  const match = /^Итоговое уведомление превышает 4096 символов\. Проблемных получателей — ([1-9][0-9]*)\.$/.exec(detail);
+  // A JavaScript end anchor can also match immediately before a final line break.
+  if (!match || match[0] !== detail) return null;
+  const count = Number(match[1]);
+  if (!Number.isSafeInteger(count)) return null;
+  return `Итоговое уведомление превышает 4096 символов. Проблемных получателей — ${count}.`;
+}
+
 export function isUnconfirmedWrite(error) {
   return !error.status || error.status === 408 || error.status >= 500;
 }
@@ -154,15 +164,18 @@ async function api(path, options = {}) {
       const { status } = response;
       const conversationList = method === "GET" && path.split("?")[0] === "/admin/conversations";
       const retryDelivery = method === "POST" && /^\/admin\/payouts\/\d+\/recipients\/\d+\/retry-delivery$/.test(path);
+      const sendEndpoint = /^\/admin\/payouts\/\d+\/(send-selected|send-additional)$/.exec(path);
+      const sendLengthCheck = status === 400 && method === "POST" && sendEndpoint?.[0] === path;
       const validationDetail = (status === 422 && (path === "/admin/payouts" || conversationList)) ||
-        (status === 400 && retryDelivery);
+        (status === 400 && retryDelivery) || sendLengthCheck;
       const detail = ([409, 410].includes(status) || validationDetail) && isJsonResponse(response)
         ? (await response.json().catch(() => null))?.detail
         : null;
       const code = [409, 410].includes(status)
         ? typeof detail === "string" ? detail : detail?.code ?? null : null;
       const retryMessage = retryDelivery && [400, 409].includes(status) ? RETRY_DELIVERY_ERRORS.get(detail) : null;
-      const error = new Error(retryMessage || requestErrorMessage(path, method, status, code));
+      const noticeLengthMessage = sendLengthCheck && payoutNoticeLengthMessage(detail);
+      const error = new Error(retryMessage || noticeLengthMessage || requestErrorMessage(path, method, status, code));
       error.status = status;
       error.invalidCursor = conversationList && status === 422 && detail === "invalid cursor";
       error.conflictType = code;
