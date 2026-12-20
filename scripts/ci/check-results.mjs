@@ -3,7 +3,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const suites = ["lint", "python", "postgres", "browser", "migrations", "package"];
+export const suites = ["lint", "python", "postgres", "browser", "migrations", "package", "docs"];
 
 export function verifyResults(changeDetection, required, results, deployment) {
   const problems = [];

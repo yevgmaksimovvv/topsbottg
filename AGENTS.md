@@ -4,11 +4,11 @@ TOPSBOT помогает администраторам организовать
 
 ## Репозиторий
 
-- src/topsbottg/ — Python 3.12, aiogram 3, FastAPI, SQLAlchemy async, worker.
-- migrations/versions/ — Alembic для PostgreSQL 16.
-- frontend/ — Telegram Mini App на HTML/CSS/JavaScript без фреймворка.
-- tests/ — pytest, PostgreSQL, node:test, Playwright/Chromium.
-- scripts/, nginx/, docker-compose.yml — эксплуатация; docs/ci.md — правила CI/CD.
+- [src/topsbottg/](src/topsbottg/) — Python 3.12, aiogram 3, FastAPI, SQLAlchemy async, worker.
+- [migrations/versions/](migrations/versions/) — Alembic для PostgreSQL 16.
+- [frontend/](frontend/) — Telegram Mini App на HTML/CSS/JavaScript без фреймворка.
+- [tests/](tests/) — pytest, PostgreSQL, node:test, Playwright/Chromium.
+- [scripts/](scripts/), [nginx/](nginx/), [docker-compose.yml](docker-compose.yml) — эксплуатация; [docs/ci.md](docs/ci.md) — правила CI/CD.
 
 ## Работа по задачам
 
@@ -46,20 +46,9 @@ TOPSBOT помогает администраторам организовать
 
 ## Проверки
 
-Сверяй набор с [таблицей проверок](docs/ci.md) и [фильтрами путей](.github/ci-paths.yml). Обязательные проверки должны пройти на проверенном SHA. Подбирай команды по затронутой области.
+Подбирай [команды локальных проверок](docs/ci.md#запуск-проверок-локально) по затронутой области. Сверяй набор с [таблицей CI](docs/ci.md#какие-задачи-запускаются) и [фильтрами путей](.github/ci-paths.yml). Обязательные проверки должны пройти на проверенном SHA.
 
-```bash
-uv sync --locked --extra dev
-uv run --locked ruff check .
-uv run --locked python -m pytest -q -m "not postgres"
-node --check frontend/app.js
-node --test tests/js/*.test.mjs
-git diff --check
-```
-
-Проверяй синтаксис всех изменённых JS. Для изменений интерфейса запусти `npm ci`, при необходимости `npx playwright install chromium`, затем `npm run test:browser`. Сравни реальные скриншоты до и после по [правилам Mini App](.agents/skills/topsbot-miniapp/SKILL.md).
-
-Для SQL и транзакций укажи отдельную тестовую базу PostgreSQL 16 в `POSTGRES_TEST_URL` и выполни `uv run --locked python -m pytest -q -m postgres`. Для миграций задай тестовый `DATABASE_URL` и выполни `uv run --locked alembic upgrade head`. Не используй production для тестов. При падении выясни причину, сохрани обязательные проверки.
+При изменениях интерфейса сравни скриншоты до и после по [правилам Mini App](.agents/skills/topsbot-miniapp/SKILL.md). Для SQL, транзакций и миграций используй отдельную тестовую PostgreSQL 16. При падении выясни причину и сохрани обязательные проверки.
 
 ## Коммиты и PR
 

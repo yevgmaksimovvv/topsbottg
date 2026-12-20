@@ -66,8 +66,11 @@ package:
   - 'docker-compose.yml'
   - 'alembic.ini'
   - '!**/*.md'
+docs:
+  - '**/*.md'
+  - 'docs/**'
+  - '.agents/skills/**'
 # Files outside known categories trigger full CI.
-# Agent instructions, skills and most Markdown only need changes and checks.
 unclassified:
   - '**'
   - '!**/*.md'
