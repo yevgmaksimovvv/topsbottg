@@ -83,9 +83,10 @@ export function createInboxApiClient(request) {
     campaignDetail(id, { signal } = {}) {
       return request("/admin/message-campaigns/" + encodeURIComponent(id), { signal });
     },
-    campaignRetry(id) {
+    campaignRetry(id, retry_failed_sha256) {
       return request("/admin/message-campaigns/" + encodeURIComponent(id) + "/retry-failed", {
         method: "POST",
+        body: JSON.stringify({ retry_failed_sha256 }),
       });
     },
     read(conversation_id, last_read_message_id, { signal } = {}) {

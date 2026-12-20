@@ -130,7 +130,8 @@ async def create_outgoing_message(
             updated_at=now,
         )
     )
-    queue_admin_event(session, "chat.changed", {"conversation_id": conversation_id})
+    if source != "campaign":
+        queue_admin_event(session, "chat.changed", {"conversation_id": conversation_id})
     return message, True
 
 

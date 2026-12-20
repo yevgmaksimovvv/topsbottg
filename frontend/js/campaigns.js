@@ -581,12 +581,13 @@ function renderDetail() {
   const selected = campaign.selectedCampaignId;
   setHidden("campaign-detail", selected == null);
   const retryButton = el("campaign-retry-button");
-  const canRetry = Boolean(detail?.failed_count);
+  const canRetry = Boolean(detail?.recipients.some((recipient) => recipient.status === "failed"));
   const warnOnRetry = canRetry && detail.recipients.some(
     (recipient) => recipient.status === "failed" && recipient.delivery_outcome_uncertain,
   );
   retryButton.hidden = !canRetry;
-  retryButton.disabled = campaign.retryOperation != null || campaign.detailFailed;
+  retryButton.disabled = campaign.retryOperation != null || campaign.detailFailed ||
+    !validDigest(detail?.retry_failed_sha256);
   setHidden("campaign-retry-warning", !warnOnRetry);
   setHidden("campaign-detail-refresh", !campaign.detailFailed);
   if (warnOnRetry) retryButton.setAttribute("aria-describedby", "campaign-retry-warning");
@@ -655,7 +656,9 @@ function toggleDetail(id) {
 }
 
 async function retryFailed() {
-  if (!campaign.detail?.failed_count || campaign.detailFailed || campaign.retryOperation) return;
+  const digest = campaign.detail?.retry_failed_sha256;
+  if (!validDigest(digest) || !campaign.detail.recipients.some((row) => row.status === "failed") ||
+      campaign.detailFailed || campaign.retryOperation) return;
   const id = campaign.selectedCampaignId;
   const client = campaign.client;
   const operation = {};
@@ -663,7 +666,7 @@ async function retryFailed() {
   renderDetail();
   message("campaign-detail-status", "Ставим в очередь неуспешные доставки…");
   try {
-    const summary = await client.campaignRetry(id);
+    const summary = await client.campaignRetry(id, digest);
     if (campaign.retryOperation !== operation || campaign.screen !== "history") return;
     const index = campaign.history.findIndex((item) => item.id === id);
     if (index >= 0) campaign.history[index] = summary;
@@ -679,6 +682,16 @@ async function retryFailed() {
     if (campaign.retryOperation !== operation) return;
     if (error?.status === 401 || error?.status === 403) failure(error, "campaign-detail-status");
     else if (campaign.screen === "history" && campaign.selectedCampaignId === id) {
+      if (error?.status === 409) {
+        campaign.detailController?.abort();
+        campaign.detailController = null;
+        campaign.detailRefreshPending = false;
+        await loadDetail(id);
+        if (campaign.retryOperation === operation && campaign.selectedCampaignId === id &&
+            !campaign.detailFailed) message("campaign-detail-status",
+          "Состав неуспешных доставок изменился. Проверьте обновлённый список перед повтором.");
+        return;
+      }
       failure(error, "campaign-detail-status");
       campaign.detailFailed = true;
       renderDetail();

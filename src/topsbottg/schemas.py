@@ -289,7 +289,14 @@ class CampaignRecipientOut(BaseModel):
     delivery_outcome_uncertain: bool
 
 
+class CampaignRetryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    retry_failed_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+
+
 class CampaignDetailOut(CampaignOut):
+    retry_failed_sha256: str
     recipients: list[CampaignRecipientOut]
 
 

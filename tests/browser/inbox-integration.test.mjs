@@ -119,6 +119,10 @@ async function withBackend(run, { release = null, engine = chromium } = {}) {
   const recipientDigest = (recipients) => createHash("sha256").update(JSON.stringify(
     [...new Set(recipients.map((row) => row.user_id))].sort((a, b) => a - b),
   )).digest("hex");
+  const retryDigest = (item) => createHash("sha256").update(JSON.stringify(
+    item.recipients.filter((row) => row.status === "failed").sort((a, b) => a.user_id - b.user_id)
+      .map((row) => [row.user_id, Boolean(row.delivery_outcome_uncertain), row.retry_count]),
+  )).digest("hex");
   const campaignSummary = (item) => {
     const counts = { queued: 0, sending: 0, sent: 0, failed: 0 };
     for (const recipient of item.recipients) counts[recipient.status]++;
@@ -315,11 +319,14 @@ async function withBackend(run, { release = null, engine = chromium } = {}) {
         if (method === "GET" && !campaignMatch[2]) {
           if (db.detailFailureIds.has(item.id))
             return json(route, { detail: "detail temporarily unavailable" }, 503);
-          return json(route, { ...campaignSummary(item), recipients: item.recipients });
+          return json(route, { ...campaignSummary(item), recipients: item.recipients,
+            retry_failed_sha256: retryDigest(item) });
         }
         if (method === "POST" && campaignMatch[2]) {
           if (db.retryWaitCampaignId === item.id)
             await new Promise((done) => { db.releaseRetry = done; });
+          if (JSON.parse(req.postData() || "{}").retry_failed_sha256 !== retryDigest(item))
+            return json(route, { detail: "campaign_retry_set_changed" }, 409);
           for (const recipient of item.recipients) {
             if (recipient.status !== "failed") continue;
             recipient.status = "queued";
@@ -2355,6 +2362,36 @@ for (const [browserName, engine] of [["Chromium", chromium], ["WebKit", webkit]]
     }, { engine });
   });
 }
+
+test("Campaign retry asks for fresh review when another delivery becomes uncertain", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.campaigns.push({
+      id: 1, text: "Расписание", actor: 123, created_at: "2026-11-16T12:31:00Z",
+      recipients: [
+        { user_id: 1, full_name: "Анна Петрова", status: "failed", retry_count: 0 },
+        { user_id: 2, full_name: "Иван Иванов", status: "sent", retry_count: 0 },
+      ],
+    });
+    const [first, second] = db.campaigns[0].recipients;
+    const { page, errors } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-campaign-history").click();
+    await page.locator('[data-campaign-id="1"]').click();
+    const retry = page.getByRole("button", { name: "Повторить неуспешные" });
+    await retry.waitFor();
+    assert.equal(await page.locator("#campaign-retry-warning").isVisible(), false);
+    second.status = "failed";
+    second.delivery_outcome_uncertain = true;
+    await retry.click();
+    await page.getByText("Состав неуспешных доставок изменился.", { exact: false }).waitFor();
+    assert.deepEqual([first.status, second.status], ["failed", "failed"]);
+    await page.locator("#campaign-retry-warning").waitFor();
+    await retry.click();
+    await page.locator('[data-campaign-id="1"]').getByText(/В работе · 2/).waitFor();
+    assert.deepEqual([first.retry_count, second.retry_count], [1, 1]);
+    assert.deepEqual(errors, []);
+  });
+});
 
 test("Late retry of campaign A must not override selected campaign B or expose stale retry", async () => {
   await withBackend(async ({ db, createPage }) => {

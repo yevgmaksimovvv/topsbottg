@@ -39,6 +39,15 @@ class CampaignRecipientSetChanged(Exception):
     """The resolved recipients differ from the confirmed snapshot."""
 
 
+class CampaignRetrySetChanged(Exception):
+    """Retry requires a fresh confirmation of the failed delivery jobs."""
+
+
+def retry_set_sha256(failed: Iterable[tuple[int, bool, int]]) -> str:
+    encoded = json.dumps(sorted(failed), separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def recipient_set_sha256(user_ids: Iterable[int]) -> str:
     encoded = json.dumps(sorted(set(user_ids)), separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -187,6 +196,7 @@ async def create_campaign(
             outbox_id=message.outbox.id,
             status="queued",
         ))
+    queue_admin_event(session, "chat.changed", {})
     await session.flush()
     return campaign, True
 
@@ -272,24 +282,48 @@ async def campaign_detail(session: AsyncSession, campaign: MessageCampaign) -> C
         )
         for row, status, error, uncertain in rows
     ]
-    return CampaignDetailOut(**summary.model_dump(), recipients=recipients)
+    return CampaignDetailOut(
+        **summary.model_dump(), recipients=recipients,
+        retry_failed_sha256=retry_set_sha256(
+            (row.user_id, row.delivery_outcome_uncertain, row.retry_count)
+            for row in recipients if row.status == "failed"
+        ),
+    )
 
 
 async def retry_failed_campaign(
-    session: AsyncSession, campaign: MessageCampaign,
+    session: AsyncSession, campaign: MessageCampaign, confirmed_sha256: str | None = None,
 ) -> int:
     """Requeue failed delivery jobs in place; never create another chat message."""
-    rows = (await session.execute(
-        select(CampaignRecipient, ChatMessageOutbox)
-        .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
-        .where(
-            CampaignRecipient.campaign_id == campaign.id,
-            ChatMessageOutbox.status == "failed",
-        )
-        .order_by(CampaignRecipient.user_id)
+    # Worker writes lock the outbox before touching its recipient mirror.
+    # After waiting for those locks, read the mirror in a fresh statement.
+    jobs = (await session.scalars(
+        select(ChatMessageOutbox)
+        .join(CampaignRecipient, CampaignRecipient.outbox_id == ChatMessageOutbox.id)
+        .where(CampaignRecipient.campaign_id == campaign.id)
+        .execution_options(populate_existing=True)
+        .order_by(ChatMessageOutbox.id)
         .with_for_update(of=ChatMessageOutbox)
     )).all()
-    for recipient, outbox in rows:
+    failed_jobs = {job.id: job for job in jobs if job.status == "failed"}
+    failed = []
+    if failed_jobs:
+        recipients = await session.scalars(
+            select(CampaignRecipient)
+            .where(CampaignRecipient.outbox_id.in_(failed_jobs))
+            .execution_options(populate_existing=True)
+        )
+        failed = [(recipient, failed_jobs[recipient.outbox_id]) for recipient in recipients]
+    if confirmed_sha256 is not None:
+        current_sha256 = retry_set_sha256(
+            (recipient.user_id, outbox.outcome_uncertain, recipient.retry_count)
+            for recipient, outbox in failed
+        )
+        if confirmed_sha256 != current_sha256:
+            raise CampaignRetrySetChanged
+    elif any(outbox.outcome_uncertain for _, outbox in failed):
+        raise CampaignRetrySetChanged
+    for recipient, outbox in failed:
         outbox.status = "queued"
         outbox.attempts = 0
         outbox.error_code = None
@@ -299,9 +333,10 @@ async def retry_failed_campaign(
         recipient.status = "queued"
         recipient.error_code = None
         recipient.retry_count += 1
-        queue_admin_event(session, "chat.changed", {"conversation_id": recipient.conversation_id})
-    await session.flush()
-    return len(rows)
+    if failed:
+        queue_admin_event(session, "chat.changed", {})
+        await session.flush()
+    return len(failed)
 
 
 def encode_campaign_cursor(campaign_id: int) -> str:

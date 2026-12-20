@@ -222,6 +222,7 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
     assert mixed["sent_count"] == mixed["failed_count"] == 1
     assert mixed["delivery_outcome_uncertain_count"] == 1
     recipients = mixed.pop("recipients")
+    retry_snapshot = {"retry_failed_sha256": mixed.pop("retry_failed_sha256")}
     assert [r["user_id"] for r in recipients] == ids[:2]
     assert recipients[0]["full_name"] == "Recipient 1"
     assert recipients[0]["study_group_name"] == "Группа A"
@@ -236,10 +237,10 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
 
     # Two simultaneous retry requests must never create two jobs.
     retried = await asyncio.wait_for(asyncio.gather(
-        client.post(f"{detail_url}/retry-failed", headers=headers),
-        client.post(f"{detail_url}/retry-failed", headers=headers),
+        client.post(f"{detail_url}/retry-failed", headers=headers, json=retry_snapshot),
+        client.post(f"{detail_url}/retry-failed", headers=headers, json=retry_snapshot),
     ), timeout=15)
-    assert [r.status_code for r in retried] == [200, 200]
+    assert sorted(r.status_code for r in retried) == [200, 409]
     async with factory() as session:
         assert await session.scalar(select(func.count(CampaignRecipient.id))) == 2
         assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 2
@@ -751,3 +752,76 @@ async def test_pg_all_registered_campaign_validates_snapshot_and_replays(
     assert (await client.post(create_url, headers=headers, json=no_digest)).status_code == 422
     detail = await client.get(f"{create_url}/{campaign_id}", headers=headers)
     assert [row["user_id"] for row in detail.json()["recipients"]] == expected
+
+
+@pytest.mark.postgres
+async def test_pg_large_campaign_notifies_once_and_retry_rejects_stale_failed_set(
+    postgres_campaign, admin_init_data,
+):
+    client, factory, ids, _, _ = postgres_campaign
+    async with factory() as session:
+        extra = [
+            User(
+                telegram_id=190000 + index, full_name=f"Recipient {index + 21}",
+                registration_completed_at=datetime.now(UTC),
+            )
+            for index in range(110)
+        ]
+        session.add_all(extra)
+        await session.commit()
+        ids.extend(user.id for user in extra)
+    assert len(ids) == 130
+    headers = _headers(admin_init_data, "large-campaign")
+    notifications = []
+    engine = factory.kw["bind"].sync_engine
+
+    def capture_notify(_conn, _cursor, statement, params, _context, _many):
+        if "pg_notify(" in statement:
+            notifications.append(params[-1])
+
+    event.listen(engine, "before_cursor_execute", capture_notify)
+    try:
+        created = await client.post("/api/admin/message-campaigns", headers=headers, json={
+            "scope": "all_registered", "text": "Расписание",
+            "recipient_set_sha256": _digest(ids),
+        })
+        assert created.status_code == 202
+        assert created.json()["recipient_count"] == 130
+        assert notifications == ['["chat.changed",{}]']
+
+        url = f"/api/admin/message-campaigns/{created.json()['id']}"
+        retry_url = url + "/retry-failed"
+        async with factory() as session:
+            jobs = list((await session.scalars(select(ChatMessageOutbox).order_by(ChatMessageOutbox.id))).all())
+            final_job_id = jobs[-1].id
+            for job in jobs[:-1]:
+                job.status = "failed"
+            await session.commit()
+        stale = (await client.get(url, headers=headers)).json()["retry_failed_sha256"]
+
+        async with factory() as session:
+            final_job = await session.get(ChatMessageOutbox, final_job_id)
+            final_job.status = "failed"
+            final_job.outcome_uncertain = True
+            await session.commit()
+        assert (await client.post(retry_url, headers=headers, json={
+            "retry_failed_sha256": stale,
+        })).status_code == 409
+        assert (await client.post(retry_url, headers=headers)).status_code == 409
+        current = (await client.get(url, headers=headers)).json()
+        assert current["failed_count"] == 130
+        assert notifications == ['["chat.changed",{}]']
+
+        confirmation = {"retry_failed_sha256": current["retry_failed_sha256"]}
+        retried = await client.post(retry_url, headers=headers, json=confirmation)
+        assert retried.status_code == 200 and retried.json()["queued_count"] == 130
+        assert notifications == ['["chat.changed",{}]', '["chat.changed",{}]']
+
+        async with factory() as session:
+            final_job = await session.get(ChatMessageOutbox, final_job_id)
+            final_job.status = "failed"
+            await session.commit()
+        assert (await client.post(retry_url, headers=headers, json=confirmation)).status_code == 409
+        assert len(notifications) == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_notify)
