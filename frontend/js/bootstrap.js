@@ -2,7 +2,7 @@ import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-deta
 import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { historyPayoutAction, renderActionState } from "./render-common.js";
+import { bindNotificationPosition, historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -13,6 +13,7 @@ import {
 import {
   canUseApi,
   clearNotification,
+  syncComposerFields,
   additionalSendConfirmLabel,
   canSendPayout,
   isPayoutPreviewLoading,
@@ -31,6 +32,7 @@ import {
   loadStudyGroups,
   loadUsers,
   markPaid,
+  retryRecipient,
   clearPayoutSelection,
   deleteSelectedPayout,
   refreshSelectedPayout,
@@ -40,13 +42,13 @@ import {
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
-import { createPayout, sendPayout } from "./render-payouts.js";
+import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
 import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
-import { renderRecipients } from "./render-recipients.js";
+import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
-import { parsePeriodInput, plural } from "./utils.js";
+import { plural } from "./utils.js";
 
 let goSelectionInFlight = false;
 const periodComposing = new WeakSet();
@@ -71,16 +73,12 @@ function bindPeriodInput(id, stateKey) {
     );
     input.setSelectionRange(nextCaret, nextCaret);
     state.composer[stateKey] = formatted;
-    const error = document.getElementById(`${id}-error`);
-    const validCompleteDate = formatted.length === 5 && Boolean(parsePeriodInput(formatted));
-    error.textContent = formatted.length === 5 && !validCompleteDate ? "\u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0434\u0430\u0442\u0443." : "";
-    if (!event.isComposing && !periodComposing.has(input) && validCompleteDate) input.blur();
-    document.getElementById("protected-period").textContent =
-      `${state.composer.periodStart || "ДД.ММ"} – ${state.composer.periodEnd || "ДД.ММ"}`;
-    const preview = document.getElementById("preview");
-    if (!preview.classList.contains("hidden")) {
-      preview.textContent = `${state.composer.messageBefore}${state.composer.periodStart || "ДД.ММ"} – ${state.composer.periodEnd || "ДД.ММ"}${state.composer.messageAfter}`;
-    }
+    const validation = document.getElementById("payout-validation");
+    const valid = renderPeriodError(input, { required: !validation.classList.contains("hidden") });
+    if (payoutDatesValid()) validation.classList.add("hidden");
+    if (!event.isComposing && !periodComposing.has(input) && valid) input.blur();
+    syncComposerFields();
+    renderPreview();
   });
 }
 
@@ -259,6 +257,9 @@ function bindEvents() {
         case "load-more-payouts":
           await loadPayouts({ loadMore: true });
           return;
+        case "payout-lifecycle":
+          confirmPayoutLifecycle(action);
+          return;
         case "delete-payout": {
           const payout = state.selectedPayoutDetail?.payout;
           const historyAction = historyPayoutAction(payout?.status);
@@ -314,6 +315,7 @@ function bindEvents() {
         case "open-history":
           state.activeMobileView = "payouts";
           renderNavigation();
+          document.querySelector('[data-mobile-view="payouts"]').focus();
           return;
         case "create-payout":
           event.preventDefault();
@@ -489,6 +491,24 @@ function bindEvents() {
         case "check-recipient-snapshot":
           await checkRecipientSnapshot(action.dataset.recipientId);
           return;
+        case "retry-recipient": {
+          const id = Number(action.dataset.recipientId);
+          const recipient = state.recipients.find((item) => Number(item.id) === id);
+          const payout = state.selectedPayoutDetail?.payout;
+          if (!canRetryRecipient(recipient, payout?.status)) return;
+          const payoutId = Number(payout.id);
+          const retryCount = recipient.delivery_retry_count;
+          const selectionRevision = state.payoutSelectionRevision;
+          showConfirmation({
+            title: "Повторить отправку уведомления в Telegram?",
+            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}\nПолучатель: ${recipient.full_name || "Пользователь"} · #${recipient.user_id}`,
+            confirmLabel: "Повторить отправку уведомления",
+            pendingMessage: "Проверяем отправку уведомления…",
+            focusFallback: `[data-expand-recipient="${id}"]`,
+            onConfirm: () => retryRecipient(payoutId, id, retryCount, selectionRevision),
+          });
+          return;
+        }
         case "mark-paid": {
           const recipient = state.recipients.find(
             (item) => Number(item.id) === Number(action.dataset.recipientId),
@@ -593,6 +613,7 @@ export async function bootstrap() {
   bindMessageEditors();
   bindInbox();
   bindEvents();
+  bindNotificationPosition();
   bindAdminControls();
   const selectionBar = document.getElementById("selection-bar");
   const usersScreen = document.querySelector('[data-screen="users"]');

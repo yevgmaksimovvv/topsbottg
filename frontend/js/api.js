@@ -23,7 +23,7 @@ import {
 } from "./render-common.js";
 import { renderUsers } from "./render-users.js";
 import { disableInboxAccess, refreshInboxFromEvent } from "./inbox.js";
-import { renderRecipients } from "./render-recipients.js";
+import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import {
   createPayout as renderCreatePayout,
   sendPayout as renderSendPayout,
@@ -58,6 +58,15 @@ const PAYOUT_CONFLICTS = new Map([
   ["payout_recipient_set_changed", "Состав получателей изменился. Проверьте обновлённый список."],
   ["payout_recipients_unregistered", "Проверьте регистрацию получателей."],
   ["payment_details_changed", "Реквизиты изменились. Проверьте актуальные данные перед подтверждением оплаты."],
+]);
+
+const RETRY_DELIVERY_ERRORS = new Map([
+  ["Повторная отправка для этой выплаты недоступна.", "Повтор доставки недоступен. Проверьте выплату."],
+  ["recipient can only be retried from failed", "Статус доставки изменился. Проверьте получателя."],
+  ["Статус доставки изменился. Проверьте получателя.", "Статус доставки изменился. Проверьте получателя."],
+  ["Telegram временно ограничил отправку. Повтор пока недоступен.", "Telegram временно ограничил отправку. Повтор пока недоступен."],
+  ["Telegram окончательно отклонил сообщение.", "Telegram окончательно отклонил сообщение."],
+  ["Исход отправки неизвестен. Проверьте Telegram.", "Исход отправки неизвестен. Проверьте Telegram."],
 ]);
 
 export function isUnconfirmedWrite(error) {
@@ -144,13 +153,16 @@ async function api(path, options = {}) {
     if (!response.ok) {
       const { status } = response;
       const conversationList = method === "GET" && path.split("?")[0] === "/admin/conversations";
-      const validationDetail = status === 422 && (path === "/admin/payouts" || conversationList);
+      const retryDelivery = method === "POST" && /^\/admin\/payouts\/\d+\/recipients\/\d+\/retry-delivery$/.test(path);
+      const validationDetail = (status === 422 && (path === "/admin/payouts" || conversationList)) ||
+        (status === 400 && retryDelivery);
       const detail = ([409, 410].includes(status) || validationDetail) && isJsonResponse(response)
         ? (await response.json().catch(() => null))?.detail
         : null;
       const code = [409, 410].includes(status)
         ? typeof detail === "string" ? detail : detail?.code ?? null : null;
-      const error = new Error(requestErrorMessage(path, method, status, code));
+      const retryMessage = retryDelivery && [400, 409].includes(status) ? RETRY_DELIVERY_ERRORS.get(detail) : null;
+      const error = new Error(retryMessage || requestErrorMessage(path, method, status, code));
       error.status = status;
       error.invalidCursor = conversationList && status === 422 && detail === "invalid cursor";
       error.conflictType = code;
@@ -448,6 +460,7 @@ function clearAdminAccess(message) {
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
   state.payoutCreateCompleted = false;
+  state.deferredPayoutNotices.clear();
   state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
   syncComposerFields();
   $("create-success")?.replaceChildren();
@@ -479,12 +492,14 @@ export async function deleteSelectedPayout(payoutId, expectedStatus) {
 }
 
 function removePayoutFromHistory(id) {
+  state.deferredPayoutNotices.delete(id);
   state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
   if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
 }
 
 export function clearPayoutSelection() {
   const payoutId = Number(state.selectedPayoutId);
+  if (payoutId && state.initData) clearError();
   const payoutIds = new Set([...state.selectedUsersByPayout.keys(), ...(payoutId ? [payoutId] : [])]);
   for (const id of payoutIds)
     state.selectionGenerationByPayout.set(id, (state.selectionGenerationByPayout.get(id) || 0) + 1);
@@ -772,6 +787,7 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     : null;
   const changed = Number(state.selectedPayoutId) !== nextId;
   if (changed) {
+    clearError();
     ++state.payoutSelectionRevision;
     if (state.selectedPayoutId)
       state.selectedUsersByPayout.set(
@@ -787,7 +803,10 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
-  const refresh = refreshSelectedPayout({ clearMissing: !requireSuccessfulLoad });
+  const refresh = refreshSelectedPayout({
+    silent: requireSuccessfulLoad,
+    clearMissing: !requireSuccessfulLoad,
+  });
   const requestId = state.selectedPayoutRequestId;
   const loaded = await refresh;
   const loadedForTarget =
@@ -818,6 +837,52 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
   }
   renderApp();
   return loadedForTarget;
+}
+
+export async function retryRecipient(payoutId, id, retryCount, selectionRevision) {
+  const initData = state.initData;
+  const isCurrentSelection = () => Number(state.selectedPayoutId) === payoutId &&
+    state.payoutSelectionRevision === selectionRevision && state.initData === initData;
+  const recipient = state.recipients.find((item) => Number(item.id) === id);
+  const payout = state.selectedPayoutDetail?.payout;
+  if (!canUseApi() || !isCurrentSelection() || state.loading.retryRecipient ||
+      state.recipientsLoadError ||
+      Number(payout?.id) !== payoutId || !canRetryRecipient(recipient, payout.status) ||
+      recipient.delivery_retry_count !== retryCount) return;
+
+  setLoadingAndRender("retryRecipient", true);
+  try {
+    let postError;
+    try {
+      await api(`/admin/payouts/${payoutId}/recipients/${id}/retry-delivery`, {
+        method: "POST",
+        body: JSON.stringify({ expected_retry_count: retryCount }),
+      });
+    } catch (error) {
+      postError = error;
+    }
+    if (!isCurrentSelection()) return;
+    const verification = refreshSelectedPayout({ silent: true });
+    const verificationId = state.selectedPayoutRequestId;
+    const refreshed = await verification;
+    if (!isCurrentSelection() || state.selectedPayoutRequestId !== verificationId) return;
+    const latest = state.recipients.find((item) => Number(item.id) === id);
+    if (!postError) {
+      setToast(refreshed ? "Повтор поставлен в очередь." : "Повтор поставлен в очередь. Обновите список получателей.",
+        refreshed ? "success" : "warning");
+    } else if (refreshed && latest?.delivery_retry_count > retryCount) {
+      setToast("Статус доставки и число повторов обновлены.", "warning");
+    } else {
+      const message = postError.status === 404
+        ? "Повтор доставки недоступен. Проверьте выплату."
+        : !isUnconfirmedWrite(postError)
+          ? postError.message
+          : "Ответ на запрос повтора не получен.";
+      setToast(refreshed ? message : `${message} Обновите список получателей.`, "warning");
+    }
+  } finally {
+    setLoadingAndRender("retryRecipient", false);
+  }
 }
 
 async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) {

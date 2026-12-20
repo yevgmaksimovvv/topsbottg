@@ -31,6 +31,14 @@ function renderStudyGroupFilter() {
   }
   dropdown.value = state.usersStudyGroupId;
   dropdown.disabled = !canUseApi();
+  const disclosure = $("selected-study-group");
+  const groupName = $("selected-study-group-name");
+  const selected = dropdown.value ? dropdown.selectedOptions[0]?.textContent : "";
+  if (selected !== groupName.textContent) {
+    disclosure.open = false;
+    groupName.textContent = selected || "";
+  }
+  disclosure.classList.toggle("hidden", !selected || dropdown.disabled);
   const status = $("study-groups-state");
   if (status) status.textContent = state.studyGroupsLoadError || "";
 }
@@ -38,6 +46,7 @@ export function renderUsersInto() {
   const root = $("users-list");
   if (!root) return;
   const payout = state.selectedPayoutDetail?.payout;
+  $("users-open-history")?.classList.toggle("hidden", Boolean(state.selectedPayoutId));
   const mode = payoutSendMode();
   const locked = !mode || state.loading.sendPayout;
   const draft = payout?.status === "draft";
