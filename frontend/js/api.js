@@ -6,12 +6,12 @@ import {
   canUseApi,
   clearError,
   payoutMemberIds,
-  pendingPayoutSend,
   savePayoutSelection,
   setError,
   setLoading,
   setToast,
   syncComposerFields,
+  syncFilterInputs,
 } from "./store.js";
 import { renderApp } from "./render-app.js";
 import {
@@ -432,8 +432,7 @@ export async function reconcileAdditionalPayout(id, initData) {
 
 function clearPayoutAccess(message) {
   const active = document.activeElement;
-  const retryOwnedFocus = state.activeMobileView === "users" && pendingPayoutSend()?.checking &&
-    active?.matches('[data-action="send-payout"]');
+  const sendActionWasFocused = state.activeMobileView === "users" && active?.matches('[data-action="send-payout"]');
   state.initData = "";
   state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
@@ -445,6 +444,10 @@ function clearPayoutAccess(message) {
   ++state.studyGroupsRequestId;
   state.users = [];
   state.usersHasMore = false;
+  clearTimeout(state.searchTimer);
+  state.searchTimer = null;
+  state.usersSearch = "";
+  syncFilterInputs();
   state.payouts = [];
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
@@ -464,7 +467,8 @@ function clearPayoutAccess(message) {
   setError(message);
   clearPayoutSelection();
   // The selected payout no longer exists in the UI. Keep focus in its screen navigation.
-  if (retryOwnedFocus && [active, document.body].includes(document.activeElement)) {
+  if (sendActionWasFocused && active.closest(".hidden, [hidden]") &&
+      [active, document.body].includes(document.activeElement)) {
     document.querySelector('[data-mobile-view="users"]').focus();
   }
 }

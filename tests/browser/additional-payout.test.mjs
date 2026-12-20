@@ -1425,7 +1425,7 @@ for (const { status, detail, moveFocus, switchPayout } of [
           await choose(73);
           await historyTab.focus();
         } else if (moveFocus) {
-          await search.focus();
+          await search.fill("Синтетическое Имя");
         } else {
           assert.equal(await sendButton(page).evaluate((node) => document.activeElement === node), true);
         }
@@ -1442,14 +1442,16 @@ for (const { status, detail, moveFocus, switchPayout } of [
         assert.equal(await page.evaluate(async () => {
           const { state } = await import("/miniapp/js/store.js");
           return !state.initData && !state.selectedPayoutId && !state.pendingPayoutSends.size &&
-            !state.recipients.length && !state.payouts.length;
+            !state.recipients.length && !state.payouts.length && state.usersSearch === "";
         }), true);
+        assert.equal(await search.inputValue(), "");
       } else {
         const cause = detail === "payout_send_key_conflict" ? /другого состава/ : /Не удалось запустить рассылку/;
         await page.locator("#toast").getByText(cause).waitFor();
       }
       const destination = switchPayout ? historyTab : moveFocus ? search : accessDenied ? selectionTab : context;
       assert.equal(await destination.evaluate((node) => document.activeElement === node), true);
+      if (moveFocus && !accessDenied) assert.equal(await search.inputValue(), "Синтетическое Имя");
       if (process.env.BROWSER_EVIDENCE_DIR && accessDenied && !scenario) {
         await mkdir(process.env.BROWSER_EVIDENCE_DIR, { recursive: true });
         await page.screenshot({ path: resolve(process.env.BROWSER_EVIDENCE_DIR, `100-retry-auth-${status}-320.png`) });
@@ -1492,3 +1494,59 @@ test("a new confirmation from a retry conflict respects focus moved to search", 
     assert.equal(await search.evaluate((node) => document.activeElement === node), true);
   }, { initial: true, layout: true });
 });
+
+for (const { status, json } of [
+  { status: 200, json: { payout_id: 74, status: "queued", recipient_count: 2 } },
+  { status: 401, json: { detail: "initData expired" } },
+  { status: 403, json: { detail: "admin only" } },
+  { status: 409, json: { detail: "payout_send_key_conflict" } },
+]) {
+  test(`retry HTTP ${status} with focus on another payout's pending retry`, async () => {
+    await withApp("light", async ({ page, choose, initialSendOverride }) => {
+      for (const id of [73, 74]) {
+        await choose(id);
+        await checkbox(page, 2).check();
+        await sendButton(page).press("Enter");
+        await confirm(page).waitFor();
+        initialSendOverride(() => "drop-response");
+        await confirm(page).press("Enter");
+        await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      }
+
+      const finish = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await finish.hold();
+        await route.fulfill({ status, json });
+      }, { times: 1 });
+      await sendButton(page).press("Enter");
+      await finish.entered;
+      const retry = sendButton(page);
+      try {
+        await choose(73);
+        await retry.focus();
+        assert.equal(await retry.getAttribute("aria-disabled"), "true");
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      } finally {
+        finish.release();
+      }
+
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+      if (status === 401 || status === 403) {
+        const cause = status === 401 ? /Требуется вход через Telegram/ : /Недостаточно прав администратора/;
+        await page.locator("#toast").getByText(cause).waitFor();
+        await retry.waitFor({ state: "hidden" });
+        const selectionTab = page.locator('[data-mobile-view="users"]');
+        assert.equal(await selectionTab.evaluate((node) => document.activeElement === node), true);
+        assert.equal(await page.evaluate(async () =>
+          (await import("/miniapp/js/store.js")).state.pendingPayoutSends.size), 0);
+      } else {
+        assert.equal(await retry.getAttribute("aria-disabled"), null);
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+        assert.equal(await page.evaluate(async () => {
+          const { state } = await import("/miniapp/js/store.js");
+          return state.selectedPayoutId === 73 && state.pendingPayoutSends.has(73) && !state.pendingPayoutSends.has(74);
+        }), true);
+      }
+    }, { initial: true, layout: true });
+  });
+}
