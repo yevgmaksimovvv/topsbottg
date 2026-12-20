@@ -2881,3 +2881,86 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     assert.deepEqual(errors, []);
   });
 });
+
+test("A send warning belongs to its current chat and is cleared by closing or losing access", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123);
+    const feedback = page.locator("#inbox-compose-status");
+    const openChat = async (name) => {
+      await page.locator("#inbox-conversations").getByText(name).click();
+      await page.locator("#inbox-conversation-name").getByText(name).waitFor();
+    };
+    const loseResponse = async (message) => {
+      db.failSend = true;
+      await page.locator("#inbox-text").fill(message);
+      await page.locator("#inbox-send").click();
+      await feedback.getByText(/Сервер не подтвердил отправку/).waitFor();
+    };
+    await page.locator("#inbox-open").click();
+    await openChat("Анна Петрова");
+    await loseResponse("Синтетическое сообщение с потерянным ответом");
+    await page.getByRole("button", { name: "Сверить и повторить" }).waitFor();
+
+    await page.locator("#inbox-back").click();
+    assert.equal(await feedback.textContent(), "");
+    await openChat("Иван Иванов");
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+
+    await page.locator("#inbox-back").click();
+    await openChat("Анна Петрова");
+    await page.locator("#inbox-history").getByText("Синтетическое сообщение с потерянным ответом").waitFor();
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+
+    await loseResponse("Проверка закрытия окна");
+    await page.keyboard.press("Escape");
+    await page.locator("#inbox-dialog").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.getElementById("inbox-compose-status").textContent === "");
+    await page.locator("#inbox-open").click();
+    await openChat("Анна Петрова");
+    assert.equal(await feedback.textContent(), "");
+
+    await loseResponse("Проверка отзыва доступа");
+    db.granted.delete(123);
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator("#inbox-open").waitFor({ state: "hidden" });
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+  });
+});
+
+test("A late send failure cannot add a warning after leaving and reopening the same chat", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123);
+    const openChat = async () => {
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await page.locator('[data-inbox-message="202"]').waitFor();
+    };
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({
+        status: 503,
+        json: {},
+        headers: { "x-test-checkpoint": "late-send-failure-after-reopen" },
+      });
+    }, { times: 1 });
+    try {
+      await page.locator("#inbox-open").click();
+      await openChat();
+      await page.locator("#inbox-text").fill("Синтетическое сообщение из прежнего окна");
+      await page.locator("#inbox-send").click();
+      await started.promise;
+      await page.locator("#inbox-back").click();
+      await openChat();
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "late-send-failure-after-reopen");
+    assert.equal(await page.locator("#inbox-compose-status").textContent(), "");
+    assert.equal(await page.locator('[data-inbox-message^="pending-"]').count(), 0);
+  });
+});

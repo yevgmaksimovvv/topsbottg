@@ -537,6 +537,7 @@ function showList({ reset = false } = {}) {
   inbox.historyController?.abort();
   inbox.readController?.abort();
   inbox.current = null;
+  status("inbox-compose-status", "");
   inbox.messages = [];
   inbox.seenIncoming.clear();
   inbox.replyTo = null;
@@ -1135,6 +1136,7 @@ async function openConversation(conversation) {
   inbox.readController?.abort();
   inbox.readController = null;
   inbox.current = conversation;
+  status("inbox-compose-status", "");
   clearMedia();
   inbox.messages = [];
   inbox.seenIncoming.clear();
@@ -1438,6 +1440,8 @@ function closeInbox() {
 }
 
 function cleanup() {
+  if (isOpen()) return;
+  status("inbox-compose-status", "");
   leaveCampaignScreens();
   cancelListRequest();
   ++inbox.historyRequest;
