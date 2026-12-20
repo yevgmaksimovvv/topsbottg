@@ -58,7 +58,7 @@ from topsbottg.models import (
 )
 from topsbottg.payout_notice import MAX_TELEGRAM_MESSAGE_LENGTH, PayoutNoticeTooLong, build_payout_notice
 from topsbottg.payout_notice import profile_confirmation_token as profile_confirmation_token
-from topsbottg.schemas import PayoutSendPreviewOut, PayoutSendPreviewRecipientOut
+from topsbottg.schemas import PayoutLifecycleConfirmation, PayoutSendPreviewOut, PayoutSendPreviewRecipientOut
 from topsbottg.study_groups import normalize_study_group_code
 
 logger = logging.getLogger(__name__)
@@ -265,8 +265,8 @@ class PayoutDeliveryRetryConflict(ValueError):
     """The recorded delivery outcome prohibits retry."""
 
 
-class PayoutHideConflict(ValueError):
-    """The payout cannot be hidden with the reviewed status."""
+class PayoutLifecycleConflict(ValueError):
+    """The payout can no longer be changed as confirmed."""
 
 
 class AdditionalPayoutConflict(ValueError):
@@ -959,7 +959,33 @@ async def _set_payout_sending(session: AsyncSession, payout: Payout, *, actor_te
     return payout
 
 
-async def complete_payout(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
+async def _verify_payout_lifecycle_confirmation(
+    session: AsyncSession, payout: Payout, confirmation: PayoutLifecycleConfirmation
+) -> None:
+    if payout.status != confirmation.status:
+        raise PayoutLifecycleConflict("payout_status_changed")
+    period = format_payout_period_label(
+        payout.period_start_day, payout.period_start_month, payout.period_end_day, payout.period_end_month
+    )
+    if period != confirmation.period_label:
+        raise PayoutLifecycleConflict("payout_confirmation_changed")
+    unfinished_count = await session.scalar(
+        select(func.count()).select_from(PayoutRecipient).where(
+            PayoutRecipient.payout_id == payout.id,
+            PayoutRecipient.status.not_in({RecipientStatus.paid.value, RecipientStatus.cancelled.value}),
+        )
+    )
+    if unfinished_count != confirmation.unfinished_recipient_count:
+        raise PayoutLifecycleConflict("payout_confirmation_changed")
+
+
+async def complete_payout(
+    session: AsyncSession,
+    payout: Payout,
+    *,
+    actor_telegram_id: int,
+    confirmation: PayoutLifecycleConfirmation | None = None,
+) -> Payout:
     _log_payout_action(
         "payout_action_requested",
         "Запрошено закрытие выплаты",
@@ -973,9 +999,11 @@ async def complete_payout(session: AsyncSession, payout: Payout, *, actor_telegr
         locked_payout = await session.scalar(
             select(Payout).where(Payout.id == payout.id).with_for_update().execution_options(populate_existing=True)
         )
-        if locked_payout is None:
+        if locked_payout is None or locked_payout.deleted_at is not None:
             raise ValueError("payout not found")
         payout = locked_payout
+        if confirmation is not None:
+            await _verify_payout_lifecycle_confirmation(session, payout, confirmation)
         if payout.status == PayoutStatus.completed.value:
             return payout
         if payout.status == PayoutStatus.cancelled.value:
@@ -1195,7 +1223,13 @@ async def send_additional_payout(
     return payout, added, already_present
 
 
-async def cancel_payout(session: AsyncSession, payout: Payout, *, actor_telegram_id: int) -> Payout:
+async def cancel_payout(
+    session: AsyncSession,
+    payout: Payout,
+    *,
+    actor_telegram_id: int,
+    confirmation: PayoutLifecycleConfirmation | None = None,
+) -> Payout:
     _log_payout_action(
         "payout_action_requested",
         "Запрошена отмена выплаты",
@@ -1210,6 +1244,8 @@ async def cancel_payout(session: AsyncSession, payout: Payout, *, actor_telegram
         if locked_payout is None or locked_payout.deleted_at is not None:
             raise ValueError("payout not found")
         payout = locked_payout
+        if confirmation is not None:
+            await _verify_payout_lifecycle_confirmation(session, payout, confirmation)
         if payout.status == PayoutStatus.completed.value:
             raise ValueError("completed payout cannot be cancelled")
         if payout.status == PayoutStatus.cancelled.value:
@@ -1390,7 +1426,11 @@ async def cancel_recipient(
 
 
 async def retry_failed_recipient(
-    session: AsyncSession, recipient: PayoutRecipient, *, actor_telegram_id: int
+    session: AsyncSession,
+    recipient: PayoutRecipient,
+    *,
+    actor_telegram_id: int,
+    expected_retry_count: int | None = None,
 ) -> PayoutRecipient:
     _log_payout_action(
         "payout_action_requested",
@@ -1409,20 +1449,22 @@ async def retry_failed_recipient(
         if (
             payout is None
             or payout.deleted_at is not None
-            or payout.status
-            in {
-                PayoutStatus.cancelled.value,
-                PayoutStatus.completed.value,
-            }
+            or payout.status not in {PayoutStatus.sending.value, PayoutStatus.partially_failed.value}
         ):
-            raise ValueError("Повторная отправка для закрытой выплаты недоступна.")
+            raise ValueError("Повторная отправка для этой выплаты недоступна.")
         locked_recipient = await session.scalar(
             select(PayoutRecipient)
             .options(selectinload(PayoutRecipient.user), selectinload(PayoutRecipient.payment_replies))
-            .where(PayoutRecipient.id == recipient.id)
+            .where(PayoutRecipient.id == recipient.id, PayoutRecipient.payout_id == payout.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        if (
+            locked_recipient is not None
+            and expected_retry_count is not None
+            and locked_recipient.delivery_retry_count != expected_retry_count
+        ):
+            raise PayoutDeliveryRetryConflict("Статус доставки изменился. Проверьте получателя.")
         if locked_recipient is None or locked_recipient.status != RecipientStatus.failed.value:
             raise ValueError("recipient can only be retried from failed")
         recipient = locked_recipient
@@ -1437,6 +1479,7 @@ async def retry_failed_recipient(
             raise PayoutDeliveryRetryConflict("Исход отправки неизвестен. Проверьте Telegram.")
         if payout.status == PayoutStatus.partially_failed.value:
             payout.status = PayoutStatus.sending.value
+        recipient.delivery_retry_count += 1
         recipient.status = RecipientStatus.pending.value
         recipient.failed_at = None
         recipient.failure_reason = None
@@ -1569,9 +1612,9 @@ async def mark_paid(
     return recipient
 
 
-async def get_payout(session: AsyncSession, payout_id: int) -> Payout | None:
+async def get_payout(session: AsyncSession, payout_id: int, *, for_update: bool = False) -> Payout | None:
     stmt = select(Payout).where(Payout.id == payout_id, Payout.deleted_at.is_(None))
-    return await session.scalar(stmt)
+    return await session.scalar(stmt.with_for_update() if for_update else stmt)
 
 
 async def list_payouts(
@@ -1956,9 +1999,9 @@ async def delete_payout(
         raise ValueError("payout not found")
     payout = locked_payout
     if payout.status == PayoutStatus.sending.value:
-        raise PayoutHideConflict("payout_sending")
+        raise PayoutLifecycleConflict("payout_sending")
     if payout.status != expected_status:
-        raise PayoutHideConflict("payout_status_changed")
+        raise PayoutLifecycleConflict("payout_status_changed")
     previous = payout.status
     if payout.status not in {PayoutStatus.draft.value, PayoutStatus.completed.value}:
         payout.status = PayoutStatus.cancelled.value

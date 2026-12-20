@@ -56,11 +56,13 @@ export const state = {
     createPayout: false,
     sendPayout: false,
     markPaid: false,
+    retryRecipient: false,
     copyRecipientPhone: false,
   },
   loadingRecipientId: null,
   error: null,
   notification: null,
+  deferredPayoutNotices: new Map(),
   usersRequestId: 0,
   payoutRequestId: 0,
   payoutsRequestId: 0,
@@ -181,10 +183,10 @@ export function clearNotification() {
   }
 }
 
-export function setToast(message, kind = "info") {
+export function setToast(message, kind = "info", { dismissOnView, payoutId } = {}) {
   clearNotificationTimer();
   const text = String(message || "").trim();
-  state.notification = text ? { kind, message: text } : null;
+  state.notification = text ? { kind, message: text, dismissOnView, payoutId } : null;
   if (text) {
     state.toastTimer = window.setTimeout(
       clearNotification,

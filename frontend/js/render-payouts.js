@@ -1,4 +1,6 @@
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
+import { showConfirmation } from "./confirmation-dialog.js";
+import { PAYOUT_LIFECYCLE_ACTIONS } from "./render-common.js";
 import {
   state,
   canUseApi,
@@ -25,15 +27,25 @@ export function payoutDatesValid() {
       parsePeriodInput(state.composer.periodEnd),
   );
 }
+export function renderPeriodError(input, { required = false } = {}) {
+  const valid = parsePeriodInput(input.value);
+  let text = "";
+  if (!valid) {
+    if (input.value.length === 5) text = "Такой даты нет.";
+    else if (required) {
+      if (input.value) text = "Введите дату в формате ДД.ММ.";
+      else text = input.id === "period-start" ? "Укажите дату начала." : "Укажите дату окончания.";
+    }
+  }
+  $(`${input.id}-error`).textContent = text;
+  if (text) input.setAttribute("aria-invalid", "true");
+  else input.removeAttribute("aria-invalid");
+  return valid;
+}
+
 function validate() {
-  const a = parsePeriodInput(state.composer.periodStart),
-    b = parsePeriodInput(state.composer.periodEnd);
-  $("period-start-error").textContent = a
-    ? ""
-    : "Введите реальную дату в формате ДД.ММ.";
-  $("period-end-error").textContent = b
-    ? ""
-    : "Введите реальную дату в формате ДД.ММ.";
+  const a = renderPeriodError($("period-start"), { required: true });
+  const b = renderPeriodError($("period-end"), { required: true });
   if (!a || !b) {
     $("payout-validation").textContent = "Проверьте даты периода.";
     $("payout-validation").classList.remove("hidden");
@@ -94,6 +106,7 @@ export async function createPayout() {
       state.selectedUsersByPayout.set(payout.id, new Set());
     }
     if (selectNewPayout) {
+      clearError();
       ++state.selectedPayoutRequestId;
       ++state.payoutSelectionRevision;
       state.selectedUsers.clear();
@@ -103,24 +116,20 @@ export async function createPayout() {
       state.recipientsLoadError = null;
     }
     upsertPayoutInList(payout);
-    setToast(`Выплата #${payout.id} создана.`, "success");
+    if (state.activeMobileView !== "composer") {
+      setToast(`Выплата #${payout.id} создана.`, "success", { dismissOnView: "composer" });
+    }
     const c = $("create-success");
-    c.innerHTML = "";
-    const text = document.createTextNode(
-      `Выплата #${payout.id} создана · ${payoutPeriodLabel(payout)}. `,
-    );
+    const text = document.createElement("div");
+    text.setAttribute("role", "status");
+    text.textContent = `Выплата #${payout.id} создана · ${payoutPeriodLabel(payout)}`;
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "button button-quiet";
+    button.className = "button button-primary";
     button.dataset.action = "go-selection";
-    button.dataset.payoutId = String(Number(payout.id));
-    button.textContent = "Перейти к выбору пользователей";
-    const next = document.createElement("button");
-    next.type = "button";
-    next.className = "button button-quiet";
-    next.dataset.action = "new-payout-intent";
-    next.textContent = "Начать новую выплату";
-    c.append(text, button, next);
+    button.dataset.payoutId = String(payout.id);
+    button.textContent = "Выбрать получателей";
+    c.replaceChildren(text, button);
     c.classList.remove("hidden");
     void scheduleAdminStateRefresh({
       selected: selectNewPayout,
@@ -154,6 +163,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const additional = payoutSendMode() === "additional";
   const id = Number(state.selectedPayoutId);
   const payoutRequestId = state.selectedPayoutRequestId;
+  const selectionRevision = state.payoutSelectionRevision;
   const listRequestId = state.payoutsRequestId;
   const selectionGeneration = state.selectionGenerationByPayout.get(id) || 0;
   const initData = state.initData;
@@ -161,6 +171,9 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const isSameSession = () => state.initData === initData;
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
   const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
+  const reportResult = (message, kind) => {
+    state.deferredPayoutNotices.set(id, { message, kind });
+  };
   if ((additional ? !ids.length : !confirmedIds?.length) ||
       ids.some((userId) => !state.selectedUsers.has(userId))) return;
   sendInFlight = true;
@@ -189,7 +202,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
       upsertPayoutInList(payout);
     }
     const count = snapshot.added_count;
-    setToast(additional
+    reportResult(additional
       ? count
         ? `${plural(count, "Добавлен", "Добавлено", "Добавлено")} ${count} ${plural(count, "получатель", "получателя", "получателей")}. Рассылка запущена`
         : "Все выбранные уже входят в выплату"
@@ -201,7 +214,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
     if (!additional && error.conflictPreview && [
       "payout_recipient_set_changed", "payout_recipients_unregistered",
     ].includes(error.conflictType)) {
-      if (isSelected()) return error.conflictPreview;
+      if (isSelected() && state.payoutSelectionRevision === selectionRevision) return error.conflictPreview;
       return;
     }
     if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
@@ -213,7 +226,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
       }
       if (!isSameSession()) return;
       if (members && ids.every((userId) => members.has(userId))) {
-        setToast("Все выбранные уже входят в выплату", "success");
+        reportResult("Все выбранные уже входят в выплату", "success");
         void loadPayouts({ silent: true });
         return;
       }
@@ -225,10 +238,91 @@ export async function sendPayout(selectedIds, confirmedIds) {
         : additional && error.conflictType === "payout_cancelled"
           ? "Выплата отменена."
           : error.message;
-    setError(`Не удалось запустить рассылку для выплаты #${id}: ${message}`);
+    reportResult(`Не удалось запустить рассылку для выплаты #${id}: ${message}`, "error");
   } finally {
     sendInFlight = false;
     setLoading("sendPayout", false);
     renderApp();
   }
+}
+
+function payoutLifecycleSnapshot(payout) {
+  return {
+    status: payout.status,
+    period_label: payoutPeriodLabel(payout),
+    unfinished_recipient_count: state.recipients.filter(({ status }) => status !== "paid" && status !== "cancelled").length,
+  };
+}
+
+export function confirmPayoutLifecycle(button) {
+  const operation = button.dataset.operation;
+  const transition = PAYOUT_LIFECYCLE_ACTIONS[operation];
+  const menu = button.closest("[data-payout-history-menu]");
+  const payout = state.selectedPayoutDetail?.payout;
+  const id = Number(payout?.id);
+  if (!menu?.open || Number(menu.dataset.payoutHistoryMenu) !== id ||
+      !transition?.allowed?.includes(payout?.status) || $("confirm-dialog").open || state.dialogBusy || !canUseApi()) return;
+  if (state.loading.recipients || state.recipientsLoadError) {
+    setToast(state.loading.recipients
+      ? "Дождитесь обновления статуса выплаты."
+      : "Не удалось сверить выплату. Выберите её в истории заново.", "warning");
+    renderApp();
+    return;
+  }
+  const initData = state.initData;
+  const selectionRevision = state.payoutSelectionRevision;
+  const confirmation = payoutLifecycleSnapshot(payout);
+  const body = JSON.stringify(confirmation);
+  const summary = menu.querySelector("summary");
+  menu.open = false;
+  showConfirmation({
+    title: `${transition.label}?`,
+    content: `Выплата #${id} · ${confirmation.period_label}\nНезавершённых получателей: ${confirmation.unfinished_recipient_count}.\n${transition.effect}`,
+    warning: transition.warning,
+    confirmLabel: transition.label,
+    cancelLabel: "Назад",
+    pendingMessage: transition.progress,
+    focusOrigin: summary,
+    focusFallback: `[data-payout-history-menu="${id}"] summary`,
+    onConfirm: async () => {
+      if (state.initData !== initData) return;
+      const current = state.selectedPayoutDetail?.payout;
+      if (state.payoutSelectionRevision !== selectionRevision || state.activeMobileView !== "payouts" ||
+          Number(current?.id) !== id || state.loading.recipients || state.recipientsLoadError ||
+          JSON.stringify(payoutLifecycleSnapshot(current)) !== body) {
+        setToast("Выплата изменилась. Проверьте её в истории и подтвердите действие заново.", "warning");
+        renderApp();
+        return;
+      }
+      const requestId = state.selectedPayoutRequestId;
+      const listRequestId = state.payoutsRequestId;
+      try {
+        const updated = await api(`/admin/payouts/${id}/lifecycle/${operation}`, {
+          method: "POST",
+          body,
+        });
+        if (state.initData !== initData) return;
+        if (Number(updated?.id) !== id || updated?.status !== transition.result) {
+          throw new Error("Сервер не подтвердил результат.");
+        }
+        if (Number(state.selectedPayoutId) === id && state.selectedPayoutRequestId === requestId) {
+          applySelectedPayoutSnapshot({ ...state.selectedPayoutDetail, payout: updated }, state.recipients);
+        } else if (state.payoutsRequestId === listRequestId) {
+          upsertPayoutInList(updated);
+        }
+        setToast(`Выплата #${id} ${transition.success}.`, "success");
+      } catch (error) {
+        if (state.initData !== initData) return;
+        const message = error.status === 404
+          ? "Действие недоступно. Обновите приложение и проверьте историю выплат."
+          : error.status === 409
+            ? "Выплата изменилась. Проверьте её в истории и подтвердите действие заново."
+            : "Действие не подтверждено. Проверьте историю выплат.";
+        setToast(message, "error");
+      }
+      if (Number(state.selectedPayoutId) === id) void refreshSelectedPayout({ silent: true });
+      void loadPayouts({ silent: true });
+      renderApp();
+    },
+  });
 }
