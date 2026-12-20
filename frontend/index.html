@@ -139,35 +139,37 @@
                 aria-label="Текст до периода"
                 data-message-part="messageBefore"
               ></textarea>
-              <div class="protected-period">
-                <svg
-                  viewBox="0 0 16 16"
-                  width="14"
-                  height="14"
-                  aria-hidden="true"
-                >
-                  <rect
-                    x="3"
-                    y="7"
-                    width="10"
-                    height="8"
-                    rx="1.5"
-                    fill="none"
-                    stroke="currentColor"
-                  />
-                  <path
-                    d="M5 7V5a3 3 0 0 1 6 0v2"
-                    fill="none"
-                    stroke="currentColor"
-                  /></svg
-                ><span id="protected-period">ДД.ММ – ДД.ММ</span>
+              <div class="message-suffix">
+                <div class="protected-period">
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
+                  >
+                    <rect
+                      x="3"
+                      y="7"
+                      width="10"
+                      height="8"
+                      rx="1.5"
+                      fill="none"
+                      stroke="currentColor"
+                    />
+                    <path
+                      d="M5 7V5a3 3 0 0 1 6 0v2"
+                      fill="none"
+                      stroke="currentColor"
+                    /></svg
+                  ><span id="protected-period">ДД.ММ – ДД.ММ</span>
+                </div>
+                <textarea
+                  id="message-after"
+                  rows="3"
+                  aria-label="Текст после периода"
+                  data-message-part="messageAfter"
+                ></textarea>
               </div>
-              <textarea
-                id="message-after"
-                rows="3"
-                aria-label="Текст после периода"
-                data-message-part="messageAfter"
-              ></textarea>
               <output
                 id="message-count"
                 class="message-count"
@@ -209,9 +211,11 @@
               <div
                 id="create-success"
                 class="success-callout hidden"
-                role="status"
                 tabindex="-1"
               ></div>
+              <button type="button" id="create-another" class="button button-quiet hidden" data-action="new-payout-intent">
+                Начать новую выплату
+              </button>
             </div>
           </form>
         </section>
@@ -240,8 +244,15 @@
               </select>
             </span>
           </label>
+          <details id="selected-study-group" class="group-disclosure hidden">
+            <summary>Полное название группы</summary>
+            <div id="selected-study-group-name"></div>
+          </details>
           <div id="study-groups-state" class="group-filter-state" role="status"></div>
           <div id="users-lock-note" class="notice hidden"></div>
+          <button type="button" id="users-open-history" class="button button-quiet hidden" data-action="open-history">
+            Открыть историю
+          </button>
           <div id="users-state" class="list-state" role="status"></div>
           <div id="users-list" class="user-list" aria-live="polite"></div>
           <div id="users-more-state" class="list-state"></div>
@@ -433,6 +444,7 @@
               <p id="campaign-detail-summary" class="campaign-selection"></p>
               <p id="campaign-detail-status" class="inbox-feedback" role="status"></p>
               <div id="campaign-detail-recipients" class="campaign-detail-recipients"></div>
+              <p id="campaign-retry-warning" class="campaign-retry-warning" hidden>Сообщения могли дойти. Повтор может создать дубли.</p>
               <button type="button" id="campaign-retry-button" class="button button-quiet" hidden>Повторить неуспешные</button>
             </section>
           </div>

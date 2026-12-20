@@ -291,7 +291,7 @@ for (const width of [390, 1280]) {
         fixture.releaseDirectory?.();
         fixture.releaseDirectory = null;
         await page.waitForFunction(() =>
-          document.querySelector("#admins-status")?.textContent.includes("Backend"));
+          document.querySelector("#admins-status")?.textContent.includes("Список прав и приглашений устарел"));
         assert.equal(await page.locator("#admins-members .admins-member").count(), 3);
         modalBoxEqual(initial, await modal.boundingBox(), "failed refresh");
         await page.screenshot({ path: resolve(evidence, `admins-error-${width}-${theme}.png`) });

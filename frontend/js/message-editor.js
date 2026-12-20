@@ -5,6 +5,7 @@ import {
   fitInsertion,
 } from "./message-limit.js";
 import { state, $ } from "./store.js";
+import { renderPreview } from "./render-common.js";
 const composing = new WeakSet(),
   snapshots = new WeakMap();
 const other = (k) =>
@@ -82,12 +83,7 @@ function update(editor, composingNow = false) {
   state.composer[k] = editor.value;
   editor.style.height = "auto";
   editor.style.height = `${Math.min(editor.scrollHeight, 240)}px`;
-  const n = $("message-count");
-  if (n)
-    n.textContent = `${countCharacters(state.composer.messageBefore) + PAYOUT_PERIOD_RESERVED_LENGTH + countCharacters(state.composer.messageAfter)} / ${MAX_PAYOUT_MESSAGE_LENGTH}`;
-  const p = $("preview");
-  if (p && !p.classList.contains("hidden"))
-    p.textContent = `${state.composer.messageBefore}${state.composer.periodStart || "ДД.ММ"} – ${state.composer.periodEnd || "ДД.ММ"}${state.composer.messageAfter}`;
+  renderPreview();
 }
 function replace(editor, text) {
   const s = editor.selectionStart,
@@ -96,6 +92,15 @@ function replace(editor, text) {
   update(editor);
 }
 export function bindMessageEditors() {
+  const suffix = $("message-after");
+  const period = $("protected-period").parentElement;
+  // Indent the first line only, keeping the suffix editable at full width.
+  new ResizeObserver(() => {
+    suffix.style.setProperty("--period-width", `${period.getBoundingClientRect().width}px`);
+  }).observe(period);
+  suffix.addEventListener("scroll", () => {
+    period.style.transform = `translateY(${-suffix.scrollTop}px)`;
+  });
   document.querySelectorAll("textarea[data-message-part]").forEach((editor) => {
     snapshots.set(editor, snapshot(editor));
     editor.addEventListener("compositionstart", () => {

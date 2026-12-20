@@ -1048,6 +1048,7 @@ async def test_retry_failed_recipient(session_factory):
             payload=_payout_payload(start_day=1, start_month=2, end_day=28, end_month=2),
         )
         [recipient] = await add_recipients(session, payout, [user.id])
+        payout.status = PayoutStatus.partially_failed.value
         recipient.status = RecipientStatus.failed.value
         recipient.failed_at = datetime.now(UTC)
         recipient.failure_code = "local_error"

@@ -213,6 +213,7 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "queued" and row.attempts == 1 and row.error_code == "rate_limited"
+        assert row.outcome_uncertain is False
         assert row.retry_at is not None
         assert row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) + timedelta(seconds=30)
         row.retry_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -221,12 +222,14 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "queued" and row.attempts == 2 and row.error_code == "timeout"
+        assert row.outcome_uncertain is True
         row.retry_at = datetime.now(UTC) - timedelta(seconds=1)
         await session.commit()
     await deliver_chat_outbox(bot, session_factory)
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "sent" and row.attempts == 3 and row.error_code is None
+        assert row.outcome_uncertain is True
 
     await _outgoing(session_factory, cid, key="blocked")
     forbidden = FakeTelegram([
@@ -239,6 +242,7 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
         ))
         assert blocked.status == "failed" and blocked.error_code == "blocked"
         assert blocked.retry_at is None
+        assert blocked.outcome_uncertain is False
     assert len(forbidden.calls) == 1
 
 

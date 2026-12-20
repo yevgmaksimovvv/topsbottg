@@ -3,7 +3,7 @@ import {
 } from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
-  composerMessageText,
+  composerPeriodLabel,
   countComposerMessage,
   MAX_PAYOUT_MESSAGE_LENGTH,
 } from "./message-limit.js";
@@ -19,7 +19,7 @@ export function renderPayoutsInto(id = "payouts-list") {
     : state.loading.payouts
       ? "Загрузка выплат…"
       : state.payoutsLoadError
-        ? `Не удалось загрузить историю: ${state.payoutsLoadError}. Повторите попытку.`
+        ? `Не удалось загрузить историю выплат. ${state.payoutsLoadError}`
         : list.length
           ? ""
           : "Выплат пока нет.";
@@ -44,6 +44,26 @@ export function renderPayoutsInto(id = "payouts-list") {
 export function renderPayouts() {
   renderPayoutsInto();
 }
+export const PAYOUT_LIFECYCLE_ACTIONS = {
+  close: {
+    label: "Закрыть выплату",
+    allowed: ["sent", "partially_failed"],
+    result: "completed",
+    effect: "Дорассылка и отметка оплаты станут недоступны. Статусы оплаты сохранятся.",
+    progress: "Закрываем выплату…",
+    success: "закрыта",
+  },
+  cancel: {
+    label: "Отменить выплату",
+    allowed: ["draft", "sending", "sent", "partially_failed"],
+    result: "cancelled",
+    effect: "Работа с выплатой прекратится. Выплата останется в истории.",
+    warning: "Отправленные сообщения останутся в Telegram. Отметки об оплате сохранятся.",
+    progress: "Отменяем выплату…",
+    success: "отменена",
+  },
+};
+
 export function historyPayoutAction(status) {
   switch (status) {
     case "draft":
@@ -86,6 +106,8 @@ export function renderCurrentPayout() {
       if (history.dataset.payoutContext !== contextKey) {
         const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);
         const action = historyPayoutAction(p.status);
+        const transitions = Object.entries(PAYOUT_LIFECYCLE_ACTIONS)
+          .filter(([, transition]) => transition.allowed.includes(p.status));
         history.dataset.payoutContext = contextKey;
         history.innerHTML = `
           <span></span>
@@ -94,9 +116,13 @@ export function renderCurrentPayout() {
             <details class="history-payout-menu" data-payout-history-menu="${Number(p.id)}">
               <summary class="button button-quiet" aria-label="Ещё действия">Ещё</summary>
               <div class="history-payout-menu-content">
+                ${transitions.map(([operation, transition]) =>
+                  `<button type="button" class="button button-quiet" data-action="payout-lifecycle" data-operation="${operation}">${transition.label}</button>`
+                ).join("")}
+                ${!transitions.length && !action ? "<span>Действий нет.</span>" : ""}
                 ${action
                   ? `<button type="button" class="button button-quiet" data-action="delete-payout">${action.label}</button>`
-                  : "<span>Дождитесь завершения рассылки.</span>"}
+                  : ""}
               </div>
             </details>
           </div>`;
@@ -116,19 +142,28 @@ export function renderActionState() {
     const intent = state.payoutCreateIntent;
     const loading = state.loading.createPayout;
     const completed = state.payoutCreateCompleted;
+    const needsHistory = intent?.uncertain && !intent.historyChecked;
     // Native disabling a pending submit would move keyboard focus to the document.
     b.disabled = !canUseApi();
-    b.tabIndex = completed ? -1 : 0;
-    if (loading || completed) b.setAttribute("aria-disabled", "true");
+    b.classList.toggle("hidden", completed);
+    $("create-another").classList.toggle("hidden", !completed);
+    b.tabIndex = completed || needsHistory ? -1 : 0;
+    if (loading || completed || needsHistory) b.setAttribute("aria-disabled", "true");
     else b.removeAttribute("aria-disabled");
-    b.textContent = loading ? "Создаём…" : completed ? "Выплата создана" : intent ? "Повторить запрос" : "Создать выплату";
+    b.textContent = loading ? "Создаём…" : intent ? "Повторить запрос" : "Создать выплату";
     if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");
     $("create-uncertain").classList.toggle("hidden", !intent || loading);
-    $("create-uncertain-note").textContent = intent?.rejected
-      ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
-      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
-    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
+    $("create-uncertain-note").textContent = needsHistory
+      ? "Сервер не подтвердил результат. Проверьте историю выплат перед повтором."
+      : intent?.rejected
+        ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
+        : "Сервер не подтвердил результат. Проверьте историю. Если выплаты нет, повторите прежний запрос.";
+    const checkHistory = $("create-check-history");
+    checkHistory.classList.toggle("hidden", !intent);
+    checkHistory.classList.toggle("button-primary", Boolean(needsHistory));
+    checkHistory.classList.toggle("button-quiet", !needsHistory);
+    document.querySelector('#create-uncertain [data-action="new-payout-intent"]').disabled = Boolean(needsHistory);
     for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
       $(id).readOnly = Boolean(intent) || completed;
     }
@@ -151,10 +186,57 @@ export function renderPreview() {
   if (n)
     n.textContent = `${countComposerMessage(state.composer)} / ${MAX_PAYOUT_MESSAGE_LENGTH}`;
   const p = $("preview");
-  if (p) p.textContent = composerMessageText(state.composer);
+  if (p) {
+    const { messageBefore, messageAfter } = state.composer;
+    const punctuation = messageAfter.match(/^[.,!?;:…]+/)?.[0] || "";
+    const period = document.createElement("span");
+    period.className = "preview-period";
+    period.textContent = composerPeriodLabel(state.composer) + punctuation;
+    p.replaceChildren(messageBefore, period, messageAfter.slice(punctuation.length));
+  }
   const toggle = document.querySelector('[data-action="toggle-preview"]');
   if (toggle) toggle.setAttribute("aria-expanded", String(state.previewOpen));
 }
+function positionNotification() {
+  const toast = $("toast");
+  if (toast.classList.contains("hidden")) return;
+  const focus = document.activeElement?.getBoundingClientRect();
+  const rect = toast.getBoundingClientRect();
+  const offset = parseFloat(toast.style.getPropertyValue("--toast-offset")) || 0;
+  const top = rect.top - offset;
+  const bottom = top + rect.height;
+  let next = 0;
+  if (focus?.width && focus.height && focus.left < rect.right && focus.right > rect.left &&
+      focus.top < bottom && focus.bottom > top) {
+    const viewport = window.visualViewport;
+    const visibleTop = viewport?.offsetTop || 0;
+    const visibleBottom = visibleTop + (viewport?.height || innerHeight);
+    const below = focus.bottom + 8;
+    const above = focus.top - 8 - rect.height;
+    if (below + rect.height <= visibleBottom) next = below - top;
+    else if (above >= visibleTop) next = above - top;
+  }
+  toast.style.setProperty("--toast-offset", `${next}px`);
+}
+
+export function bindNotificationPosition() {
+  let frame = 0;
+  const schedule = () => {
+    if (frame || $("toast").classList.contains("hidden")) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      positionNotification();
+    });
+  };
+  document.addEventListener("focusin", schedule);
+  document.addEventListener("focusout", schedule);
+  document.addEventListener("scroll", schedule, { capture: true, passive: true });
+  window.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("scroll", schedule);
+  new ResizeObserver(schedule).observe($("toast"));
+}
+
 export function renderNotifications() {
   const el = $("toast");
   if (!el) return;
@@ -162,4 +244,5 @@ export function renderNotifications() {
   el.textContent = n?.message || "";
   el.className = n ? `toast toast-${n.kind}` : "toast hidden";
   el.setAttribute("role", n?.kind === "error" ? "alert" : "status");
+  if (n) positionNotification();
 }

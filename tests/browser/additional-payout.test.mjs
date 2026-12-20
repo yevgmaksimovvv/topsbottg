@@ -538,6 +538,89 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+test("Additional payout rejection is visible while the selection list is scrolled", async () => {
+  await withApp("dark", async ({ page, choose, sendOverride, sent }) => {
+    await choose(71);
+    await checkbox(page, 40).check();
+    const send = sendButton(page);
+    sendOverride((route) => route.fulfill({ status: 400, json: { detail: "Тестовый отказ" } }));
+    await send.press("Enter");
+    await confirm(page).press("Enter");
+    const toast = page.locator("#toast");
+    await toast.getByText(/Не удалось запустить рассылку для выплаты #71.*Проверьте данные выплаты/).waitFor();
+    assert.doesNotMatch(await toast.innerText(), /Тестовый отказ/);
+    await page.waitForFunction(() => document.activeElement?.dataset.action === "send-payout");
+    const geometry = await toast.evaluate((element) => {
+      const notice = element.getBoundingClientRect();
+      const action = document.activeElement.getBoundingClientRect();
+      return { scroll: scrollY, top: notice.top, bottom: notice.bottom, buttonTop: action.top, height: innerHeight };
+    });
+    assert.ok(geometry.scroll > 750);
+    assert.ok(geometry.top >= 0 && geometry.bottom <= geometry.height);
+    assert.ok(geometry.bottom <= geometry.buttonTop);
+    assert.ok(await checkbox(page, 40).isChecked());
+    assert.deepEqual(sent, [{ id: 71, ids: [40] }]);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      const dir = process.env.BROWSER_EVIDENCE_DIR;
+      await mkdir(dir, { recursive: true });
+      await page.screenshot({ path: resolve(dir, "additional-payout-rejection-scrolled.png") });
+    }
+    await choose(72);
+    assert.ok(await toast.isHidden());
+  }, { layout: true });
+});
+
+test("An additional payout rejection only appears on its loaded selection screen", async () => {
+  await withApp("dark", async ({ page, tab, choose, sendOverride, detailOverride, sent }) => {
+    await choose(71);
+    await checkbox(page, 40).check();
+    const response = barrier();
+    sendOverride(async (route) => {
+      await response.hold();
+      return route.fulfill({ status: 400, json: { detail: "Тестовый запоздалый отказ" } });
+    });
+    await sendButton(page).press("Enter");
+    await confirm(page).press("Enter");
+    await response.entered;
+    try {
+      await page.keyboard.press("Escape");
+      await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
+      await tab("composer");
+    } finally {
+      response.release();
+    }
+    await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+    const toast = page.locator("#toast");
+    assert.ok(await toast.isHidden());
+    assert.deepEqual(sent, [{ id: 71, ids: [40] }]);
+    await choose(72);
+    assert.ok(await toast.isHidden());
+
+    const detail = barrier();
+    detailOverride(async (route, fixture) => {
+      await detail.hold();
+      return route.fulfill({ json: fixture });
+    });
+    await tab("payouts");
+    await page.locator('[data-payout-id="71"]').click();
+    await detail.entered;
+    try {
+      await tab("users");
+      assert.ok(await page.locator("#selection-payout-context").isHidden());
+      assert.ok(await toast.isHidden());
+    } finally {
+      detail.release();
+    }
+    await toast.getByText(/Не удалось запустить рассылку для выплаты #71.*Проверьте данные выплаты/).waitFor();
+    assert.doesNotMatch(await toast.innerText(), /Тестовый запоздалый отказ/);
+    assert.ok(await checkbox(page, 40).isChecked());
+    await tab("composer");
+    assert.ok(await toast.isHidden());
+    await tab("users");
+    assert.ok(await toast.isHidden());
+  }, { layout: true });
+});
+
 test("additional payout rechecks changed confirmations and reconciles ambiguous responses", async () => {
   await withApp("light", async ({ page, choose, emit, fixtures, sent, sendOverride, detailOverride }) => {
     await choose(71);
@@ -573,7 +656,7 @@ test("additional payout rechecks changed confirmations and reconciles ambiguous 
       await route.abort("connectionreset");
     });
     await confirm(page).click();
-    await page.getByText(/Не удалось запустить рассылку для выплаты #72/).waitFor();
+    await page.getByText(/Рассылка для выплаты #72. Результат действия неизвестен/).waitFor();
     assert.equal(await checkbox(page, 1).isDisabled(), true);
     assert.equal(await checkbox(page, 2).isChecked(), true);
     await sendButton(page).click();
@@ -597,7 +680,7 @@ test("failed draft selection restores the latest saved selection and waits for m
     await page.locator("#period-start").fill("01.03");
     await page.locator("#period-end").fill("14.03");
     await page.locator('[data-action="create-payout"]').click();
-    const goSelection = page.getByRole("button", { name: "Перейти к выбору пользователей" });
+    const goSelection = page.getByRole("button", { name: "Выбрать получателей" });
     await goSelection.waitFor();
     await choose(71);
     await page.locator('[data-action="load-more-users"]').click();
@@ -615,9 +698,13 @@ test("failed draft selection restores the latest saved selection and waits for m
     await draftRequest.entered;
     const current = fixtures.get(71);
     current.recipients.push(recipient(2, "payment_required"));
+    await page.evaluate(async () => {
+      window.testPayoutState = (await import("/miniapp/js/store.js")).state;
+    });
     await emit(71);
-    await page.waitForFunction(async () => {
-      const { state } = await import("/miniapp/js/store.js");
+    // Keep the predicate synchronous so polling checks the condition, rather than the promise.
+    await page.waitForFunction(() => {
+      const state = window.testPayoutState;
       const saved = state.selectedUsersByPayout.get(71);
       return state.selectedPayoutId === 73 && saved?.size === 1 && saved.has(5);
     });
@@ -637,13 +724,49 @@ test("failed draft selection restores the latest saved selection and waits for m
     try {
       await page.getByText(/Не удалось загрузить выплату #73/).waitFor();
       await tab("users");
-      await page.getByText("Загрузка состава выплаты…").waitFor();
-      assert.equal(await checkbox(page, 2).isChecked(), false);
-      assert.equal(await checkbox(page, 2).isDisabled(), true);
-      assert.equal(await checkbox(page, 5).isChecked(), true);
-      assert.equal(await checkbox(page, 5).isDisabled(), true);
-      assert.equal(await sendButton(page).isDisabled(), true);
-      assert.equal(await sendButton(page).isHidden(), true);
+      const pending = await page.evaluate(() => {
+        const state = window.testPayoutState;
+        const list = document.querySelector("#users-list");
+        const note = document.querySelector("#users-lock-note");
+        const send = document.querySelector('[data-action="send-payout"]');
+        const visible = (element) => Boolean(element?.getClientRects().length &&
+          getComputedStyle(element).visibility === "visible");
+        const readCheckbox = (id) => {
+          const input = list.querySelector(`input[data-user-id="${id}"]`);
+          return input ? { checked: input.checked, disabled: input.disabled } : null;
+        };
+        return {
+          state: {
+            payoutId: state.selectedPayoutId,
+            detailId: state.selectedPayoutDetail?.payout?.id ?? null,
+            loading: state.loading.recipients,
+            view: state.activeMobileView,
+            selectedUsers: [...state.selectedUsers].sort((a, b) => a - b),
+            savedUsers: [...(state.selectedUsersByPayout.get(71) || [])].sort((a, b) => a - b),
+          },
+          dom: {
+            payoutId: list.dataset.payoutId,
+            selectedUsers: list.dataset.selectedUsers,
+            loadingNote: note?.textContent,
+            loadingNoteVisible: visible(note),
+            user2: readCheckbox(2),
+            user5: readCheckbox(5),
+            send: send ? { disabled: send.disabled, visible: visible(send) } : null,
+          },
+        };
+      });
+      assert.deepEqual(pending, {
+        state: { payoutId: 71, detailId: null, loading: true, view: "users", selectedUsers: [5], savedUsers: [5] },
+        dom: {
+          payoutId: "71",
+          selectedUsers: "5",
+          loadingNote: "Загрузка состава выплаты…",
+          loadingNoteVisible: true,
+          user2: { checked: false, disabled: true },
+          user5: { checked: true, disabled: true },
+          send: { disabled: true, visible: false },
+        },
+      });
     } finally {
       restoredRequest.release();
     }
@@ -663,11 +786,18 @@ for (const status of [401, 403]) {
       await choose(71);
       await checkbox(page, 2).check();
       await sendButton(page).click();
+      await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        state.deferredPayoutNotices.set(72, { message: "Тестовый отказ", kind: "error" });
+      });
       sendOverride((route) => route.fulfill({ status, json: {} }));
       await confirm(page).click();
       await page.getByRole("alert").filter({ hasText: /Требуется вход|Недостаточно прав/ }).waitFor();
       assert.equal(await page.locator('input[data-user-id]').count(), 0);
       assert.equal(await page.locator('.payout-row').count(), 0);
+      assert.equal(await page.evaluate(async () =>
+        (await import("/miniapp/js/store.js")).state.deferredPayoutNotices.size,
+      ), 0);
       assert.equal(await page.evaluate(() => window.testEvents.readyState), 2);
     });
   });
@@ -1069,5 +1199,54 @@ test("SSE reconnect retries a temporary token failure without clearing the payou
     const dialog = page.locator("#confirm-dialog");
     assert.equal(await dialog.isVisible(), true);
     assert.ok((await dialog.innerText()).includes(phone));
+  });
+});
+
+const oversizedNoticeDetail = "Итоговое уведомление превышает 4096 символов. Проблемных получателей — 3.";
+
+for (const [id, endpoint] of [[74, "send-selected"], [71, "send-additional"]]) {
+  test(`Payout length validation displays only the exact count for ${endpoint}`, async () => {
+    await withApp("light", async ({ page, choose }) => {
+      await choose(id);
+      await checkbox(page, 2).check();
+      const toast = page.locator("#toast");
+      const url = `**/api/admin/payouts/${id}/${endpoint}`;
+      for (const [detail, expected] of [
+        [oversizedNoticeDetail, oversizedNoticeDetail],
+        [oversizedNoticeDetail + " synthetic internal details", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail + "\n", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail + "\nsynthetic internal details", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail.replace("— 3.", "— 9007199254740992."), "Проверьте данные выплаты и выбранных получателей."],
+      ]) {
+        await page.route(url, (route) => route.fulfill({ status: 400, json: { detail } }), { times: 1 });
+        await sendButton(page).click();
+        await confirm(page).click();
+        await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
+        await toast.getByText(`Не удалось запустить рассылку для выплаты #${id}. ${expected}`, { exact: true }).waitFor();
+      }
+    }, { initial: id === 74 });
+  });
+}
+
+test("The payout length detail is ignored on other routes and methods", async () => {
+  await withApp("light", async ({ page }) => {
+    for (const [path, method, status] of [
+      ["/admin/payouts/74/send-preview", "POST", 400],
+      ["/admin/payouts/74/send-selected", "GET", 400],
+      ["/admin/payouts/74/send-selected", "POST", 422],
+      ["/admin/payouts/74/send-selected?unexpected=1", "POST", 400],
+    ]) {
+      await page.route(new RegExp("/api" + path.replace("?", "\\?") + "$"), (route) =>
+        route.fulfill({ status, json: { detail: oversizedNoticeDetail } }), { times: 1 });
+      const outcome = await page.evaluate(async ({ path, method }) => {
+        const { api } = await import("/miniapp/js/api.js");
+        try {
+          await api(path, { method });
+        } catch (error) {
+          return { message: error.message, status: error.status };
+        }
+      }, { path, method });
+      assert.deepEqual(outcome, { message: "Проверьте данные выплаты и выбранных получателей.", status });
+    }
   });
 });

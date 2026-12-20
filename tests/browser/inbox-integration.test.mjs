@@ -123,6 +123,9 @@ async function withBackend(run) {
       created_at: item.created_at, admin_telegram_id: item.actor,
       queued_count: counts.queued, sending_count: counts.sending,
       sent_count: counts.sent, failed_count: counts.failed,
+      delivery_outcome_uncertain_count: item.recipients.filter(
+        (recipient) => recipient.delivery_outcome_uncertain,
+      ).length,
     };
   };
 
@@ -749,11 +752,28 @@ test("HTTP inbox: stale search, cursor, retry after lost 202, authorization revo
     await page.locator("#inbox-text").fill("Повтор с тем же ключом");
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-history").getByText("Повтор с тем же ключом").waitFor();
-    await page.locator("#inbox-history").getByText("Ошибка отправки").waitFor();
-    await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
-      .locator("[data-inbox-retry]").click();
-    await page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
-      .filter({ hasText: "В очереди" }).waitFor();
+    await page.locator("#inbox-history").getByText("Результат неизвестен").waitFor();
+    const reconcile = page.getByRole("button", { name: "Сверить и повторить" });
+    await page.route("**/api/admin/conversations/11/messages?*", (route) =>
+      route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await reconcile.press("Enter");
+    await page.locator("#inbox-compose-status").getByText(/Не удалось сверить историю/).waitFor();
+    await reconcile.waitFor();
+    assert.equal(await reconcile.evaluate((node) => node === document.activeElement), true);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, "failed-chat-check-keyboard.png") });
+    }
+    assert.equal(db.requests.filter((req) => req.method === "POST" &&
+      req.path === "/api/admin/conversations/11/messages").length, 1);
+    const check = page.waitForRequest((req) => req.method() === "GET" &&
+      new URL(req.url()).pathname === "/api/admin/conversations/11/messages");
+    await reconcile.press("Enter");
+    await check;
+    const confirmed = page.locator("#inbox-history .inbox-message").filter({ hasText: "Повтор с тем же ключом" })
+      .filter({ hasText: "В очереди" });
+    await confirmed.waitFor();
+    assert.equal(await confirmed.evaluate((node) => node === document.activeElement), true);
     const attempts = db.requests.filter((req) =>
       req.method === "POST" && req.path === "/api/admin/conversations/11/messages");
     assert.equal(attempts.length, 2);
@@ -824,7 +844,7 @@ test("Failed or superseded history cannot use fresh list data to advance the mar
     await page.route(historyUrl, failHistory);
     db.messages.push(incoming(212));
     await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
-    await page.waitForFunction(() => document.getElementById("inbox-history-status").textContent === "История недоступна");
+    await page.locator("#inbox-history-status").getByText(/Повторите загрузку/).waitFor();
     await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
     assert.equal(unreadFor(123, 11), 2);
     assert.equal(db.requests.filter((entry) => entry.path.endsWith("/11/read")).length, 0);
@@ -1613,7 +1633,7 @@ test("Authorized photo, document and voice stay in history after reload, faults 
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.set(205, 502);
     await page.keyboard.press("Space");
-    await voiceMessage.getByText(/Backend временно недоступен/).waitFor();
+    await voiceMessage.getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await retryVoice.evaluate((node) => document.activeElement === node), true);
     db.mediaFaults.delete(205);
     await page.keyboard.press("Enter");
@@ -1834,7 +1854,7 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     });
     await page.locator("#inbox-text").fill("Подпись к PDF");
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-history").getByText("Ошибка отправки").waitFor();
+    await page.locator("#inbox-history").getByText("Результат неизвестен").waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     assert.equal(await page.locator("#inbox-text").inputValue(), "Подпись к PDF");
     assert.equal(db.uploadByKey.size, 1);
@@ -1847,7 +1867,8 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     assert.ok(db.requests.find((r) => r.path.endsWith("/attachments")).contentType.includes("boundary="));
 
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-history").getByText("Подпись к PDF").waitFor();
+    assert.equal(db.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length, 1);
+    await page.locator("#inbox-history").getByRole("button", { name: "Сверить и повторить" }).click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     const attempts = db.requests.filter((r) => r.method === "POST" &&
       r.path === "/api/admin/conversations/11/attachments");
@@ -1876,10 +1897,13 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     db.uploadFault = 415;
     await page.locator("#inbox-text").fill("Неправильная фотография");
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-compose-status").getByText("file_signature_mismatch").waitFor();
+    await page.locator("#inbox-compose-status").getByText("Формат файла не поддерживается.", { exact: false }).waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     assert.equal(await page.locator("#inbox-text").inputValue(), "Неправильная фотография");
     db.uploadFault = null;
+    await page.locator("#inbox-file").setInputFiles({
+      name: "other-image.jpg", mimeType: "image/jpeg", buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    });
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     const photo = [...db.uploadByKey.values()].find((entry) => entry.kind === "photo");
@@ -1890,9 +1914,12 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
     });
     db.uploadFault = 413;
     await page.locator("#inbox-send").click();
-    await page.locator("#inbox-compose-status").getByText("file_too_large").waitFor();
+    await page.locator("#inbox-compose-status").getByText("Файл слишком большой.", { exact: false }).waitFor();
     assert.equal(await page.locator("#inbox-file-preview").isVisible(), true);
     db.uploadFault = null;
+    await page.locator("#inbox-file").setInputFiles({
+      name: "other-voice.ogg", mimeType: "audio/ogg", buffer: Buffer.from("OggS..OpusHead"),
+    });
     await page.locator("#inbox-send").click();
     await page.locator("#inbox-file-preview").waitFor({ state: "hidden" });
     assert.ok([...db.uploadByKey.values()].some((entry) => entry.kind === "voice"));
@@ -2036,7 +2063,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     await page.locator("#campaign-text").fill("Важная информация");
     db.previewFailure = true;
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-compose-error").getByText(/Backend временно недоступен|preview unavailable/).waitFor();
+    await page.locator("#campaign-compose-error").getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.previewFailure = false;
     await page.locator("#campaign-preview-button").click();
@@ -2044,7 +2071,7 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
 
     db.createFailureAfterCommit = true;
     await page.locator("#campaign-confirm-button").click();
-    await page.locator("#campaign-compose-error").getByText(/не удалось|Ошибка|недоступен|Failed to fetch|fetch/i).waitFor();
+    await page.locator("#campaign-compose-error").getByText(/Результат действия неизвестен.*Проверьте рассылку в истории/).waitFor();
     assert.equal(await page.locator("#campaign-preview").isVisible(), true);
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.users[2].study_group = { id: 9, code: "Г-9" };
@@ -2160,7 +2187,7 @@ test("Late retry of campaign A must not override selected campaign B or expose s
 
     db.detailFailureIds.add(2);
     await page.locator('[data-campaign-id="2"]').click();
-    await page.locator("#campaign-detail-status").getByText(/Backend временно недоступен/).waitFor();
+    await page.locator("#campaign-detail-status").getByText(/Приложение временно недоступно/).waitFor();
     assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2");
     assert.equal(await page.locator("#campaign-detail-recipients").innerText(), "",
       "A's details must be cleared immediately when B is selected");
@@ -2672,6 +2699,273 @@ test("An oversized document ticket gives a permanent failure without a retry pro
   });
 });
 
+test("Successful message reconciliation respects a Tab during the retry", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="202"]').waitFor();
+    db.failSend = true;
+    await page.locator("#inbox-text").fill("Синтетическое сообщение с потерянным ответом");
+    await page.locator("#inbox-send").press("Enter");
+    const retry = page.getByRole("button", { name: "Сверить и повторить" });
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fallback();
+    }, { times: 1 });
+    try {
+      await retry.press("Enter");
+      await started.promise;
+      await page.keyboard.press("Tab");
+      const movedTo = await page.evaluateHandle(() => document.activeElement);
+      assert.equal(await movedTo.evaluate((node) => Boolean(node.closest("#inbox-dialog") &&
+        !node.closest('[data-inbox-message^="pending-"]'))), true);
+      held.resolve();
+      await retry.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => !document.querySelector('[data-inbox-message^="pending-"]'));
+      assert.equal(await movedTo.evaluate((node) => node === document.activeElement), true);
+    } finally {
+      held.resolve();
+    }
+  });
+});
+
+test("Chat and campaign history show the unknown delivery outcome at supported widths", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const outgoing = (id, fields) => ({
+      ...incoming(id), direction: "outgoing", author_admin_telegram_id: 123,
+      delivery_status: "sent", ...fields,
+    });
+    const chatRetryWarning = "Сообщение могло дойти. Повтор может создать дубль.";
+    const campaignRetryWarning = "Сообщения могли дойти. Повтор может создать дубли.";
+    db.messages = [
+      outgoing(201, { text: "Обычное сообщение" }),
+      outgoing(202, { text: "Расписание отправлено", delivery_outcome_uncertain: true }),
+      outgoing(203, {
+        kind: "document", text: null, delivery_status: "failed", delivery_outcome_uncertain: true,
+        attachment: { kind: "document", filename: "Расписание.pdf", size: 12, available: false },
+      }),
+      outgoing(204, { text: "Отказ", delivery_status: "failed" }),
+      outgoing(205, {
+        text: "Расписание на следующую неделю изменилось. Встреча начнётся в двенадцать часов.",
+        delivery_status: "failed", delivery_outcome_uncertain: true,
+      }),
+    ];
+    const campaignRecipient = (user_id, full_name, status, delivery_outcome_uncertain) => ({
+      user_id, full_name, status, delivery_outcome_uncertain, retry_count: 0,
+    });
+    db.campaigns.push({
+      id: 1, text: "Новое расписание", actor: 123, created_at: "2026-11-16T12:32:00Z",
+      recipients: [
+        campaignRecipient(1, "Анна Петрова", "sent", true),
+        campaignRecipient(2, "Иван Иванов", "failed", true),
+        campaignRecipient(3, "Ольга Сидорова", "failed", false),
+      ],
+    }, {
+      id: 2, text: "Смешанные исходы", actor: 123, created_at: "2026-11-16T12:33:00Z",
+      recipients: [
+        campaignRecipient(1, "Анна Петрова", "sent", true),
+        campaignRecipient(2, "Иван Иванов", "failed", false),
+      ],
+    });
+    const { page, errors } = await createPage();
+    await mkdir(screenshots, { recursive: true });
+
+    const retryLayouts = [];
+    const failedChatLayouts = [];
+    const capture = async (screen, selectors, warning, retry) => {
+      for (const theme of ["light", "dark"]) {
+        await page.evaluate((value) => {
+          window.Telegram.WebApp.colorScheme = value;
+          for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+        }, theme);
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await page.locator(":root").getAttribute("data-theme"), theme);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+          for (const selector of selectors) {
+            assert.equal(await page.locator(selector).evaluateAll((nodes) =>
+              nodes.every((node) => node.scrollWidth <= node.clientWidth + 1)), true);
+          }
+          if (screen === "chat") {
+            failedChatLayouts.push({
+              theme, width,
+              rows: await page.locator(".inbox-message.has-failure").evaluateAll((messages) =>
+                messages.map((message) => {
+                  const content = [...message.querySelectorAll(":scope > :not(.inbox-message-actions)")];
+                  const bubble = message.getBoundingClientRect();
+                  const paddingRight = Number.parseFloat(getComputedStyle(message).paddingRight);
+                  const actions = message.querySelector(".inbox-message-actions").getBoundingClientRect();
+                  const retry = message.querySelector(".inbox-retry-action").getBoundingClientRect();
+                  return {
+                    belowContent: content.every((node) => node.getBoundingClientRect().bottom <= actions.top),
+                    insideBubble: actions.left >= bubble.left && actions.right <= bubble.right &&
+                      actions.bottom <= bubble.bottom,
+                    alignedRight: Math.abs(bubble.right - retry.right - paddingRight) < 1,
+                  };
+                })),
+            });
+            await retry.scrollIntoViewIfNeeded();
+          } else {
+            const scroll = page.locator("#inbox-campaign-history-screen .inbox-scroll");
+            await scroll.evaluate((node) => { node.scrollTop = 0; });
+            await page.locator('[data-campaign-id="1"]').focus();
+            await page.keyboard.press("Tab");
+            assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+            await scroll.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+            const boundary = await scroll.boundingBox();
+            const button = await retry.boundingBox();
+            assert.ok(boundary && button && button.y + button.height + 8 <= boundary.y + boundary.height);
+          }
+          const warningBox = await warning.count() ? await warning.boundingBox() : null;
+          const retryBox = await retry.boundingBox();
+          retryLayouts.push(Boolean(warningBox && retryBox && warningBox.y >= 0 &&
+            retryBox.y >= warningBox.y + warningBox.height && retryBox.y + retryBox.height <= 844));
+          await page.screenshot({ path: resolve(screenshots, `delivery-${screen}-${theme}-${width}.png`) });
+        }
+      }
+    };
+
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    const attachment = page.locator('[data-inbox-message="203"]');
+    const chatWarning = attachment.locator(".inbox-delivery-warning");
+    const chatRetry = attachment.getByRole("button", { name: "Отправить заново" });
+    await chatRetry.focus();
+    await capture("chat", [".inbox-delivery-warning"], chatWarning, chatRetry);
+    const chatWarnings = await page.locator(".inbox-delivery-warning").allTextContents();
+    const chatDescription = await chatRetry.getAttribute("aria-describedby");
+    const chatWarningId = await chatWarning.getAttribute("id");
+    const cleanChatDescription = await page.locator('[data-inbox-retry="204"]').getAttribute("aria-describedby");
+
+    await page.locator("#inbox-back").click();
+    await page.locator("#inbox-campaign-history").click();
+    await page.locator('[data-campaign-id="1"]').click();
+    const campaignRetry = page.getByRole("button", { name: "Повторить неуспешные" });
+    const campaignWarning = page.locator("#campaign-retry-warning");
+    await campaignRetry.focus();
+    await capture("campaign", [".campaign-history-item small", ".campaign-delivery-warning", "#campaign-retry-warning"],
+      campaignWarning, campaignRetry);
+
+    assert.deepEqual(chatWarnings, [
+      "Возможен дубль: исход одной из попыток неизвестен.", chatRetryWarning, chatRetryWarning,
+    ]);
+    for (const { theme, width, rows } of failedChatLayouts) {
+      assert.deepEqual(rows, Array(3).fill({ belowContent: true, insideBubble: true, alignedRight: true }),
+        `Кнопки повтора не перекрывают сообщение при ${width}px, ${theme}`);
+    }
+    assert.ok(chatWarningId);
+    assert.equal(chatDescription, chatWarningId);
+    assert.equal(cleanChatDescription, null);
+    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход: 2/);
+    assert.equal(await campaignWarning.innerText(), campaignRetryWarning);
+    assert.equal(await campaignRetry.getAttribute("aria-describedby"), "campaign-retry-warning");
+    assert.ok(retryLayouts.every(Boolean));
+
+    await page.locator('[data-campaign-id="2"]').click();
+    await campaignRetry.waitFor();
+    assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2");
+    assert.equal(await campaignWarning.isVisible(), false);
+    assert.equal(await campaignRetry.getAttribute("aria-describedby"), null);
+
+    await page.locator('[data-campaign-id="1"]').click();
+    await campaignWarning.waitFor();
+    await campaignRetry.click();
+    await page.waitForFunction(() => document.getElementById("campaign-detail-summary")
+      .textContent.includes("В очереди: 2"));
+    assert.equal(await campaignWarning.isVisible(), false);
+    assert.equal(await page.locator("#campaign-retry-button").getAttribute("aria-describedby"), null);
+    assert.deepEqual(db.campaigns[0].recipients.map((recipient) => recipient.status), ["sent", "queued", "queued"]);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("A send warning belongs to its current chat and is cleared by closing or losing access", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123);
+    const feedback = page.locator("#inbox-compose-status");
+    const openChat = async (name) => {
+      await page.locator("#inbox-conversations").getByText(name).click();
+      await page.locator("#inbox-conversation-name").getByText(name).waitFor();
+    };
+    const loseResponse = async (message) => {
+      db.failSend = true;
+      await page.locator("#inbox-text").fill(message);
+      await page.locator("#inbox-send").click();
+      await feedback.getByText(/Сервер не подтвердил отправку/).waitFor();
+    };
+    await page.locator("#inbox-open").click();
+    await openChat("Анна Петрова");
+    await loseResponse("Синтетическое сообщение с потерянным ответом");
+    await page.getByRole("button", { name: "Сверить и повторить" }).waitFor();
+
+    await page.locator("#inbox-back").click();
+    assert.equal(await feedback.textContent(), "");
+    await openChat("Иван Иванов");
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+
+    await page.locator("#inbox-back").click();
+    await openChat("Анна Петрова");
+    await page.locator("#inbox-history").getByText("Синтетическое сообщение с потерянным ответом").waitFor();
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+
+    await loseResponse("Проверка закрытия окна");
+    await page.keyboard.press("Escape");
+    await page.locator("#inbox-dialog").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.getElementById("inbox-compose-status").textContent === "");
+    await page.locator("#inbox-open").click();
+    await openChat("Анна Петрова");
+    assert.equal(await feedback.textContent(), "");
+
+    await loseResponse("Проверка отзыва доступа");
+    db.granted.delete(123);
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator("#inbox-open").waitFor({ state: "hidden" });
+    assert.equal(await feedback.textContent(), "");
+    assert.equal(await page.locator("[data-inbox-retry]").count(), 0);
+  });
+});
+
+test("A late send failure cannot add a warning after leaving and reopening the same chat", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page } = await createPage(123);
+    const openChat = async () => {
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      await page.locator('[data-inbox-message="202"]').waitFor();
+    };
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({
+        status: 503,
+        json: {},
+        headers: { "x-test-checkpoint": "late-send-failure-after-reopen" },
+      });
+    }, { times: 1 });
+    try {
+      await page.locator("#inbox-open").click();
+      await openChat();
+      await page.locator("#inbox-text").fill("Синтетическое сообщение из прежнего окна");
+      await page.locator("#inbox-send").click();
+      await started.promise;
+      await page.locator("#inbox-back").click();
+      await openChat();
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "late-send-failure-after-reopen");
+    assert.equal(await page.locator("#inbox-compose-status").textContent(), "");
+    assert.equal(await page.locator('[data-inbox-message^="pending-"]').count(), 0);
+  });
+});
+
 test("Named inbox areas are reachable by keyboard and the last message stays visible as the viewport shrinks", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.messages.push(...Array.from({ length: 18 }, (_, index) => incoming(203 + index)));
@@ -2727,12 +3021,15 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
       const bounds = await history.boundingBox();
       assert.ok(message.y + message.height <= bounds.y + bounds.height + 1);
     }
-    await history.press("Home");
-    await page.waitForFunction(() => document.getElementById("inbox-history").scrollTop === 0);
     await page.locator("#inbox-text").focus();
+    const earlierTop = await history.evaluate((node) => {
+      node.scrollTop = 230;
+      return node.scrollTop;
+    });
+    assert.equal(earlierTop, 230);
     for (const height of [430, 844]) {
       await resizeWindow(height);
-      assert.equal(await history.evaluate((node) => node.scrollTop), 0);
+      assert.equal(await history.evaluate((node) => node.scrollTop), earlierTop);
     }
 
     await page.keyboard.press("Escape");

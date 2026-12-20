@@ -31,24 +31,23 @@ class AccessDenied(PermissionError):
 
 
 async def get_principal(
-    session: AsyncSession, telegram_id: int, owner_ids: set[int]
+    session: AsyncSession, telegram_id: int, owner_ids: set[int], *, lock_grant: bool = False,
 ) -> Principal | None:
     """Owners require no User row or database lookup; dynamic grants fail closed."""
     if telegram_id in owner_ids:
         return Principal(telegram_id, "owner")
-    active = await session.scalar(
-        select(AdminGrant.id).where(
-            AdminGrant.telegram_id == telegram_id,
-            AdminGrant.revoked_at.is_(None),
-        )
+    query = select(AdminGrant.id).where(
+        AdminGrant.telegram_id == telegram_id,
+        AdminGrant.revoked_at.is_(None),
     )
+    active = await session.scalar(query.with_for_update() if lock_grant else query)
     return Principal(telegram_id, "admin") if active is not None else None
 
 
 async def require_admin(
-    session: AsyncSession, telegram_id: int, owner_ids: set[int]
+    session: AsyncSession, telegram_id: int, owner_ids: set[int], *, lock_grant: bool = False,
 ) -> Principal:
-    principal = await get_principal(session, telegram_id, owner_ids)
+    principal = await get_principal(session, telegram_id, owner_ids, lock_grant=lock_grant)
     if principal is None:
         raise AccessDenied("admin only")
     return principal

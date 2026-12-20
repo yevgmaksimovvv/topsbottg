@@ -260,17 +260,24 @@ textarea::placeholder {
 .message-editor textarea:focus-visible {
   outline: none;
 }
+.message-suffix {
+  position: relative;
+  overflow: hidden;
+}
+.message-suffix textarea {
+  text-indent: var(--period-width, 0px);
+}
 .protected-period {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 4px;
   display: flex;
   align-items: center;
   gap: 7px;
   color: var(--muted);
-  font-size: 14px;
-  padding: 7px 0;
+  white-space: nowrap;
+  pointer-events: none;
   user-select: none;
-}
-.protected-period span:first-child {
-  font-size: 13px;
 }
 .message-count {
   position: absolute;
@@ -315,6 +322,9 @@ textarea::placeholder {
   min-height: 0;
   overflow: auto;
 }
+.preview-period {
+  white-space: nowrap;
+}
 .preview-dialog {
   width: min(calc(100% - 32px), 680px);
   height: min(90dvh, var(--app-viewport-height, 90dvh));
@@ -352,7 +362,11 @@ textarea::placeholder {
 }
 .success-callout button {
   display: block;
+  width: 100%;
   margin-top: 8px;
+}
+#create-another {
+  justify-self: start;
 }
 .payout-context {
   padding: 10px 12px;
@@ -491,6 +505,20 @@ textarea::placeholder {
   appearance: none;
   text-overflow: ellipsis;
   color: var(--text);
+}
+.group-disclosure {
+  margin-top: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.group-disclosure summary {
+  width: fit-content;
+  min-height: 44px;
+  padding: 12px 0;
+  cursor: pointer;
+}
+#users-open-history {
+  margin-bottom: 6px;
 }
 .group-filter-state {
   color: var(--danger);
@@ -826,13 +854,14 @@ textarea::placeholder {
   font-size: 13px;
 }
 .toast {
-  pointer-events: none;
-  position: fixed;
-  z-index: 10;
-  top: 8px;
-  left: 50%;
-  transform: translateX(-50%);
+  position: sticky;
+  top: max(8px, env(safe-area-inset-top));
+  transform: translateY(var(--toast-offset, 0px));
+  z-index: 4;
   width: min(calc(100% - 24px), 560px);
+  margin: 0 auto 12px;
+  pointer-events: none;
+  overflow-wrap: anywhere;
   padding: 12px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -978,6 +1007,10 @@ textarea::placeholder {
   border: 0;
   background: transparent;
 }
+.admins-text-button:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
 .admins-danger {
   color: var(--danger);
 }
@@ -1027,6 +1060,9 @@ textarea::placeholder {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--danger);
+}
+.admins-feedback[data-state="loading"] {
+  color: var(--muted);
 }
 .admins-feedback:empty {
   display: none;
@@ -1573,6 +1609,14 @@ textarea::placeholder {
   font-size: 10px;
   white-space: nowrap;
 }
+.inbox-delivery-warning {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
 .inbox-failed { color: var(--danger); }
 .inbox-message-actions {
   position: absolute;
@@ -1614,7 +1658,20 @@ textarea::placeholder {
   font-size: 11px;
   color: var(--danger);
 }
-.inbox-message.has-failure .inbox-message-actions { opacity: 1; }
+.inbox-message.has-failure .inbox-message-actions {
+  opacity: 1;
+  position: static;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 5px;
+}
+.inbox-check-send {
+  align-self: flex-end;
+  min-height: 36px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
 .inbox-unread-divider {
   align-self: center;
   margin: 8px 0;
@@ -2082,6 +2139,13 @@ textarea::placeholder {
 .campaign-recipient { justify-content: space-between; font-size: 12px; }
 .campaign-recipient > span:last-child { text-align: right; }
 .campaign-recipient .campaign-error { color: var(--danger); }
+.campaign-recipient .campaign-delivery-warning { color: var(--text); font-weight: 600; }
+.campaign-retry-warning {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
 .campaign-empty { padding: 12px; color: var(--muted); font-size: 13px; }
 @media (max-width: 420px) {
   .campaign-content { padding: 12px; }
