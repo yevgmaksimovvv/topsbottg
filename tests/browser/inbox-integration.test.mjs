@@ -27,15 +27,20 @@ const draftPayout = (id) => ({
   period_end_day: 7, period_end_month: 11, recipient_count: 0,
 });
 
-async function withBackend(run) {
+async function withBackend(run, { release = null } = {}) {
+  const assets = release ? "/miniapp/releases/" + release + "/" : "/miniapp/";
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
-    const file = resolve(root, path.replace(/^\/miniapp\/?/, "") || "index.html");
+    if (path !== "/miniapp/" && !path.startsWith(assets)) return res.writeHead(404).end();
+    const file = resolve(root, path === "/miniapp/" ? "index.html" : path.slice(assets.length));
     if (file !== resolve(root, "index.html") && !file.startsWith(root + sep))
       return res.writeHead(403).end();
     try {
+      const source = await readFile(file);
       res.writeHead(200, { "Content-Type": mime[extname(file)] || "application/octet-stream" });
-      res.end(await readFile(file));
+      res.end(release && path === "/miniapp/" ? source.toString("utf8").replaceAll(
+        /\/miniapp\/(app\.js|styles\.css)\?v=[^"]+/g, assets + "$1",
+      ) : source);
     } catch { res.writeHead(404).end("Not found"); }
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -520,6 +525,10 @@ test("Conversation refresh preserves depth and anchor, batching bursts received 
       list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top + 8;
       row.focus({ preventScroll: true });
     });
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, "inbox-54-conversations.png") });
+    }
     const initialOffset = await offset();
     const before = api.requests.length;
     const nextPage = page.waitForRequest((request) => request.url().includes("cursor=2%3A50"));
@@ -824,6 +833,10 @@ test("History advances through 201 and 212 only after both are seen while the li
       "201");
     assert.equal(db.requests.filter((entry) => entry.path.endsWith("/11/read")).length, 0);
     assert.equal(unreadFor(123, 11), 2);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      await mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: resolve(screenshots, "inbox-read-gap.png") });
+    }
 
     const saved = page.waitForRequest((req) => req.method() === "POST" && req.url().endsWith("/11/read"));
     await page.locator('[data-inbox-message="201"]').scrollIntoViewIfNeeded();
@@ -1771,6 +1784,8 @@ test("Long photo history evicts offscreen Blob URLs and reloads them on demand",
     assert.equal(await page.evaluate((url) => window.__blobStats.alive.has(url), viewerUrl),
       true, "Open photo viewer must retain its Blob URL");
     await page.locator("#inbox-photo-close").click();
+    await page.locator("#inbox-back").click();
+    assert.equal(await page.evaluate(() => window.__blobStats.alive.size), 0);
     assert.deepEqual(errors, []);
   });
 });
@@ -3814,6 +3829,52 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     assert.deepEqual(errors, []);
   });
+});
+
+test("A versioned inbox binds once and sends only the draft from the selected conversation", async () => {
+  const release = "a".repeat(40);
+  await withBackend(async ({ createPage, db }) => {
+    const { page, errors } = await createPage();
+    const path = "/miniapp/releases/" + release + "/js/inbox.js";
+    await page.evaluate(async (entry) => {
+      const { bindInbox } = await import(entry);
+      bindInbox();
+      bindInbox();
+    }, path);
+    const opener = page.locator("#inbox-open");
+    const composer = page.locator("#inbox-text");
+    const back = page.locator("#inbox-back");
+    const row = (id) => page.locator('[data-inbox-conversation="' + id + '"]');
+    const requestsFor = (id, suffix, method) => db.requests.filter((entry) =>
+      entry.method === method && entry.path.endsWith("/conversations/" + id + "/" + suffix));
+    await opener.press("Enter");
+    await row(11).press("Enter");
+    await page.locator('[data-inbox-reply="201"]').click();
+    await composer.fill("Черновик первого диалога");
+    await page.locator("#inbox-file").setInputFiles({
+      name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("synthetic draft"),
+    });
+    await back.click();
+    await row(12).press("Enter");
+    await page.getByText("Сообщений пока нет.", { exact: true }).waitFor();
+    assert.equal(await composer.inputValue(), "");
+    assert.equal(await page.locator("#inbox-reply").textContent(), "");
+    assert.equal(await page.locator("#inbox-file").evaluate((file) => file.files.length), 0);
+    assert.equal(requestsFor(11, "messages", "GET").length, 1);
+    assert.equal(requestsFor(12, "messages", "GET").length, 1);
+
+    await composer.fill("Сообщение второго диалога");
+    await page.locator("#inbox-send").press("Enter");
+    await page.locator('[data-inbox-message="300"]').waitFor();
+    assert.equal(requestsFor(12, "messages", "POST").length, 1);
+    assert.equal(requestsFor(11, "messages", "POST").length, 0);
+    assert.equal(requestsFor(11, "attachments", "POST").length, 0);
+    assert.equal(db.messages.find((message) => message.id === 300).text, "Сообщение второго диалога");
+    assert.equal(await page.evaluate(() => window.Telegram.WebApp.BackButton.listenerCount), 1);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.Telegram.WebApp.BackButton.listenerCount === 0);
+    assert.deepEqual(errors, []);
+  }, { release });
 });
 
 test("A queued close preserves the reopened inbox campaign and releases its BackButton on Escape", async () => {
