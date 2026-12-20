@@ -358,7 +358,10 @@ def _chat_delivery_error(exc: Exception) -> tuple[str, bool, float | None]:
     if isinstance(exc, TelegramForbiddenError):
         return "blocked", True, None
     if isinstance(exc, TelegramBadRequest):
-        if "chat not found" in exc.message.lower():
+        message = exc.message.lower()
+        if "message to be replied not found" in message or "reply message not found" in message:
+            return "reply_unavailable", True, None
+        if "chat not found" in message:
             return "chat_not_found", True, None
         return "bad_request", True, None
     if isinstance(exc, TelegramUnauthorizedError):
