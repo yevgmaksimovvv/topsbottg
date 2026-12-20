@@ -149,6 +149,7 @@ function renderGroups() {
 function renderUsers() {
   const node = el("campaign-users");
   if (!node) return;
+  const focusedId = document.activeElement?.dataset.campaignUser;
   node.innerHTML = campaign.users.map((user) => {
     const id = Number(user.id);
     return '<label class="campaign-user"><input type="checkbox" data-campaign-user="' + id + '"' +
@@ -158,6 +159,10 @@ function renderUsers() {
   }).join("");
   if (!campaign.users.length && !campaign.userBusy)
     node.innerHTML = '<p class="campaign-empty">Пользователи не найдены.</p>';
+  if (focusedId) {
+    const checkbox = node.querySelector('[data-campaign-user="' + focusedId + '"]');
+    (checkbox || node).focus({ preventScroll: true });
+  }
   setHidden("campaign-more-users", !campaign.hasMore);
   el("campaign-more-users").disabled = campaign.userBusy;
   updateSubmit();
@@ -261,6 +266,7 @@ export function leaveCampaignScreens() {
   campaign.detail = null;
   campaign.selectedCampaignId = null;
   campaign.retryBusy = false;
+  renderDetail();
 }
 
 export function openCampaignCompose(client, onAuthError) {
@@ -450,7 +456,9 @@ async function confirmCampaign() {
 function campaignCounts(item) {
   return "В очереди: " + item.queued_count + " · Отправляется: " +
     item.sending_count + " · Доставлено: " + item.sent_count +
-    " · Ошибок: " + item.failed_count;
+    " · Ошибок: " + item.failed_count +
+    (item.delivery_outcome_uncertain_count
+      ? " · Неизвестный исход: " + item.delivery_outcome_uncertain_count : "");
 }
 
 function renderHistory() {
@@ -506,12 +514,21 @@ async function loadHistory(reset = false) {
 function renderDetail() {
   const detail = campaign.detail?.id === campaign.selectedCampaignId ? campaign.detail : null;
   setHidden("campaign-detail", campaign.selectedCampaignId == null);
+  const retryButton = el("campaign-retry-button");
+  const canRetry = Boolean(detail?.failed_count);
+  const warnOnRetry = canRetry && detail.recipients.some(
+    (recipient) => recipient.status === "failed" && recipient.delivery_outcome_uncertain,
+  );
+  retryButton.hidden = !canRetry;
+  retryButton.disabled = campaign.retryBusy;
+  setHidden("campaign-retry-warning", !warnOnRetry);
+  if (warnOnRetry) retryButton.setAttribute("aria-describedby", "campaign-retry-warning");
+  else retryButton.removeAttribute("aria-describedby");
   if (!detail) {
     message("campaign-detail-id", campaign.selectedCampaignId == null
       ? "" : "#" + campaign.selectedCampaignId);
     message("campaign-detail-summary", "");
     el("campaign-detail-recipients").replaceChildren();
-    setHidden("campaign-retry-button", true);
     return;
   }
   message("campaign-detail-id", "#" + detail.id);
@@ -522,10 +539,11 @@ function renderDetail() {
     '</strong><small>' + html(recipient.study_group_name || "Без группы") +
     '</small></span><span>' + html(statuses[recipient.status] || recipient.status) +
     (recipient.error_code ? '<small class="campaign-error">' + html(recipient.error_code) + "</small>" : "") +
+    (recipient.delivery_outcome_uncertain
+      ? '<small class="campaign-delivery-warning">' + (recipient.status === "sent"
+        ? "Возможен дубль" : "Исход попытки неизвестен") + "</small>" : "") +
     (recipient.retry_count ? '<small>Повторов: ' + Number(recipient.retry_count) + "</small>" : "") +
     "</span></div>").join("");
-  setHidden("campaign-retry-button", !detail.failed_count);
-  el("campaign-retry-button").disabled = campaign.retryBusy;
 }
 
 async function loadDetail(id) {

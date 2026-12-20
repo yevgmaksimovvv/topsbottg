@@ -17,9 +17,10 @@ from fastapi import UploadFile
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from topsbottg.attachments import MAX_ATTACHMENT_BYTES
 from topsbottg.models import ChatAttachment, ChatMessageOutbox
 
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_PHOTO_UPLOAD_BYTES = 10 * 1024 * 1024
 STAGING_QUOTA_BYTES = 256 * 1024 * 1024
 STAGING_MAX_FILES = 1024
 ORPHAN_TTL = timedelta(hours=24)
@@ -162,14 +163,17 @@ async def stage_upload(file: UploadFile, *, kind: str, root: str | Path) -> Stag
     filename = _canonical_name(file.filename, kind)
     if mime not in MIME_EXTENSIONS or Path(filename).suffix.lower() not in MIME_EXTENSIONS[mime]:
         raise UploadRejected("unsupported_file_type", 415)
-    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
-        raise UploadRejected("file_too_large", 413)
     if kind == "photo" and mime not in {"image/jpeg", "image/png"}:
         raise UploadRejected("unsupported_photo", 415)
     if kind == "voice" and mime != "audio/ogg":
         raise UploadRejected("unsupported_voice", 415)
     if kind == "document" and mime == "audio/ogg":
         raise UploadRejected("unsupported_document", 415)
+
+    size_limit = MAX_PHOTO_UPLOAD_BYTES if kind == "photo" else MAX_ATTACHMENT_BYTES
+    size_error = "telegram_photo_too_large" if kind == "photo" else "file_too_large"
+    if file.size is not None and file.size > size_limit:
+        raise UploadRejected(size_error, 413)
 
     root = Path(root)
     key = secrets.token_hex(24)
@@ -190,8 +194,8 @@ async def stage_upload(file: UploadFile, *, kind: str, root: str | Path) -> Stag
                         if not chunk:
                             break
                         size += len(chunk)
-                        if size > MAX_UPLOAD_BYTES:
-                            raise UploadRejected("file_too_large", 413)
+                        if size > size_limit:
+                            raise UploadRejected(size_error, 413)
                         if used + size > STAGING_QUOTA_BYTES:
                             raise UploadRejected("staging_quota_exceeded", 507)
                         handle.write(chunk)
@@ -199,8 +203,6 @@ async def stage_upload(file: UploadFile, *, kind: str, root: str | Path) -> Stag
                     handle.flush()
                     os.fsync(handle.fileno())
                 _validate_payload(path, kind=kind, mime=mime, filename=filename)
-                if kind == "photo" and size > 10 * 1024 * 1024:
-                    raise UploadRejected("telegram_photo_too_large", 413)
                 return StagedUpload(
                     key=key, size=size, digest=digest.hexdigest(),
                     kind=kind, mime_type=mime, filename=filename,

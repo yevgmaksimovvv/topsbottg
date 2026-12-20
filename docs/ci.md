@@ -14,11 +14,12 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 | `tests/browser/**` | `lint`, `browser` (для `nginx-csp.mjs` также `package`) |
 | `tests/js/**` | `lint` (внутри него запускаются JS-тесты) |
 | Обычные Python-тесты | `lint`, `python` |
+| `tests/conftest.py` | `lint`, `python`, `postgres`, `package` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
-| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres`, для `scripts/ci/**` все проверки) |
-| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py` | `lint`, `python`, `package` |
+| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres` и `package`, для `scripts/ci/**` все проверки) |
+| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py`, `tests/test_deploy_script.py` | `lint`, `python`, `package` |
 | `nginx/**`, `docker-compose.yml` | `python`, `package` |
-| `.env.example` | `python` |
+| `.env.example` | `python`, `package` |
 | `Dockerfile`, `.dockerignore` | `package` |
 | `.github/**`, файлы зависимостей Python и npm, `scripts/ci/**`, пути вне известных групп | Все проверки |
 
@@ -33,7 +34,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 - `migrations` — `alembic upgrade head` на новой PostgreSQL 16;
 - `package` — `nginx -t`, проверка MIME, защитных и cache-заголовков HTML/CSS/ES-модулей, API и SSE на Nginx 1.27 с локальным upstream, браузерная проверка Mini App под реальной CSP (включая blob-медиа и SSE), сборка Docker-образа и изолированное переключение веб-слотов.
 
-Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`.
+Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`. Постоянные проверки сценариев из аудита описаны в [матрице регрессий](audit-regressions.md).
 
 При ручном запуске workflow (`workflow_dispatch`) **всегда запускаются все проверки**.
 
@@ -56,6 +57,26 @@ PR никогда не деплоится. Ручной `workflow_dispatch` на
 Под блокировкой скрипт сверяет SHA с `origin/main` до резервного копирования и повторяет проверку после сборки, перед заменой контейнеров. PostgreSQL должен быть готов, а резервная копия должна пройти существующую проверку. Порядок запуска и восстановления описан в [production runbook](production.md#запуск-и-восстановление).
 
 Успешный `checks` **не означает успешный деплой**: проверяйте результат отдельной задачи `Deploy production`.
+
+### Бюджет времени выкладки
+
+Фазы записываются с фактической длительностью в секундах. Снятие фаз в Linux и интервалы ниже относятся к разным уровням ожидания. Лимиты операций не являются измерениями обычного релиза.
+
+| Фаза | Лимит операции или резерв бюджета |
+| --- | --- |
+| Проверка SHA, конфигурации, PostgreSQL, backup и подготовка worktree | 6 мин резерва. Проверка готовности БД ограничена 20 с, на backup заложено 120 с. Дамп, проверка и ожидание замка backup имеют собственные пределы. |
+| Сверка текущего HTTP-маршрута и освобождение слота | 7 мин резерва. Окно graceful shutdown Nginx — 125 с, ожидание старого поколения — 130 с плюс проверки. |
+| Сборка, миграция и проверка схемы | 11 мин резерва. Сборка — 300 с, миграция — 180 с, проверка схемы — 60 с. |
+| Замена веб-слота | До 570 с на Compose, включая остановку до 90 с и ожидание готовности до 180 с. |
+| Подготовка и проверка кандидата | 5 мин резерва. Тестовый Nginx живёт не дольше 180 с, запросы и очистка имеют собственные пределы. |
+| Замена polling и worker | До 570 с каждый, последовательно. У worker остановка до 360 с и ожидание готовности до 180 с входят в 570 с, как и 30 с запаса на пересоздание. |
+| Подтверждение маршрута, HTTP, ролей и запись маркеров | 12 мин резерва, включая возможную замену edge на первом релизе, проверку старого маршрута при откате HTTP и очистку worktree. |
+
+Сумма резервов и последовательных лимитов — 69,5 мин. Через 75 мин VPS прекращает начинать следующие фазы и завершает выкладку с кодом 76. Уже начатая операция сохраняет свой предел и штатную очистку под замком выкладки. Например, worker может ждать завершения текущего вызова Compose до 570 с, после чего на диагностику сбоя отведено ещё до 22 с. При достижении предела в середине проверки маршрута эта проверка и необходимое восстановление маршрута могут продолжиться. Лимиты отдельных операций и общий бюджет фаз не ограничивают время работы ядра, Docker Engine или всех сетевых проверок одним жёстким сроком.
+
+SSH ограничен 88 мин. Запас в 13 мин покрывает 570 с самой длинной одиночной команды Compose, 22 с диагностики и оставляет более 3 мин на служебные действия и передачу результата. Если срок истёк во время фиксации релиза, скрипт заканчивает запись взаимосвязанных маркеров и пропускает необязательную очистку worktree. Лимит job — 95 мин. После копирования (до 90 с), SSH и принудительного завершения локальных клиентов остаётся более 5 мин на checkout, настройку и окончание job. [GNU timeout](https://www.gnu.org/software/coreutils/manual/html_node/timeout-invocation.html) · [Docker Compose up](https://docs.docker.com/reference/cli/docker/compose/up/) · [GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes)
+
+При разрыве SSH выполнение на VPS может продолжиться под блокировкой. При потере подтверждения CI сообщает неопределённый исход и завершает шаг ошибкой. Перед согласованным повтором оператор сверяет блокировку, маркеры и живой маршрут по [инструкции диагностики](production.md#подключение-и-диагностика).
 
 ## Возобновление выкладки и хранение релизов
 
@@ -80,6 +101,8 @@ TOPSBOT_DEPLOY_COMPOSE_TEST=1 uv run --locked python -m pytest -q tests/test_dep
 ```
 
 ## Запуск проверок локально
+
+На macOS выполните сценарии резервирования, восстановления и выкладки по [инструкции для отдельной Linux VM](linux-tests-macos.md).
 
 ```bash
 uv sync --locked --extra dev

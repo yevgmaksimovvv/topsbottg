@@ -139,35 +139,37 @@
                 aria-label="Текст до периода"
                 data-message-part="messageBefore"
               ></textarea>
-              <div class="protected-period">
-                <svg
-                  viewBox="0 0 16 16"
-                  width="14"
-                  height="14"
-                  aria-hidden="true"
-                >
-                  <rect
-                    x="3"
-                    y="7"
-                    width="10"
-                    height="8"
-                    rx="1.5"
-                    fill="none"
-                    stroke="currentColor"
-                  />
-                  <path
-                    d="M5 7V5a3 3 0 0 1 6 0v2"
-                    fill="none"
-                    stroke="currentColor"
-                  /></svg
-                ><span id="protected-period">ДД.ММ – ДД.ММ</span>
+              <div class="message-suffix">
+                <div class="protected-period">
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    aria-hidden="true"
+                  >
+                    <rect
+                      x="3"
+                      y="7"
+                      width="10"
+                      height="8"
+                      rx="1.5"
+                      fill="none"
+                      stroke="currentColor"
+                    />
+                    <path
+                      d="M5 7V5a3 3 0 0 1 6 0v2"
+                      fill="none"
+                      stroke="currentColor"
+                    /></svg
+                  ><span id="protected-period">ДД.ММ – ДД.ММ</span>
+                </div>
+                <textarea
+                  id="message-after"
+                  rows="3"
+                  aria-label="Текст после периода"
+                  data-message-part="messageAfter"
+                ></textarea>
               </div>
-              <textarea
-                id="message-after"
-                rows="3"
-                aria-label="Текст после периода"
-                data-message-part="messageAfter"
-              ></textarea>
               <output
                 id="message-count"
                 class="message-count"
@@ -209,9 +211,11 @@
               <div
                 id="create-success"
                 class="success-callout hidden"
-                role="status"
                 tabindex="-1"
               ></div>
+              <button type="button" id="create-another" class="button button-quiet hidden" data-action="new-payout-intent">
+                Начать новую выплату
+              </button>
             </div>
           </form>
         </section>
@@ -222,7 +226,7 @@
           aria-labelledby="screen-title"
           hidden
         >
-          <div id="selection-payout-context" class="payout-context"></div>
+          <div id="selection-payout-context" class="payout-context" tabindex="-1"></div>
           <label class="search-field"
             ><span class="sr-only">Поиск пользователей по ФИО</span
             ><span aria-hidden="true">⌕</span
@@ -240,8 +244,15 @@
               </select>
             </span>
           </label>
+          <details id="selected-study-group" class="group-disclosure hidden">
+            <summary>Полное название группы</summary>
+            <div id="selected-study-group-name"></div>
+          </details>
           <div id="study-groups-state" class="group-filter-state" role="status"></div>
           <div id="users-lock-note" class="notice hidden"></div>
+          <button type="button" id="users-open-history" class="button button-quiet hidden" data-action="open-history">
+            Открыть историю
+          </button>
           <div id="users-state" class="list-state" role="status"></div>
           <div id="users-list" class="user-list" aria-live="polite"></div>
           <div id="users-more-state" class="list-state"></div>
@@ -340,6 +351,7 @@
         >
           Разослать
         </button>
+        <p id="send-retry-note" class="selection-retry-note hidden" aria-live="polite"></p>
       </aside>
     </main>
 
@@ -363,7 +375,7 @@
             <select id="inbox-group" aria-label="Фильтр группы"><option value="">Все группы</option></select>
           </div>
           <p id="inbox-list-status" class="inbox-feedback" role="status"></p>
-          <div id="inbox-conversations" class="inbox-scroll inbox-chat-list" aria-label="Диалоги"></div>
+          <div id="inbox-conversations" class="inbox-scroll inbox-chat-list" role="group" aria-label="Диалоги" tabindex="-1"></div>
           <button type="button" id="inbox-list-retry" class="button button-quiet inbox-page-button hidden">Повторить загрузку</button>
           <button type="button" id="inbox-more" class="button button-quiet inbox-page-button hidden">Загрузить ещё</button>
         </section>
@@ -394,7 +406,7 @@
                 <select id="campaign-user-filter"><option value="">Все группы</option></select>
               </div>
               <p id="campaign-user-status" class="inbox-feedback" role="status"></p>
-              <div id="campaign-users" class="campaign-users" aria-label="Найденные пользователи"></div>
+              <div id="campaign-users" class="campaign-users" role="group" aria-label="Найденные пользователи" tabindex="0"></div>
               <button type="button" id="campaign-more-users" class="button button-quiet" hidden>Ещё пользователи</button>
               <div class="campaign-selection">
                 <p id="campaign-selection" aria-live="polite"></p>
@@ -433,6 +445,7 @@
               <p id="campaign-detail-summary" class="campaign-selection"></p>
               <p id="campaign-detail-status" class="inbox-feedback" role="status"></p>
               <div id="campaign-detail-recipients" class="campaign-detail-recipients"></div>
+              <p id="campaign-retry-warning" class="campaign-retry-warning" hidden>Сообщения могли дойти. Повтор может создать дубли.</p>
               <button type="button" id="campaign-retry-button" class="button button-quiet" hidden>Повторить неуспешные</button>
             </section>
           </div>
@@ -440,10 +453,11 @@
         <section id="inbox-history-screen" class="inbox-screen" aria-labelledby="inbox-conversation-name" hidden>
           <h3 id="inbox-conversation-name" class="inbox-conversation-name" tabindex="0"></h3>
           <p id="inbox-history-status" class="inbox-feedback" role="status"></p>
-          <div id="inbox-history" class="inbox-scroll inbox-history-scroll" tabindex="0" aria-label="Сообщения диалога">
+          <div id="inbox-history" class="inbox-scroll inbox-history-scroll" role="region" tabindex="0" aria-label="Сообщения диалога">
             <button type="button" id="inbox-older" class="inbox-older-button hidden">Загрузить предыдущие сообщения</button>
             <div id="inbox-messages" class="inbox-messages"></div>
           </div>
+          <p id="inbox-retry-status" class="inbox-feedback" role="status"></p>
           <form id="inbox-composer" class="inbox-composer">
             <div id="inbox-reply" class="inbox-reply-preview"></div>
             <div id="inbox-file-preview" class="inbox-file-preview" hidden></div>
@@ -471,6 +485,24 @@
           </form>
         </section>
       </div>
+    </dialog>
+    <dialog id="inbox-retry-dialog" class="inbox-retry-dialog" aria-labelledby="inbox-retry-title">
+      <form id="inbox-retry-form">
+        <h2 id="inbox-retry-title">Повторная отправка</h2>
+        <p id="inbox-retry-recipient"></p>
+        <p id="inbox-retry-body"></p>
+        <p id="inbox-retry-quote"></p>
+        <p id="inbox-retry-uncertain" role="status" hidden>Сообщение могло дойти. Повтор может создать дубль.</p>
+        <label id="inbox-retry-file-label" hidden>
+          <span id="inbox-retry-original-file"></span>
+          <input id="inbox-retry-file" type="file" />
+        </label>
+        <p id="inbox-retry-file-status" role="status" hidden></p>
+        <div class="inbox-retry-actions">
+          <button type="button" class="button button-quiet" id="inbox-retry-cancel" autofocus>Отмена</button>
+          <button type="submit" class="button button-primary" id="inbox-retry-confirm">Отправить заново</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="inbox-photo-viewer" class="inbox-photo-viewer" aria-label="Просмотр фотографии">
       <button type="button" id="inbox-photo-close" aria-label="Закрыть просмотр" class="inbox-photo-close">×</button>

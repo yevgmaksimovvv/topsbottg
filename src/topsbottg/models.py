@@ -239,6 +239,9 @@ class ChatMessageOutbox(Base, TimestampMixin):
     )
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="queued", server_default="queued")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    outcome_uncertain: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -420,6 +423,19 @@ class Payout(Base, TimestampMixin):
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
 
 
+class PayoutSendReceipt(Base):
+    __tablename__ = "payout_send_receipts"
+    __table_args__ = (
+        CheckConstraint("recipient_count > 0", name="ck_payout_send_receipts_count"),
+    )
+
+    payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), primary_key=True)
+    actor_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    key_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    recipient_count: Mapped[int] = mapped_column(nullable=False)
+
+
 class PayoutRecipient(Base, TimestampMixin):
     __tablename__ = "payout_recipients"
     __table_args__ = (UniqueConstraint("payout_id", "user_id"),)
@@ -431,6 +447,7 @@ class PayoutRecipient(Base, TimestampMixin):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivery_retry_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
