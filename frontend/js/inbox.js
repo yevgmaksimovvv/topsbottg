@@ -1,3 +1,5 @@
+import { disableAdminControls } from "./admins.js";
+import { isUnconfirmedWrite } from "./api.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { setToast, state } from "./store.js";
 import { telegramWebApp } from "./telegram.js";
@@ -9,6 +11,7 @@ import {
 
 const inbox = {
   client: null,
+  actorId: null,
   conversations: [],
   nextCursor: null,
   listRequest: 0,
@@ -55,7 +58,14 @@ const inbox = {
   searchTimer: null,
   opener: null,
   backHandler: null,
-  sending: false,
+  sendScope: 0,
+  sending: new Map(),
+  pendingSends: new Map(),
+  replacedRetries: new Set(),
+  sentFiles: new Map(),
+  retryReview: null,
+  sendFeedbackOwners: new Map(),
+  draftEdit: 0,
   openingUser: false,
   draftFile: null,
   draftPending: null,
@@ -88,6 +98,7 @@ const statusText = {
   sending: "Отправляется",
   sent: "Отправлено",
   failed: "Ошибка отправки",
+  unconfirmed: "Результат неизвестен",
 };
 const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
 // A fixed window batches a live burst without waiting for the stream to go quiet.
@@ -227,8 +238,7 @@ function cancelRequests() {
 export function disableInboxAccess() {
   if (!inbox.client) return;
   configureInboxClient(null);
-  state.adminRole = null;
-  el("admins-open")?.classList.add("hidden");
+  disableAdminControls();
   setToast("Доступ к переписке прекращён. Откройте Mini App заново после проверки прав.", "warning");
 }
 
@@ -413,7 +423,7 @@ async function loadConversations(mode = "refresh", depth = inbox.listDepth + Num
         pagesLeft = cursor ? pagesLeft - 1 : 0;
       } catch (error) {
         if (!isCurrent() || restarted || !cursor ||
-            error?.status !== 422 || error.message !== "invalid cursor") throw error;
+            !error?.invalidCursor) throw error;
         // An expired cursor cannot be combined with rows from a new snapshot.
         restarted = true;
         mode = "refresh";
@@ -534,6 +544,7 @@ function showList({ reset = false } = {}) {
   clearTimeout(inbox.newSearchTimer);
   inbox.historyController?.abort();
   inbox.readController?.abort();
+  leaveHistory();
   inbox.current = null;
   inbox.messages = [];
   inbox.seenIncoming.clear();
@@ -559,12 +570,8 @@ function renderReply() {
   node.replaceChildren();
   if (inbox.replyTo == null) return;
   const message = inbox.messages.find((item) => item.id === inbox.replyTo);
-  if (!message) {
-    inbox.replyTo = null;
-    return;
-  }
   const line = document.createElement("span");
-  line.textContent = "Ответ на: " + (message.text || message.caption || "сообщение").slice(0, 90);
+  line.textContent = "Ответ на: " + (message?.text || message?.caption || "сообщение").slice(0, 90);
   const button = document.createElement("button");
   button.type = "button";
   button.id = "inbox-clear-reply";
@@ -830,7 +837,7 @@ function renderFilePreview() {
   preview.hidden = false;
 }
 
-function reconcileHistory(list, markup, focusFrom) {
+function reconcileHistory(list, markup, focusFrom, retryFocus) {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const oldById = new Map([...list.querySelectorAll(":scope > [data-inbox-message]")].map(
@@ -872,7 +879,7 @@ function reconcileHistory(list, markup, focusFrom) {
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
     if (node !== previous && previous) {
-      if (active === previous ||
+      if (active === previous || (previous.contains(active) && active.hasAttribute("data-inbox-retry")) ||
           (oldMedia?.contains(active) && newMedia?.querySelector(".inbox-media-unavailable"))) {
         focusFrom = active;
         focusTo = proposed;
@@ -886,6 +893,11 @@ function reconcileHistory(list, markup, focusFrom) {
     }
     prepared.push(node);
   }
+  if (retryFocus?.from === active) {
+    focusFrom = active;
+    focusTo = prepared.find((node) => node.dataset.inboxMessage === String(retryFocus.to)) ??
+      el("inbox-history");
+  }
   const retained = new Set(prepared.filter((node) => node.parentElement === list));
   const transferFocus = focusTo && document.activeElement === focusFrom;
   for (const existing of [...list.children]) {
@@ -895,10 +907,26 @@ function reconcileHistory(list, markup, focusFrom) {
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
   if (transferFocus) focusTo.focus({ preventScroll: true });
+  return transferFocus && retryFocus?.from === active ? focusTo : null;
 }
 
+function revealHistoryFocus(history, target) {
+  if (target === history) return;
+  const view = history.getBoundingClientRect();
+  const row = target.getBoundingClientRect();
+  const style = getComputedStyle(history);
+  const top = view.top + (parseFloat(style.scrollPaddingTop) || 0);
+  const bottom = view.bottom - (parseFloat(style.scrollPaddingBottom) || 0);
+  if (row.top < top || row.height > bottom - top) history.scrollTop += row.top - top;
+  else if (row.bottom > bottom) history.scrollTop += row.bottom - bottom;
+}
 
-function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
+function pendingInHistory() {
+  return [...inbox.pendingSends.values()].filter((row) =>
+    row.conversation_id === inbox.current?.id && row._hiddenScope !== inbox.sendScope);
+}
+
+function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = null } = {}) {
   const scroll = el("inbox-history");
   const list = el("inbox-messages");
   if (!scroll || !list) return;
@@ -914,7 +942,8 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
     }
   }
   const multipleAuthors = inbox.authorLabels.size > 1;
-  const markup = inbox.messages.map((message, index) => {
+  const rows = [...inbox.messages, ...pendingInHistory()];
+  const markup = rows.map((message, index) => {
     const outgoing = message.direction === "outgoing";
     const delivery = outgoing && message.delivery_status ? message.delivery_status : null;
     const retryWarningId = delivery === "failed" && message.delivery_outcome_uncertain
@@ -922,15 +951,16 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
     const body = message.text || message.caption || "";
     const isUnread = unreadStart === message.id;
     const authorId = message.author_admin_telegram_id;
-    const previous = inbox.messages[index - 1];
+    const previous = rows[index - 1];
     const showAuthor = outgoing && multipleAuthors && authorId != null &&
       (!previous || previous.direction !== "outgoing" || previous.author_admin_telegram_id !== authorId);
-    const replyId = message._replyTo || null;
+    const replyId = message.reply_to_message_id ?? message._sendRequest?.reply_to_message_id;
     const quoted = replyId != null
       ? inbox.messages.find((item) => Number(item.id) === Number(replyId))
       : message.reply_to_telegram_message_id == null ? null
         : inbox.messages.find((item) => Number(item.telegram_message_id) === Number(message.reply_to_telegram_message_id));
-    const hasReply = replyId != null || message.reply_to_telegram_message_id != null;
+    const hasReply = replyId != null || message.reply_to_telegram_message_id != null ||
+      message.delivery_error_code === "reply_unavailable";
     const quoteText = quoted?.text || quoted?.caption ||
       (quoted?.attachment ? "Вложение" : "Ответ на сообщение");
     const quote = !hasReply ? "" : quoted
@@ -941,7 +971,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       '<article class="inbox-message ' + (outgoing ? "is-outgoing" : "is-incoming") +
       (message.kind === "photo" && message.attachment?.available ? " has-photo" : "") +
       (message.kind === "voice" && message.attachment?.available ? " has-voice" : "") +
-      (delivery === "failed" ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
+      (["failed", "unconfirmed"].includes(delivery) ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
       '" tabindex="0">' +
       (showAuthor ? '<span class="inbox-message-author" title="Telegram ID: ' + text(authorId) +
         '">' + text(inbox.authorLabels.get(String(authorId))) + '</span>' : "") +
@@ -949,7 +979,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       mediaMarkup(message) +
       (body ? '<span class="inbox-message-body">' + text(body) + '</span>' : "") +
       '<span class="inbox-message-meta"><time>' + text(messageClock(message.created_at)) + '</time>' +
-      (delivery ? '<span class="inbox-delivery' + (delivery === "failed" ? ' inbox-failed' : "") +
+      (delivery ? '<span class="inbox-delivery' + (["failed", "unconfirmed"].includes(delivery) ? ' inbox-failed' : "") +
         '">' + text(statusText[delivery] || delivery) + '</span>' : "") +
       '</span>' +
       (outgoing && message.delivery_outcome_uncertain
@@ -958,21 +988,30 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
           (retryWarningId ? "Сообщение могло дойти. Повтор может создать дубль."
             : delivery === "sent" ? "Возможен дубль: исход одной из попыток неизвестен."
               : "Исход одной из попыток неизвестен. Возможна доставка.") + "</span>" : "") +
-      '<span class="inbox-message-actions">' +
-      '<button type="button" data-inbox-reply="' + text(message.id) +
-        '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +
-      (delivery === "failed" ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
-        text(message.id) + '"' + (retryWarningId ? ' aria-describedby="' + retryWarningId + '"' : "") +
-        '>' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
-      '</span></article>';
+      (delivery === "unconfirmed"
+        ? '<button type="button" class="button button-quiet inbox-check-send" data-inbox-retry="' +
+          text(message.id) + '">Сверить и повторить</button>'
+        : '<span class="inbox-message-actions">' +
+          (message._sendRequest ? "" : '<button type="button" data-inbox-reply="' + text(message.id) +
+            '" aria-label="Ответить на сообщение" title="Ответить">↶</button>') +
+          (delivery === "failed" && (!message._sendRequest || message._replyUnavailable) && !retryTaken(message)
+            ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
+              text(message.id) + '"' + (retryWarningId ? ' aria-describedby="' + retryWarningId + '"' : "") +
+              '>Отправить заново</button>' : "") + '</span>') +
+      '</article>';
   }).join("");
-  reconcileHistory(list, markup, focusFrom);
+  const focusedRetry = reconcileHistory(list, markup, focusFrom, retryFocus);
+  el("inbox-send").disabled = inbox.sending.has(inbox.current?.id);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
   if (el("inbox-older")) el("inbox-older").disabled = inbox.historyLoading;
   status("inbox-history-status", inbox.historyLoading
-    ? "Загружаем сообщения…" : inbox.historyError || (inbox.messages.length ? "" : "Сообщений пока нет."));
+    ? "Загружаем сообщения…" : inbox.historyError || (rows.length ? "" : "Сообщений пока нет."));
   renderReply();
   syncMedia();
+  if (focusedRetry) {
+    revealHistoryFocus(scroll, focusedRetry);
+    return true;
+  }
   if (preserveScroll) scroll.scrollTop = oldTop + scroll.scrollHeight - oldHeight;
   else if (atBottom || !oldHeight) scroll.scrollTop = scroll.scrollHeight;
   else scroll.scrollTop = oldTop;
@@ -1005,6 +1044,18 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     const byId = new Map(preserved.map((item) => [item.id, item]));
     for (const item of page) byId.set(item.id, item);
     inbox.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+    let retryFocus = null;
+    for (const row of page) {
+      if (row.delivery_status === "sent") inbox.sentFiles.delete(row.id);
+      // History exposes own_request_key only when the authenticated reader owns the request.
+      if (row.direction !== "outgoing" || row.author_admin_telegram_id == null ||
+          (inbox.actorId != null && row.author_admin_telegram_id !== inbox.actorId) ||
+          !["queued", "sending", "sent", "failed"].includes(row.delivery_status)) continue;
+      const attempt = inbox.pendingSends.get(row.own_request_key);
+      if (attempt?.conversation_id === conversationId && row.conversation_id === conversationId) {
+        retryFocus = acceptPending(attempt, row) ?? retryFocus;
+      }
+    }
     if (refresh && !continuous) inbox.seenIncoming.clear();
     if (!older) inbox.historyNewestId = page.at(-1)?.id ?? null;
     if (older || !refresh || !continuous) {
@@ -1021,10 +1072,12 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     for (const seenId of inbox.seenIncoming) {
       if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
     }
-    renderHistory();
-    if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
-    else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
-    else list.scrollTop = oldTop;
+    if (!renderHistory({ retryFocus })) {
+      if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
+      else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
+      else list.scrollTop = oldTop;
+    }
+    return true;
   } catch (error) {
     if (generation === inbox.historyRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.historyError = error?.message || "Не удалось загрузить сообщения.";
@@ -1033,7 +1086,8 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     if (inbox.historyController === controller) inbox.historyController = null;
     if (generation === inbox.historyRequest && client === inbox.client) {
       inbox.historyLoading = false;
-      status("inbox-history-status", inbox.historyError || (inbox.messages.length ? "" : "Сообщений пока нет."));
+      status("inbox-history-status", inbox.historyError ||
+        (inbox.messages.length || pendingInHistory().length ? "" : "Сообщений пока нет."));
       el("inbox-older").disabled = false;
       el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
       void markRead();
@@ -1115,7 +1169,7 @@ function reconcileFocusedHistory() {
   void loadSummary();
 }
 
-async function openConversation(conversation) {
+async function openConversation(conversation, fromKeyboard = false) {
   rememberListPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
@@ -1126,6 +1180,7 @@ async function openConversation(conversation) {
   inbox.historyController?.abort();
   inbox.readController?.abort();
   inbox.readController = null;
+  leaveHistory();
   inbox.current = conversation;
   clearMedia();
   inbox.messages = [];
@@ -1156,11 +1211,12 @@ async function openConversation(conversation) {
   el("inbox-text").value = "";
   resizeComposer();
   renderHistory();
-  el("inbox-text").focus();
+  if (fromKeyboard) name.focus();
+  else el("inbox-text").focus();
   await loadMessages();
 }
 
-async function openForUser(userId, user) {
+async function openForUser(userId, user, fromKeyboard) {
   if (!inbox.client || inbox.openingUser) return;
   inbox.openingUser = true;
   const generation = ++inbox.openRequest;
@@ -1174,7 +1230,7 @@ async function openForUser(userId, user) {
     const existing = inbox.conversations.find((item) => Number(item.id) === Number(result.conversation_id));
     await openConversation(existing || { id: result.conversation_id,
       user: { id: userId, full_name: user?.full_name, study_group_name: user?.study_group?.code },
-      unread_count: 0 });
+      unread_count: 0 }, fromKeyboard);
   } catch (error) {
     if (!isAbort(error) && generation === inbox.openRequest && client === inbox.client &&
         !handleRequestError(error))
@@ -1187,52 +1243,131 @@ async function openForUser(userId, user) {
   }
 }
 
-async function deliverPending(pending) {
-  if (!inbox.client || !inbox.current || inbox.sending ||
-    !pending._sendRequest || pending.delivery_status === "sending" ||
-    Number(pending.conversation_id) !== Number(inbox.current.id)) return;
+function leaveHistory() {
+  ++inbox.sendScope;
+  el("inbox-retry-dialog")?.close();
+  clearRetryReview();
+  sendFeedback("inbox-compose-status", "");
+  sendFeedback("inbox-retry-status", "");
+}
 
-  const id = inbox.current.id;
+function sendFeedback(node, message, pending = null) {
+  status(node, message);
+  if (pending) inbox.sendFeedbackOwners.set(node, pending);
+  else inbox.sendFeedbackOwners.delete(node);
+}
+
+function retryTaken(message) {
+  return inbox.replacedRetries.has(message.id) ||
+    [...inbox.pendingSends.values()].some((row) => row._retryOf === message.id);
+}
+
+function replacementFocus(from, to) {
+  const active = document.activeElement;
+  return active?.closest("[data-inbox-message]")?.dataset.inboxMessage === String(from)
+    ? { from: active, to } : null;
+}
+
+function acceptPending(pending, message) {
+  inbox.pendingSends.delete(pending._sendRequest.idempotency_key);
+  pending._accepted = true;
+  for (const [node, owner] of inbox.sendFeedbackOwners) {
+    if (owner === pending) sendFeedback(node, "");
+  }
+  if (pending._retryOf != null) inbox.replacedRetries.add(pending._retryOf);
+  // Keep a small window of local uploads available if Telegram later rejects one.
+  if (pending._sendRequest.file && message.delivery_status !== "sent") {
+    inbox.sentFiles.set(message.id, pending._sendRequest.file);
+    if (inbox.sentFiles.size > 3) inbox.sentFiles.delete(inbox.sentFiles.keys().next().value);
+  }
+  if (pending._retryOf != null) inbox.sentFiles.delete(pending._retryOf);
+  return replacementFocus(pending.id, message.id);
+}
+
+function clearSubmittedFile(pending, draftEdit) {
+  if (inbox.draftPending !== pending || inbox.draftEdit !== draftEdit) return;
+  inbox.draftFile = null;
+  inbox.draftPending = null;
+  el("inbox-file").value = "";
+  el("inbox-text").value = "";
+  inbox.replyTo = null;
+  resizeComposer();
+  renderFilePreview();
+}
+
+async function deliverPending(pending, { draftEdit = null, retry = false, retryFrom = null } = {}) {
+  const id = pending.conversation_id;
+  if (!inbox.client || inbox.current?.id !== id || inbox.sending.has(id) || pending._accepted) return;
   const client = inbox.client;
-  const send = el("inbox-send");
-  inbox.sending = true;
-  send.disabled = true;
+  const scope = inbox.sendScope;
+  const isCurrent = () => client === inbox.client && inbox.sendScope === scope && isOpen();
+  const request = pending._sendRequest;
+  const needsCheck = pending.delivery_status === "unconfirmed";
+  const feedback = retry && !needsCheck ? "inbox-retry-status" : "inbox-compose-status";
+  if (!retry && draftEdit != null) pending._draftEdit = draftEdit;
+  inbox.sending.set(id, pending);
   pending.delivery_status = "sending";
-  renderHistory();
+  renderHistory({ retryFocus: retryFrom == null ? null : replacementFocus(retryFrom, pending.id) });
+  let accepted = false;
+  let retryFocus = null;
   try {
-    const { message } = pending._sendRequest.file
-      ? await client.upload(id, pending._sendRequest)
-      : await client.send(id, pending._sendRequest);
-    if (client !== inbox.client || inbox.current?.id !== id) return;
-    if (pending._sendRequest.file && inbox.draftPending === pending) {
-      const { file, caption } = pending._sendRequest;
-      if (inbox.draftFile?.file === file && el("inbox-text").value === caption) {
-        inbox.draftFile = null;
-        inbox.draftPending = null;
-        el("inbox-file").value = "";
-        el("inbox-text").value = "";
-        inbox.replyTo = null;
-        resizeComposer();
-        renderFilePreview();
-      } else {
-        inbox.draftPending = null;
+    if (needsCheck) {
+      const loaded = await loadMessages({ refresh: true });
+      if (pending._accepted) {
+        if (isCurrent() && draftEdit != null) clearSubmittedFile(pending, draftEdit);
+        return;
+      }
+      if (!loaded || !isCurrent()) {
+        pending.delivery_status = "unconfirmed";
+        if (isCurrent()) sendFeedback(feedback,
+          "Не удалось сверить историю. Проверьте соединение и повторите сверку.", pending);
+        return;
       }
     }
-    inbox.messages = inbox.messages.filter((item) => item !== pending && item.id !== message.id);
-    inbox.messages.push({ ...message, _replyTo: pending._replyTo });
-    inbox.messages.sort((a, b) => Number(a.id) - Number(b.id));
-    status("inbox-compose-status", "");
-    renderHistory();
-  } catch (error) {
-    if (client === inbox.client && inbox.current?.id === id && !handleRequestError(error)) {
-      pending.delivery_status = "failed";
-      status("inbox-compose-status", error?.message || "Не удалось отправить. Сообщение можно повторить.");
-      renderHistory();
+    const { message } = request.file ? await client.upload(id, request) : await client.send(id, request);
+    if (client !== inbox.client) return;
+    if (pending._accepted) {
+      if (isCurrent() && draftEdit != null) clearSubmittedFile(pending, draftEdit);
+      return;
     }
+    if (!Number.isSafeInteger(message?.id)) throw new Error();
+    if (isCurrent()) {
+      // An SSE snapshot may already have a newer delivery status than the POST.
+      const snapshot = inbox.messages.find((row) => row.id === message.id);
+      retryFocus = acceptPending(pending, snapshot ?? message);
+      if (!snapshot) inbox.messages.push(message);
+      inbox.messages.sort((a, b) => a.id - b.id);
+      if (draftEdit != null) clearSubmittedFile(pending, draftEdit);
+    } else {
+      acceptPending(pending, message);
+    }
+    accepted = true;
+  } catch (error) {
+    if (client !== inbox.client || handleRequestError(error) || pending._accepted) return;
+    const uncertain = isUnconfirmedWrite(error);
+    pending.delivery_status = uncertain ? "unconfirmed" : "failed";
+    pending._replyUnavailable = error?.status === 404 && request.reply_to_message_id != null;
+    if (!isCurrent()) {
+      // A late failure must not paint an error in a view opened after the send.
+      pending._hiddenScope = inbox.sendScope;
+      return;
+    }
+    const message = pending._replyUnavailable
+      ? "Исходная цитата недоступна. Выберите действие у сообщения."
+      : uncertain ? "Сервер не подтвердил отправку. Сверьте историю через кнопку под этим сообщением."
+        : error.message;
+    sendFeedback(feedback, message, pending);
   } finally {
-    if (client === inbox.client) {
-      inbox.sending = false;
-      send.disabled = false;
+    if (inbox.sending.get(id) === pending) inbox.sending.delete(id);
+    if (client === inbox.client && inbox.current?.id === id && isOpen()) {
+      if (!isCurrent() && accepted) void loadMessages({ refresh: true });
+      else {
+        renderHistory({ retryFocus });
+        const active = document.activeElement;
+        if (needsCheck && isCurrent() && active?.dataset.inboxMessage === pending.id) {
+          active.querySelector("[data-inbox-retry]")?.focus({ preventScroll: true });
+        }
+      }
     }
   }
 }
@@ -1268,103 +1403,193 @@ function fileTooLargeText(kind) {
     : "Файл превышает 20 МБ. Выберите файл меньшего размера.";
 }
 
-function chooseAttachment(file) {
-  inbox.draftFile = file ? { file: normalizedFile(file), kind: fileKind(normalizedFile(file)) } : null;
-  inbox.draftPending = null;
-  renderFilePreview();
-  status("inbox-file-status", "");
-  if (!inbox.draftFile) return;
-  if (inbox.draftFile.file.size > maxUploadBytes(inbox.draftFile.kind)) {
-    status("inbox-file-status", fileTooLargeText(inbox.draftFile.kind));
-  } else if (!FILE_TYPES.has(inbox.draftFile.file.type)) {
-    status("inbox-file-status", "Формат файла не поддерживается.");
-  }
+function attachmentProblem(file, kind, caption) {
+  if (file.size > maxUploadBytes(kind)) return fileTooLargeText(kind);
+  if (!FILE_TYPES.has(file.type) || fileKind(file) !== kind)
+    return "Выберите файл того же типа. Этот формат не подходит.";
+  if (!file.size) return "Файл пуст.";
+  if (caption.length > 1024) return "Подпись не должна превышать 1024 символа.";
+  return "";
 }
 
-function sendAttachment(caption, replyTo = null) {
-  if (!inbox.client || !inbox.current || !inbox.draftFile || inbox.sending) return;
-  const { file, kind } = inbox.draftFile;
-  if (file.size > maxUploadBytes(kind)) {
-    status("inbox-file-status", fileTooLargeText(kind));
-    return;
-  }
-  if (!FILE_TYPES.has(file.type)) {
-    status("inbox-file-status", "Формат файла не поддерживается.");
-    return;
-  }
-  if (caption.length > 1024) {
-    status("inbox-file-status", "Подпись не должна превышать 1024 символа.");
-    return;
-  }
-  const old = inbox.draftPending;
-  if (old && old._sendRequest?.file === file &&
-      old._sendRequest.caption === caption &&
-      old._sendRequest.reply_to_message_id === replyTo) {
-    void deliverPending(old);
-    return;
-  }
-  const request = Object.freeze({
-    file, kind, caption, reply_to_message_id: replyTo, idempotency_key: key(),
-  });
+function chooseAttachment(file) {
+  ++inbox.draftEdit;
+  const normalized = file ? normalizedFile(file) : null;
+  inbox.draftFile = normalized ? { file: normalized, kind: fileKind(normalized) } : null;
+  inbox.draftPending = null;
+  renderFilePreview();
+  status("inbox-file-status", normalized ? attachmentProblem(normalized, inbox.draftFile.kind, "") : "");
+}
+
+function pendingSend(payload, retryOf = null) {
+  const request = Object.freeze({ ...payload, idempotency_key: key() });
+  const { file, kind = "text", caption = null, text = null } = request;
   const pending = {
     id: "pending-" + request.idempotency_key,
     conversation_id: inbox.current.id,
     direction: "outgoing",
-    kind,
-    text: null,
-    caption,
+    kind, text, caption,
     created_at: new Date().toISOString(),
-    author_admin_telegram_id: null,
-    telegram_message_id: null,
-    reply_to_telegram_message_id: null,
     delivery_status: "queued",
-    delivery_error_code: null,
-    attachment: { kind, filename: file.name, size: file.size, mime_type: file.type, available: false },
-    _replyTo: replyTo,
+    attachment: file ? { kind, filename: file.name, size: file.size, available: false } : null,
     _sendRequest: request,
+    _retryOf: retryOf,
   };
-  inbox.messages.push(pending);
-  inbox.draftPending = pending;
-  status("inbox-file-status", "");
-  renderHistory();
-  void deliverPending(pending);
+  inbox.pendingSends.set(request.idempotency_key, pending);
+  return pending;
 }
 
-function sendMessage(textValue, replyTo = null) {
-  if (!inbox.client || !inbox.current || inbox.sending || !textValue.trim()) return;
-  const messageKey = key();
-  const request = Object.freeze({
-    text: textValue,
-    ...(replyTo != null ? { reply_to_message_id: replyTo } : {}),
-    idempotency_key: messageKey,
-  });
-  const pending = {
-    id: "pending-" + messageKey,
-    conversation_id: inbox.current.id,
-    direction: "outgoing",
-    kind: "text",
-    text: textValue,
-    caption: null,
-    created_at: new Date().toISOString(),
-    author_admin_telegram_id: null,
-    telegram_message_id: null,
-    reply_to_telegram_message_id: null,
-    delivery_status: "queued",
-    delivery_error_code: null,
-    attachment: null,
-    _sendRequest: request,
-  };
-  inbox.messages.push(pending);
+function sendAttachment(caption, replyTo) {
+  const { file, kind } = inbox.draftFile;
+  const problem = attachmentProblem(file, kind, caption);
+  if (problem) {
+    status("inbox-file-status", problem);
+    return;
+  }
+  const old = inbox.draftPending;
+  if (old && old._sendRequest.file === file && old._sendRequest.caption === caption &&
+      old._sendRequest.reply_to_message_id === replyTo) {
+    if (old._accepted) {
+      sendFeedback("inbox-compose-status", "Это вложение уже принято к отправке. Проверьте его в истории.");
+    } else if (old._replyUnavailable) {
+      reviewRetry(old);
+    } else if (old.delivery_status === "unconfirmed") {
+      sendFeedback("inbox-compose-status", "Сверьте историю через кнопку под этим вложением.", old);
+    } else {
+      sendFeedback("inbox-compose-status", "Проверьте подпись, вложение или цитату перед отправкой.");
+    }
+    return;
+  }
+  const pending = pendingSend({ file, kind, caption, reply_to_message_id: replyTo });
+  inbox.draftPending = pending;
+  status("inbox-file-status", "");
+  void deliverPending(pending, { draftEdit: inbox.draftEdit });
+}
+
+function sendMessage(textValue, replyTo) {
+  if (!textValue.trim()) return;
+  const unconfirmed = [...inbox.pendingSends.values()].find((item) =>
+    item.conversation_id === inbox.current.id && item.delivery_status === "unconfirmed" &&
+    item._sendRequest.text === textValue && (item._sendRequest.reply_to_message_id ?? null) === replyTo);
+  if (unconfirmed) {
+    delete unconfirmed._hiddenScope;
+    sendFeedback("inbox-compose-status", "Сверьте историю через кнопку под этим сообщением.", unconfirmed);
+    renderHistory();
+    return;
+  }
+  const pending = pendingSend({ text: textValue, reply_to_message_id: replyTo });
   el("inbox-text").value = "";
   resizeComposer();
   inbox.replyTo = null;
-  renderHistory();
   void deliverPending(pending);
+}
+
+function clearRetryReview() {
+  inbox.retryReview = null;
+  for (const id of ["recipient", "body", "quote", "original-file", "file-status"]) {
+    status("inbox-retry-" + id, "");
+  }
+  const file = el("inbox-retry-file");
+  file.value = "";
+  file.removeAttribute("accept");
+  el("inbox-retry-file-label").hidden = true;
+  el("inbox-retry-file-status").hidden = true;
+  el("inbox-retry-uncertain").hidden = true;
+  const confirm = el("inbox-retry-confirm");
+  confirm.textContent = "Отправить заново";
+  confirm.disabled = true;
+  confirm.removeAttribute("aria-describedby");
+  el("inbox-retry-dialog").removeAttribute("aria-describedby");
+}
+
+function closeRetryReview() {
+  const review = inbox.retryReview;
+  el("inbox-retry-dialog").close();
+  clearRetryReview();
+  if (!review || review.scope !== inbox.sendScope || !isOpen() ||
+      document.activeElement?.closest("#inbox-history-screen")) return;
+  const row = el("inbox-messages")?.querySelector(
+    '[data-inbox-message="' + CSS.escape(String(review.message.id)) + '"]');
+  (row?.querySelector("[data-inbox-retry]") ?? row ?? el("inbox-history"))?.focus({ preventScroll: true });
+}
+
+function retryPayload(review) {
+  const reply_to_message_id = review.withoutQuote ? null : review.replyId;
+  return review.message.kind === "text"
+    ? { text: review.message.text, reply_to_message_id }
+    : { file: review.file, kind: review.message.kind, caption: review.message.caption ?? "", reply_to_message_id };
+}
+
+function sendReviewedRetry(review) {
+  const { message } = review;
+  const previous = message._sendRequest;
+  if (previous) inbox.pendingSends.delete(previous.idempotency_key);
+  const pending = pendingSend(retryPayload(review), previous ? message._retryOf : message.id);
+  if (inbox.draftPending === message) inbox.draftPending = pending;
+  for (const [node, owner] of inbox.sendFeedbackOwners) {
+    if (owner === message) inbox.sendFeedbackOwners.set(node, pending);
+  }
+  void deliverPending(pending, { retry: true, retryFrom: message.id });
+}
+
+function reviewRetry(message) {
+  if (!inbox.current || inbox.sending.has(inbox.current.id) ||
+      inbox.retryReview || retryTaken(message)) return;
+  const request = message._sendRequest;
+  if (message.delivery_status === "unconfirmed") {
+    const draftEdit = inbox.draftPending === message && message._draftEdit === inbox.draftEdit
+      ? inbox.draftEdit : null;
+    void deliverPending(message, { retry: true, draftEdit });
+    return;
+  }
+  const telegramReply = message.reply_to_telegram_message_id;
+  // Older history responses omit the local target even for failed replies.
+  const unknownQuote = !request && !Object.hasOwn(message, "reply_to_message_id") && telegramReply == null;
+  const replyId = request?.reply_to_message_id ?? message.reply_to_message_id ??
+    (telegramReply == null ? null : inbox.messages.find((row) => row.telegram_message_id === telegramReply)?.id);
+  const quoted = inbox.messages.find((row) => row.id === replyId);
+  const withoutQuote = unknownQuote || message._replyUnavailable || message.delivery_error_code === "reply_unavailable" ||
+    (telegramReply != null && replyId == null) ||
+    (quoted?.delivery_status === "failed" && quoted.telegram_message_id == null);
+  const file = request?.file ?? inbox.sentFiles.get(message.id) ?? null;
+  const needsFile = message.kind !== "text" && !file;
+  const review = { message, file, needsFile, replyId, withoutQuote, scope: inbox.sendScope };
+  if (!needsFile && !withoutQuote && !message.delivery_outcome_uncertain) {
+    sendReviewedRetry(review);
+    return;
+  }
+  inbox.retryReview = review;
+  status("inbox-retry-recipient", "Получатель: " + label(inbox.current.user));
+  status("inbox-retry-body", message.kind === "text" ? message.text : "Подпись: " + (message.caption || "без подписи"));
+  const quoteDescription = unknownQuote ? "Старая версия истории не сообщает, была ли цитата." :
+    withoutQuote ? "Исходная цитата недоступна." : replyId != null
+      ? "Цитата: " + (quoted?.text || quoted?.caption || "исходное сообщение") : "Без цитаты";
+  status("inbox-retry-quote", quoteDescription);
+  const fileInput = el("inbox-retry-file");
+  fileInput.accept = el("inbox-file").accept;
+  el("inbox-retry-file-label").hidden = !needsFile;
+  const originalName = message.attachment?.filename;
+  status("inbox-retry-original-file", originalName ? "Выберите файл. Исходный: " + originalName : "Выберите исходный файл");
+  el("inbox-retry-file-status").hidden = !file;
+  status("inbox-retry-file-status", file ? "Файл: " + file.name : "");
+  el("inbox-retry-uncertain").hidden = !message.delivery_outcome_uncertain;
+  const confirm = el("inbox-retry-confirm");
+  confirm.textContent = withoutQuote ? "Отправить без цитаты" : "Отправить заново";
+  confirm.disabled = needsFile;
+  const retryDialog = el("inbox-retry-dialog");
+  const description = message.delivery_outcome_uncertain
+    ? "inbox-retry-quote inbox-retry-uncertain" : "inbox-retry-quote";
+  retryDialog.setAttribute("aria-describedby", description);
+  confirm.setAttribute("aria-describedby", "inbox-retry-recipient " + description);
+  retryDialog.showModal();
 }
 
 function openInbox() {
   if (!inbox.client || isOpen()) return;
-  inbox.opener = document.activeElement;
+  const opener = document.activeElement;
+  // Escape can close the dialog before the browser delivers its close event.
+  cleanupClosedInbox({ restoreFocus: false });
+  inbox.opener = opener;
   dialog().showModal();
   const back = telegramWebApp()?.BackButton;
   inbox.backHandler = navigateBack;
@@ -1375,6 +1600,10 @@ function openInbox() {
 }
 
 function navigateBack() {
+  if (el("inbox-retry-dialog").open) {
+    closeRetryReview();
+    return;
+  }
   if (backFromCampaignReview()) return;
   if (!el("inbox-list-screen")?.hidden) closeInbox();
   else showList();
@@ -1383,11 +1612,17 @@ function navigateBack() {
 function closeInbox() {
   if (isOpen()) {
     dialog().close();
-    cleanup();
+    cleanupClosedInbox();
   }
 }
 
-function cleanup() {
+function cleanupClosedInbox({ restoreFocus = true } = {}) {
+  const { backHandler, opener } = inbox;
+  // A queued close event may run after the dialog has been reopened.
+  if (isOpen() || !backHandler) return;
+  inbox.backHandler = null;
+  inbox.opener = null;
+  leaveHistory();
   leaveCampaignScreens();
   cancelListRequest();
   ++inbox.historyRequest;
@@ -1397,20 +1632,35 @@ function cleanup() {
   inbox.openingUser = false;
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
-  if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
-  inbox.backHandler = null;
+  back?.offClick?.(backHandler);
   back?.hide?.();
-  if (inbox.opener?.isConnected && !inbox.opener.closest(".hidden, [hidden]"))
-    inbox.opener.focus();
-  inbox.opener = null;
   clearMedia();
+  if (!restoreFocus) return;
+  const active = document.activeElement;
+  // Native close can restore focus before this handler runs. A later Tab takes precedence.
+  if (active && active !== document.body && active !== document.documentElement && !dialog()?.contains(active)) return;
+  if (opener?.isConnected && !opener.closest(".hidden, [hidden]")) opener.focus();
 }
 
-export function configureInboxClient(client) {
+export function syncInboxViewport(updateViewport) {
+  const history = el("inbox-history");
+  const height = history?.clientHeight;
+  const wasAtBottom = height && history.scrollHeight - history.scrollTop - height <= 2;
+  updateViewport();
+  // Keep the last message visible when the keyboard shrinks the history.
+  if (wasAtBottom && history.clientHeight < height) history.scrollTop = history.scrollHeight;
+}
+
+export function configureInboxClient(client, { actorId = null } = {}) {
   if (client !== null && (!client || ["summary", "conversations", "users", "open", "messages", "send", "upload", "download", "read"].some((method) => typeof client[method] !== "function")))
     throw new TypeError("Inbox client does not implement contract #24");
   if (isOpen()) closeInbox();
+  inbox.sending.clear();
+  inbox.pendingSends.clear();
+  inbox.replacedRetries.clear();
+  inbox.sentFiles.clear();
   inbox.client = client;
+  inbox.actorId = client ? actorId : null;
   inbox.unread = 0;
   if (!client) {
     leaveCampaignScreens();
@@ -1420,6 +1670,12 @@ export function configureInboxClient(client) {
     inbox.messages = [];
     inbox.draftFile = null;
     inbox.draftPending = null;
+    el("inbox-send").disabled = false;
+    el("inbox-text").value = "";
+    el("inbox-file").value = "";
+    sendFeedback("inbox-compose-status", "");
+    resizeComposer();
+    renderFilePreview();
     inbox.newUsers = [];
     inbox.seenIncoming.clear();
     inbox.authorLabels.clear();
@@ -1475,12 +1731,12 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-new-user]");
     if (!row) return;
     const user = inbox.newUsers.find((item) => Number(item.id) === Number(row.dataset.inboxNewUser));
-    if (user) void openForUser(user.id, user);
+    if (user) void openForUser(user.id, user, event.detail === 0);
   });
   dialog()?.addEventListener("cancel", (event) => {
     if (backFromCampaignReview()) event.preventDefault();
   });
-  dialog()?.addEventListener("close", cleanup);
+  dialog()?.addEventListener("close", () => cleanupClosedInbox());
   el("inbox-search")?.addEventListener("input", (event) => {
     inbox.query = event.target.value;
     resetList({ debounce: true });
@@ -1511,7 +1767,7 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;
     const item = inbox.conversations.find((conversation) => conversation.id === Number(row.dataset.inboxConversation));
-    if (item) void openConversation(item);
+    if (item) void openConversation(item, event.detail === 0);
   });
   el("inbox-history")?.addEventListener("click", (event) => {
     const reply = event.target.closest("[data-inbox-reply]");
@@ -1560,18 +1816,17 @@ export function bindInbox() {
     if (reply) {
       const message = inbox.messages.find((item) => String(item.id) === reply.dataset.inboxReply);
       if (message && Number.isInteger(Number(message.id))) {
+        ++inbox.draftEdit;
         inbox.replyTo = Number(message.id);
         renderReply();
         el("inbox-text").focus();
       }
     }
     if (retry) {
-      const message = inbox.messages.find((item) => String(item.id) === retry.dataset.inboxRetry);
-      if (message?.delivery_status === "failed") {
-        if (message._sendRequest) void deliverPending(message);
-        else if (message.kind === "text" && message.text) sendMessage(message.text);
-        else status("inbox-compose-status", "Для повторной отправки вложения выберите исходный файл.");
-      }
+      const id = retry.dataset.inboxRetry;
+      const message = inbox.pendingSends.get(id.slice("pending-".length)) ??
+        inbox.messages.find((item) => String(item.id) === id);
+      if (message && ["failed", "unconfirmed"].includes(message.delivery_status)) reviewRetry(message);
     }
   });
   el("inbox-history")?.addEventListener("scroll", (event) => {
@@ -1585,11 +1840,45 @@ export function bindInbox() {
   window.addEventListener("focus", reconcileFocusedHistory);
   el("inbox-reply")?.addEventListener("click", (event) => {
     if (!event.target.closest("#inbox-clear-reply")) return;
+    ++inbox.draftEdit;
     inbox.replyTo = null;
     renderReply();
     el("inbox-text").focus();
   });
-  el("inbox-text")?.addEventListener("input", resizeComposer);
+  el("inbox-text")?.addEventListener("input", () => {
+    ++inbox.draftEdit;
+    resizeComposer();
+  });
+  el("inbox-retry-dialog")?.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeRetryReview();
+  });
+  el("inbox-retry-cancel")?.addEventListener("click", closeRetryReview);
+  el("inbox-retry-file")?.addEventListener("change", (event) => {
+    const review = inbox.retryReview;
+    if (!review) return;
+    const selected = event.target.files?.[0];
+    const file = selected ? normalizedFile(selected) : null;
+    const error = file ? attachmentProblem(file, review.message.kind, review.message.caption ?? "") : "";
+    review.file = error ? null : file;
+    el("inbox-retry-confirm").disabled = !review.file;
+    el("inbox-retry-file-status").hidden = !file;
+    status("inbox-retry-file-status", error || (file ? "Выбран файл: " + file.name : ""));
+  });
+  el("inbox-retry-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const review = inbox.retryReview;
+    if (!review || review.scope !== inbox.sendScope || inbox.sending.has(inbox.current?.id) ||
+        (review.needsFile && !review.file)) return;
+    const source = review.message;
+    const latest = inbox.messages.find((row) => row.id === source.id);
+    // Delivery can change while the confirmation is open.
+    const stillFailed = source._sendRequest ? inbox.pendingSends.has(source._sendRequest.idempotency_key)
+      : latest?.delivery_status === "failed" && !retryTaken(source);
+    closeRetryReview();
+    if (stillFailed) sendReviewedRetry(review);
+    else sendFeedback("inbox-retry-status", "Состояние сообщения изменилось. Проверьте историю.");
+  });
   el("inbox-photo-close")?.addEventListener("click", () => el("inbox-photo-viewer")?.close());
   el("inbox-photo-viewer")?.addEventListener("close", (event) => {
     delete event.target.dataset.mediaId;
@@ -1603,6 +1892,7 @@ export function bindInbox() {
   });
   el("inbox-file-preview")?.addEventListener("click", (event) => {
     if (!event.target.closest("#inbox-remove-file")) return;
+    ++inbox.draftEdit;
     inbox.draftFile = null;
     inbox.draftPending = null;
     el("inbox-file").value = "";
@@ -1610,7 +1900,8 @@ export function bindInbox() {
   });
   el("inbox-composer")?.addEventListener("submit", (event) => {
     event.preventDefault();
-    status("inbox-compose-status", "");
+    if (!inbox.client || !inbox.current || inbox.sending.has(inbox.current.id)) return;
+    sendFeedback("inbox-compose-status", "");
     if (inbox.draftFile) sendAttachment(el("inbox-text").value, inbox.replyTo);
     else void sendMessage(el("inbox-text").value, inbox.replyTo);
   });

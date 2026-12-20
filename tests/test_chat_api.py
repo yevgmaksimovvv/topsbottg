@@ -149,7 +149,8 @@ async def test_history_message_contract_and_backwards_cursor(
     assert set(msg) == {
         "id", "conversation_id", "direction", "kind", "text", "caption", "created_at",
         "author_admin_telegram_id", "telegram_message_id", "reply_to_telegram_message_id",
-        "delivery_status", "delivery_error_code", "delivery_outcome_uncertain", "attachment",
+        "reply_to_message_id", "own_request_key", "delivery_status", "delivery_error_code",
+        "delivery_outcome_uncertain", "attachment",
     }
     assert msg["attachment"] is None
     assert msg["delivery_status"] is None

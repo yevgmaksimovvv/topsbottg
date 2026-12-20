@@ -1,5 +1,5 @@
 import {
-  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout, isPayoutPreviewLoading,
+  state, canUseApi, $, payoutPeriodLabel, payoutSendMode, canSendPayout, isPayoutPreviewLoading, pendingPayoutSend,
 } from "./store.js";
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
 import {
@@ -19,7 +19,7 @@ export function renderPayoutsInto(id = "payouts-list") {
     : state.loading.payouts
       ? "Загрузка выплат…"
       : state.payoutsLoadError
-        ? `Не удалось загрузить историю: ${state.payoutsLoadError}. Повторите попытку.`
+        ? `Не удалось загрузить историю выплат. ${state.payoutsLoadError}`
         : list.length
           ? ""
           : "Выплат пока нет.";
@@ -142,35 +142,60 @@ export function renderActionState() {
     const intent = state.payoutCreateIntent;
     const loading = state.loading.createPayout;
     const completed = state.payoutCreateCompleted;
+    const needsHistory = intent?.uncertain && !intent.historyChecked;
     // Native disabling a pending submit would move keyboard focus to the document.
     b.disabled = !canUseApi();
     b.classList.toggle("hidden", completed);
     $("create-another").classList.toggle("hidden", !completed);
-    if (loading || completed) b.setAttribute("aria-disabled", "true");
+    b.tabIndex = completed || needsHistory ? -1 : 0;
+    if (loading || completed || needsHistory) b.setAttribute("aria-disabled", "true");
     else b.removeAttribute("aria-disabled");
     b.textContent = loading ? "Создаём…" : intent ? "Повторить запрос" : "Создать выплату";
     if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");
     $("create-uncertain").classList.toggle("hidden", !intent || loading);
-    $("create-uncertain-note").textContent = intent?.rejected
-      ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
-      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
-    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
+    $("create-uncertain-note").textContent = needsHistory
+      ? "Сервер не подтвердил результат. Проверьте историю выплат перед повтором."
+      : intent?.rejected
+        ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
+        : "Сервер не подтвердил результат. Проверьте историю. Если выплаты нет, повторите прежний запрос.";
+    const checkHistory = $("create-check-history");
+    checkHistory.classList.toggle("hidden", !intent);
+    checkHistory.classList.toggle("button-primary", Boolean(needsHistory));
+    checkHistory.classList.toggle("button-quiet", !needsHistory);
+    document.querySelector('#create-uncertain [data-action="new-payout-intent"]').disabled = Boolean(needsHistory);
     for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
       $(id).readOnly = Boolean(intent) || completed;
     }
   }
   const send = document.querySelector('[data-action="send-payout"]');
+  const intent = pendingPayoutSend();
+  const retrying = Boolean(intent?.retryStatus) && canUseApi();
   const canSend = canSendPayout();
   if (send) {
     const previewLoading = isPayoutPreviewLoading();
-    send.disabled = !canSend || previewLoading;
-    send.setAttribute("aria-busy", String(previewLoading));
-    send.textContent = previewLoading ? "Сверяем…" : payoutSendMode() === "additional" ? "Дорассылать" : "Разослать";
+    const retryBusy = retrying && Boolean(intent.checking);
+    // Keep the focused DOM button enabled while a retry is in flight.
+    // The send handler guards against a second POST.
+    send.disabled = !retrying && (!canSend || previewLoading);
+    if (retrying && state.loading.sendPayout) send.setAttribute("aria-disabled", "true");
+    else send.removeAttribute("aria-disabled");
+    send.setAttribute("aria-busy", String(previewLoading || retryBusy));
+    send.setAttribute("aria-describedby", retrying ? "selected-count send-retry-note" : "selected-count");
+    send.textContent = retryBusy ? "Проверяем…"
+      : retrying ? "Повторить запрос"
+        : previewLoading ? "Сверяем…"
+          : payoutSendMode() === "additional" ? "Дорассылать" : "Разослать";
+    const note = $("send-retry-note");
+    const text = intent?.retryStatus === "unavailable"
+      ? "Результат первой рассылки неизвестен. Повтор с тем же составом сейчас недоступен. Проверьте историю выплат или обновите приложение."
+      : "Результат первой рассылки неизвестен. Повтор с тем же подтверждённым составом не запустит её дважды.";
+    note.classList.toggle("hidden", !retrying);
+    if (note.textContent !== text) note.textContent = text;
   }
   $("selection-bar")?.classList.toggle(
     "hidden",
-    state.activeMobileView !== "users" || !canSend,
+    state.activeMobileView !== "users" || !(canSend || retrying),
   );
 }
 export function renderPreview() {
