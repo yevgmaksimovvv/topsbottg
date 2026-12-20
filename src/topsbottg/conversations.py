@@ -63,6 +63,26 @@ async def lock_conversation_for_message(session: AsyncSession, *, conversation_i
         raise ValueError("Conversation does not exist")
 
 
+async def lock_campaign_conversations(
+    session: AsyncSession, user_ids: list[int],
+) -> dict[int, int]:
+    """Provision one batch, then take the normal message write locks in user order."""
+    await session.execute(
+        _insert(session, Conversation)
+        .values([{"user_id": user_id} for user_id in user_ids])
+        .on_conflict_do_nothing(index_elements=[Conversation.user_id])
+    )
+    rows = (await session.execute(
+        select(Conversation.user_id, Conversation.id)
+        .where(Conversation.user_id.in_(user_ids))
+        .order_by(Conversation.user_id)
+        .with_for_update(key_share=True)
+    )).all()
+    if len(rows) != len(user_ids):
+        raise RuntimeError("Not all campaign conversations were locked")
+    return dict(rows)
+
+
 async def record_incoming_message(
     session: AsyncSession,
     *,

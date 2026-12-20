@@ -9,13 +9,13 @@ import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, insert, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from topsbottg.chat_outbox import IdempotencyConflict, create_outgoing_message
-from topsbottg.conversations import get_or_create_conversation
+from topsbottg.chat_outbox import IdempotencyConflict, insert_campaign_messages
+from topsbottg.conversations import lock_campaign_conversations
 from topsbottg.models import (
     CampaignRecipient,
     ChatMessageOutbox,
@@ -172,30 +172,29 @@ async def create_campaign(
     if not recipients:
         raise ValueError("campaign has no registered recipients")
     campaign.recipient_count = len(recipients)
-    for recipient in recipients:
-        conversation = await get_or_create_conversation(
-            session, user_id=recipient.user_id,
+    # Resolve order is by user ID. Keep that order across batches so overlapping
+    # campaigns acquire the same conversation locks in the same order.
+    batch_size = 500
+    for start in range(0, len(recipients), batch_size):
+        batch = recipients[start:start + batch_size]
+        conversations = await lock_campaign_conversations(
+            session, [recipient.user_id for recipient in batch],
         )
-        message, created = await create_outgoing_message(
-            session,
-            conversation_id=conversation.id,
-            admin_telegram_id=actor_id,
-            idempotency_key=f"\x1fcampaign:{campaign.id}:{recipient.user_id}",
-            text=payload.text,
-            source="campaign",
+        jobs = await insert_campaign_messages(
+            session, campaign_id=campaign.id, actor_id=actor_id,
+            text=payload.text, conversations=conversations,
         )
-        if not created or message.outbox is None:
-            raise RuntimeError("campaign outbox key collision")
-        session.add(CampaignRecipient(
-            campaign_id=campaign.id,
-            user_id=recipient.user_id,
-            full_name=recipient.full_name,
-            study_group_name=recipient.study_group_name,
-            conversation_id=conversation.id,
-            message_id=message.id,
-            outbox_id=message.outbox.id,
-            status="queued",
-        ))
+        snapshot = []
+        for recipient in batch:
+            conversation_id = conversations[recipient.user_id]
+            message_id, outbox_id = jobs[conversation_id]
+            snapshot.append({
+                "campaign_id": campaign.id, "user_id": recipient.user_id,
+                "full_name": recipient.full_name, "study_group_name": recipient.study_group_name,
+                "conversation_id": conversation_id, "message_id": message_id,
+                "outbox_id": outbox_id, "status": "queued",
+            })
+        await session.execute(insert(CampaignRecipient), snapshot)
     queue_admin_event(session, "chat.changed", {})
     await session.flush()
     return campaign, True
@@ -310,7 +309,8 @@ async def retry_failed_campaign(
     if failed_jobs:
         recipients = await session.scalars(
             select(CampaignRecipient)
-            .where(CampaignRecipient.outbox_id.in_(failed_jobs))
+            .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
+            .where(CampaignRecipient.campaign_id == campaign.id, ChatMessageOutbox.status == "failed")
             .execution_options(populate_existing=True)
         )
         failed = [(recipient, failed_jobs[recipient.outbox_id]) for recipient in recipients]
