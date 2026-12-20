@@ -1219,7 +1219,7 @@ test("SSE reconnect clears a selected payout deleted by another admin", async ()
     await page.locator('.payout-row[data-payout-id="42"]').click();
     const currentPayout = page.locator("#history-current-context");
     await currentPayout.getByText("Текущая: #42").waitFor();
-    assert.equal(await currentPayout.locator('[data-action="delete-payout"]').count(), 1);
+    assert.equal(await currentPayout.locator('[data-action="delete-payout"]').count(), 0);
     await page.waitForFunction(() => window.__sse?.length === 1);
 
     let resumeReconnect;
@@ -1234,8 +1234,11 @@ test("SSE reconnect clears a selected payout deleted by another admin", async ()
     try {
       await page.evaluate(() => window.__sse.at(-1).onerror());
       assert.equal(await otherAdmin.evaluate(async () => {
-        const { deleteSelectedPayout } = await import("/miniapp/js/api.js");
-        return deleteSelectedPayout(42);
+        // An older client can still hide a draft while this tab is offline.
+        const { state } = await import("/miniapp/js/store.js");
+        return (await fetch("/api/admin/payouts/42?expected_status=draft", {
+          method: "DELETE", headers: { "X-Telegram-Init-Data": state.initData },
+        })).ok;
       }), true);
     } finally {
       resumeReconnect();

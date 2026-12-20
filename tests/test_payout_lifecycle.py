@@ -115,3 +115,25 @@ async def test_archive_payout_preserves_payments_and_history(
     async with session_factory() as session:
         actions = await session.scalars(select(AuditLog.id).where(AuditLog.action == "archive_payout"))
         assert len(actions.all()) == int(code == 200)
+
+
+async def test_single_card_refresh_requires_access_and_falls_back_on_state_change(
+    client, session_factory, admin_init_data, non_admin_init_data,
+):
+    payout, _, rows = await make_payout(session_factory, "sent")
+    path = f"/api/admin/payouts/{payout.id}"
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    params = {"include_replies": "false", "check_recipient_id": rows[1].id, "check_status": "sent"}
+    denied = await client.get(path, params=params, headers={"X-Telegram-Init-Data": non_admin_init_data})
+    assert denied.status_code == 403
+    result = await client.get(path, params=params, headers=headers)
+    assert result.json() == {
+        "payout_id": payout.id, "status": "sent", "checked_recipient": {
+            "id": rows[1].id, "payment_profile_snapshot": rows[1].payment_profile_snapshot,
+            "payment_snapshot_version": 3,
+        },
+    }
+    for change in ({"check_recipient_id": rows[0].id}, {"check_status": "partially_failed"},
+                   {"check_recipient_id": 100000}, {"include_replies": "true"}):
+        response = await client.get(path, params=params | change, headers=headers)
+        assert [row["id"] for row in response.json()["recipients"]] == [row.id for row in rows]

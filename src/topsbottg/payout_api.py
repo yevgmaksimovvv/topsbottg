@@ -275,6 +275,9 @@ def register_payout_routes(
     @app.get("/api/admin/payouts/{payout_id}")
     async def admin_payout_detail(
         payout_id: int,
+        include_replies: bool = True,
+        check_recipient_id: int | None = Query(default=None, gt=0),
+        check_status: Literal["sent", "partially_failed"] | None = None,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> dict[str, object]:
@@ -282,8 +285,30 @@ def register_payout_routes(
         payout = await get_payout(session, payout_id)
         if payout is None:
             raise HTTPException(status_code=404, detail="payout not found")
+        # A single expanded card needs only its current snapshot. Fall back to the
+        # complete response on any lifecycle change, missing row or payment.
+        if check_recipient_id and check_status and payout.status == check_status and not include_replies:
+            row = (await session.execute(
+                select(PayoutRecipient.payment_profile_snapshot, PayoutRecipient.payment_snapshot_version)
+                .join(Payout, Payout.id == PayoutRecipient.payout_id)
+                .where(
+                    Payout.id == payout_id, Payout.deleted_at.is_(None), Payout.archived_at.is_(None),
+                    Payout.status == check_status, PayoutRecipient.id == check_recipient_id,
+                    PayoutRecipient.status == "payment_received",
+                )
+            )).one_or_none()
+            if row is not None:
+                return {"payout_id": payout_id, "status": check_status, "checked_recipient": {
+                    "id": check_recipient_id, "payment_profile_snapshot": row.payment_profile_snapshot,
+                    "payment_snapshot_version": row.payment_snapshot_version,
+                }}
+            await session.refresh(payout)
+            if payout.deleted_at is not None:
+                raise HTTPException(status_code=404, detail="payout not found")
         recipients = await get_payout_recipients(session, payout_id)
-        replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
+        replies = (await get_latest_replies_for_recipients(
+            session, [recipient.id for recipient in recipients]
+        )) if include_replies else {}
         return {
             "payout": serialize_payout(payout, recipients),
             "recipients": [

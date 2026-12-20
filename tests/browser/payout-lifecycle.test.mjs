@@ -304,3 +304,30 @@ for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
     });
   });
 }
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`one expanded payment checks only its snapshot in ${engineName}`, async () => {
+    await withHistory({ engine }, async ({ page, changeStatus, emitPayoutChanged }) => {
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.route(/\/payouts\/72\?.*check_recipient_id=11/, async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        assert.equal(query.get("include_replies"), "false");
+        assert.equal(query.get("check_status"), "partially_failed");
+        return route.fulfill({ json: {
+          payout_id: 72, status: "partially_failed",
+          checked_recipient: { id: 11, payment_snapshot_version: 2,
+            payment_profile_snapshot: { raw_payment_details: "Новый банк · +79000000022" } },
+        } });
+      });
+      await page.locator('[data-expand-recipient="11"]').click();
+      await page.getByText("Новый банк · +79000000022").waitFor();
+      await page.getByText(/Реквизиты изменились/).waitFor();
+      changeStatus("completed");
+      await emitPayoutChanged();
+      await page.locator('[data-filter="payable"]').filter({ hasText: "Не оплачено" }).click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["11", "12"]);
+      assert.equal(await page.locator('[data-copy-recipient], [data-action="mark-paid"]').count(), 0);
+    });
+  });
+}

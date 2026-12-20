@@ -2095,7 +2095,7 @@ test("A late payment success does not replace access denial", async () => {
     try {
       await page.locator("#dialog-confirm").click();
       await started;
-      await page.route("**/api/admin/payouts/38", (route) =>
+      await page.route("**/api/admin/payouts/38?*", (route) =>
         route.fulfill({ status: 403, json: { detail: "admin only" } }),
         { times: 1 },
       );
@@ -2419,7 +2419,7 @@ test("Payout notifications stay visible after actions on scrolled screens", asyn
     await assertVisibleToast(copyPhone);
 
     await page.locator('[data-mobile-view="composer"]').click();
-    await page.route("**/api/admin/payouts/39", (route) =>
+    await page.route("**/api/admin/payouts/39?*", (route) =>
       route.fulfill({ status: 403, json: { detail: "admin only" } }),
     );
     await action.press("Enter");

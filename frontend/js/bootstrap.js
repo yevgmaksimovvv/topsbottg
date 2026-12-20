@@ -133,10 +133,10 @@ async function copyRecipientPhone(recipientId, payoutId) {
   renderApp();
 }
 
-function refreshRecipientDetails() {
+function refreshRecipientDetails(checkId = null) {
   const payout = state.selectedPayoutDetail?.payout;
   if (!["sending", "sent", "partially_failed"].includes(payout?.status)) return;
-  void scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
+  void scheduleSelectedPayoutRefresh({ checkId, repeatIfBusy: false });
 }
 
 function bindEvents() {
@@ -159,7 +159,7 @@ function bindEvents() {
     }
     state.expandedRecipients.add(id);
     if (state.recipients.some((recipient) =>
-      Number(recipient.id) === id && recipient.status === "payment_received")) refreshRecipientDetails();
+      Number(recipient.id) === id && recipient.status === "payment_received")) refreshRecipientDetails(id);
     renderRecipients();
   });
   document.addEventListener("input", (event) => {

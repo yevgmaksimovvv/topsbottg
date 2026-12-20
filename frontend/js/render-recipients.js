@@ -22,8 +22,13 @@ function statusClass(status) {
   return "";
 }
 
-function visibleRecipients() {
-  const match = matches[state.recipientFilter] || matches.all;
+function isUnpaid(recipient) {
+  return !["paid", "cancelled"].includes(recipient.status);
+}
+
+function visibleRecipients(isFinal) {
+  const match = isFinal && state.recipientFilter === "payable"
+    ? isUnpaid : matches[state.recipientFilter] || matches.all;
   const attention = [];
   const waiting = [];
   const settled = [];
@@ -154,8 +159,8 @@ export function renderRecipientsInto() {
   const settled = ["completed", "cancelled"].includes(payoutStatus);
   const counts = { all: state.recipients.length, payable: 0, awaiting: 0, paid: 0, problems: 0 };
   for (const recipient of state.recipients) {
-    if (matches.payable(recipient)) counts.payable++;
-    else if (matches.paid(recipient)) counts.paid++;
+    if (settled ? isUnpaid(recipient) : matches.payable(recipient)) counts.payable++;
+    if (matches.paid(recipient)) counts.paid++;
     else if (matches.awaiting(recipient)) counts.awaiting++;
     else if (matches.problems(recipient)) counts.problems++;
   }
@@ -211,7 +216,7 @@ export function renderRecipientsInto() {
     root.dataset.renderFilter !== filter;
   if (rebuild) root.replaceChildren();
 
-  const recipients = visibleRecipients();
+  const recipients = visibleRecipients(settled);
   const now = Date.now();
   let nextRetry = Infinity;
   clearTimeout(retryDeadlineTimer);
