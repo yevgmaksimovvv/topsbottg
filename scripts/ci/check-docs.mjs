@@ -106,6 +106,47 @@ function headingSlug(heading) {
     .toLowerCase().trim().replace(/ /gu, "-").replace(/[^\p{L}\p{N}\p{M}_-]/gu, "");
 }
 
+const quotePrefix = /^ {0,3}> ?/u;
+const itemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?! )/u;
+
+function openFence(source, ancestors) {
+  const containers = [...ancestors];
+  for (;;) {
+    const quote = quotePrefix.exec(source);
+    if (quote) {
+      containers.push(">");
+      source = source.slice(quote[0].length);
+      continue;
+    }
+    const item = itemPrefix.exec(source);
+    if (!item) break;
+    containers.push(item[0].length);
+    source = source.slice(item[0].length);
+  }
+
+  const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(source);
+  if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+    return { marker: marker[1], containers };
+  }
+}
+
+function continueContainers(source, containers) {
+  let matched = 0;
+  // Quote markers remain visible on continued lines. List markers become indentation.
+  for (const container of containers) {
+    if (container === ">") {
+      const quote = quotePrefix.exec(source);
+      if (!quote) break;
+      source = source.slice(quote[0].length);
+    } else {
+      if (source.trim() && !source.startsWith(" ".repeat(container))) break;
+      source = source.slice(container);
+    }
+    matched++;
+  }
+  return { source, matched };
+}
+
 function readMarkdown(text, file, report) {
   const lines = text.split(/\r?\n/u);
   const firstLine = skillFile.test(file) ? parseSkill(lines, file, report) : 0;
@@ -124,31 +165,30 @@ function readMarkdown(text, file, report) {
   }
 
   for (let index = firstLine; index < lines.length; index++) {
-    const quote = /^(?: {0,3}> ?)+/u.exec(lines[index])?.[0] ?? "";
-    const quoteMarkers = quote.match(/ {0,3}> ?/gu) ?? [];
-    const quoteDepth = quoteMarkers.length;
-    const raw = lines[index].slice(quote.length);
+    let source = lines[index];
+    let ancestors = [];
     if (fence) {
-      const containerPrefix = quoteMarkers.slice(0, fence.quoteDepth).join("");
-      const content = lines[index].slice(containerPrefix.length);
-      const indent = /^ */u.exec(content)[0].length;
-      if (quoteDepth >= fence.quoteDepth && (indent >= fence.listIndent || !content.trim())) {
-        const close = /^ {0,3}(`+|~+)[ \t]*$/u.exec(content.slice(fence.listIndent));
+      const continuation = continueContainers(source, fence.containers);
+      source = continuation.source;
+      if (continuation.matched === fence.containers.length) {
+        const close = /^ {0,3}(`+|~+)[ \t]*$/u.exec(source);
         if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) {
           fence = undefined;
         }
         continue;
       }
-      // A fenced block cannot outlive its enclosing quote or list item.
+      // The line may leave an inner container while continuing its enclosing list or quote.
+      ancestors = fence.containers.slice(0, continuation.matched);
       fence = undefined;
     }
-    const listIndent = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)]) {1,4})+/u.exec(raw)?.[0].length ?? 0;
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(raw.slice(listIndent));
-    if (!inComment && marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-      fence = { marker: marker[1], quoteDepth, listIndent };
-      previous = undefined;
-      continue;
+    if (!inComment) {
+      fence = openFence(source, ancestors);
+      if (fence) {
+        previous = undefined;
+        continue;
+      }
     }
+    const raw = source.replace(/^(?: {0,3}> ?)+/u, "");
     if (!inComment && /^(?: {4}|\t)/u.test(raw)) {
       previous = undefined;
       continue;

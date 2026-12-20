@@ -162,3 +162,32 @@ test("allows spaces around HTML anchor assignments and explicit YAML block inden
     ".agents/skills/literal/SKILL.md": "---\nname: literal\ndescription: |-2\n  Valid description.\n---\n",
   }), []);
 });
+
+test("fences keep the order of enclosing list items and block quotes", () => {
+  const markdown = [
+    "1. > ```md",
+    "   > [example](list-quote-example.md)",
+    "   > ```",
+    "",
+    "[real](after-list-quote.md)",
+    "",
+    "10. > ~~~md",
+    "    > [example](unclosed-list-quote-example.md)",
+    "    [real](still-in-list.md)",
+    "",
+    "> 1. ```md",
+    ">    [example](quote-list-example.md)",
+    ">    ```",
+    "> [real](still-in-quote.md)",
+    "",
+    "> 1. ~~~md",
+    ">    [example](unclosed-quote-list-example.md)",
+    "[real](after-quote-list.md)",
+  ].join("\n");
+  assert.deepEqual(check({ "README.md": markdown }), [
+    "README.md:5: missing repository path 'after-list-quote.md'",
+    "README.md:9: missing repository path 'still-in-list.md'",
+    "README.md:14: missing repository path 'still-in-quote.md'",
+    "README.md:18: missing repository path 'after-quote-list.md'",
+  ]);
+});
