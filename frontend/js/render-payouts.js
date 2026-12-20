@@ -1,4 +1,6 @@
 import { PAYOUT_WORKFLOW_LABELS } from "./constants.js";
+import { showConfirmation } from "./confirmation-dialog.js";
+import { PAYOUT_LIFECYCLE_ACTIONS } from "./render-common.js";
 import {
   state,
   canUseApi,
@@ -242,4 +244,85 @@ export async function sendPayout(selectedIds, confirmedIds) {
     setLoading("sendPayout", false);
     renderApp();
   }
+}
+
+function payoutLifecycleSnapshot(payout) {
+  return {
+    status: payout.status,
+    period_label: payoutPeriodLabel(payout),
+    unfinished_recipient_count: state.recipients.filter(({ status }) => status !== "paid" && status !== "cancelled").length,
+  };
+}
+
+export function confirmPayoutLifecycle(button) {
+  const operation = button.dataset.operation;
+  const transition = PAYOUT_LIFECYCLE_ACTIONS[operation];
+  const menu = button.closest("[data-payout-history-menu]");
+  const payout = state.selectedPayoutDetail?.payout;
+  const id = Number(payout?.id);
+  if (!menu?.open || Number(menu.dataset.payoutHistoryMenu) !== id ||
+      !transition?.allowed?.includes(payout?.status) || $("confirm-dialog").open || state.dialogBusy || !canUseApi()) return;
+  if (state.loading.recipients || state.recipientsLoadError) {
+    setToast(state.loading.recipients
+      ? "Дождитесь обновления статуса выплаты."
+      : "Не удалось сверить выплату. Выберите её в истории заново.", "warning");
+    renderApp();
+    return;
+  }
+  const initData = state.initData;
+  const selectionRevision = state.payoutSelectionRevision;
+  const confirmation = payoutLifecycleSnapshot(payout);
+  const body = JSON.stringify(confirmation);
+  const summary = menu.querySelector("summary");
+  menu.open = false;
+  showConfirmation({
+    title: `${transition.label}?`,
+    content: `Выплата #${id} · ${confirmation.period_label}\nНезавершённых получателей: ${confirmation.unfinished_recipient_count}.\n${transition.effect}`,
+    warning: transition.warning,
+    confirmLabel: transition.label,
+    cancelLabel: "Назад",
+    pendingMessage: transition.progress,
+    focusOrigin: summary,
+    focusFallback: `[data-payout-history-menu="${id}"] summary`,
+    onConfirm: async () => {
+      if (state.initData !== initData) return;
+      const current = state.selectedPayoutDetail?.payout;
+      if (state.payoutSelectionRevision !== selectionRevision || state.activeMobileView !== "payouts" ||
+          Number(current?.id) !== id || state.loading.recipients || state.recipientsLoadError ||
+          JSON.stringify(payoutLifecycleSnapshot(current)) !== body) {
+        setToast("Выплата изменилась. Проверьте её в истории и подтвердите действие заново.", "warning");
+        renderApp();
+        return;
+      }
+      const requestId = state.selectedPayoutRequestId;
+      const listRequestId = state.payoutsRequestId;
+      try {
+        const updated = await api(`/admin/payouts/${id}/lifecycle/${operation}`, {
+          method: "POST",
+          body,
+        });
+        if (state.initData !== initData) return;
+        if (Number(updated?.id) !== id || updated?.status !== transition.result) {
+          throw new Error("Сервер не подтвердил результат.");
+        }
+        if (Number(state.selectedPayoutId) === id && state.selectedPayoutRequestId === requestId) {
+          applySelectedPayoutSnapshot({ ...state.selectedPayoutDetail, payout: updated }, state.recipients);
+        } else if (state.payoutsRequestId === listRequestId) {
+          upsertPayoutInList(updated);
+        }
+        setToast(`Выплата #${id} ${transition.success}.`, "success");
+      } catch (error) {
+        if (state.initData !== initData) return;
+        const message = error.status === 404
+          ? "Действие недоступно. Обновите приложение и проверьте историю выплат."
+          : error.status === 409
+            ? "Выплата изменилась. Проверьте её в истории и подтвердите действие заново."
+            : "Действие не подтверждено. Проверьте историю выплат.";
+        setToast(message, "error");
+      }
+      if (Number(state.selectedPayoutId) === id) void refreshSelectedPayout({ silent: true });
+      void loadPayouts({ silent: true });
+      renderApp();
+    },
+  });
 }

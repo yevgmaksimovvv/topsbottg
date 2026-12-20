@@ -41,7 +41,7 @@ import {
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
-import { createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
+import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
 import { bindInbox, configureInboxClient } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
@@ -255,6 +255,9 @@ function bindEvents() {
           return;
         case "load-more-payouts":
           await loadPayouts({ loadMore: true });
+          return;
+        case "payout-lifecycle":
+          confirmPayoutLifecycle(action);
           return;
         case "delete-payout": {
           const payout = state.selectedPayoutDetail?.payout;
