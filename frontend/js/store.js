@@ -56,6 +56,7 @@ export const state = {
     createPayout: false,
     sendPayout: false,
     markPaid: false,
+    retryRecipient: false,
     copyRecipientPhone: false,
   },
   loadingRecipientId: null,
