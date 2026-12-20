@@ -44,6 +44,7 @@ ADMIN_ROUTES = [
         "period_end_day": 7, "period_end_month": 11,
     }),
     ("GET", "/api/admin/payouts/10", None),
+    ("GET", "/api/admin/payouts/10/summary", None),
     ("DELETE", "/api/admin/payouts/10", None),
     ("DELETE", "/api/admin/payouts/10?expected_status=sent", None),
     ("DELETE", "/api/admin/payouts/10?expected_status=invalid", None),
@@ -58,6 +59,9 @@ ADMIN_ROUTES = [
     ("POST", "/api/admin/payouts/10/send-additional", {"user_ids": [10]}),
     ("POST", "/api/admin/payouts/10/close", None),
     ("POST", "/api/admin/payouts/10/cancel", None),
+    ("POST", "/api/admin/payouts/10/lifecycle/archive", {
+        "status": "sent", "period_label": "01.11 – 07.11", "unfinished_recipient_count": 0,
+    }),
     ("POST", "/api/admin/payouts/10/lifecycle/close", {
         "status": "sent", "period_label": "01.11 – 07.11", "unfinished_recipient_count": 0,
     }),
@@ -100,7 +104,7 @@ def _route_template(path: str) -> str:
                     else "{campaign_id}" if value == "10" and parts[index - 1] == "message-campaigns"
                     else "{payout_id}" if value == "10" and parts[index - 1] == "payouts"
                     else "{recipient_id}" if value == "20" and parts[index - 1] == "recipients"
-                    else "{operation}" if parts[index - 1] == "lifecycle"
+                    else "{operation}" if parts[index - 1] == "lifecycle" and value != "archive"
                     else value for index, value in enumerate(parts))
 
 

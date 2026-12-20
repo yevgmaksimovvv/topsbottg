@@ -2412,6 +2412,7 @@ test("Payout notifications stay visible after actions on scrolled screens", asyn
 
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator('[data-expand-recipient="501"]').click();
+    await page.locator('[data-copy-recipient="501"][aria-disabled="false"]').waitFor();
     await copyPhone.scrollIntoViewIfNeeded();
     await copyPhone.press("Enter");
     await waitForToast("Номер телефона скопирован");
@@ -2438,6 +2439,7 @@ test("A sticky clipboard warning moves clear of the focused control as the page 
     await page.evaluate(() => {
       navigator.clipboard.writeText = () => Promise.reject(new Error("synthetic clipboard unavailable"));
     });
+    await page.locator('[data-copy-recipient="501"][aria-disabled="false"]').waitFor();
     await copyPhone.focus();
     await copyPhone.evaluate((button) => window.scrollBy(0, button.getBoundingClientRect().top - 12));
     const buttonTop = await copyPhone.evaluate((button) => button.getBoundingClientRect().top);

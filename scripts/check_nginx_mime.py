@@ -8,7 +8,7 @@ from urllib.request import Request, urlopen
 BASE_URL = os.environ.get("NGINX_BASE_URL", "http://127.0.0.1:18081").rstrip("/")
 MODULE_SCRIPT_RE = re.compile(r"<script\b[^>]*type=[\"']module[\"'][^>]*>", re.IGNORECASE)
 SOURCE_RE = re.compile(r"\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
-IMPORT_RE = re.compile(r"\bfrom\s*[\"']([^\"']+)[\"']")
+IMPORT_RE = re.compile(r"(?:\bfrom\s*|\bimport\s*\(\s*)[\"']([^\"']+)[\"']")
 SIDE_EFFECT_IMPORT_RE = re.compile(r"^\s*import\s*[\"']([^\"']+)[\"']", re.MULTILINE)
 JAVASCRIPT_MIME_TYPES = {"application/javascript", "text/javascript"}
 CSP = (

@@ -208,7 +208,9 @@ function bindEvents() {
     if (historyMenu && !historyMenu.contains(event.target)) historyMenu.open = false;
     const navigation = event.target.closest("[data-mobile-view]");
     if (navigation) {
+      const returning = state.activeMobileView !== "recipients" && navigation.dataset.mobileView === "recipients";
       state.activeMobileView = navigation.dataset.mobileView;
+      if (returning && state.expandedRecipients.size) refreshRecipientDetails();
       renderNavigation();
       return;
     }
