@@ -1,10 +1,11 @@
 import asyncio
+import logging
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
 
-from topsbottg.models import AuditLog, PayoutReadyNotification, User
+from topsbottg.models import AuditLog, Payout, PayoutReadyNotification, User
 from topsbottg.services import (
     add_recipients,
     claim_pending_recipients,
@@ -14,9 +15,11 @@ from topsbottg.services import (
     get_admin_events_broadcaster,
     get_payout_recipients,
     queue_payout_ready,
+    render_message_template,
     send_additional_payout,
     settle_ready_notification,
     update_payout,
+    upsert_payment_profile,
 )
 from topsbottg.worker import deliver_ready_notification, process_recipient, run_worker
 
@@ -182,6 +185,78 @@ async def test_additional_api_preserves_payment_history_and_only_queues_new_peop
     assert after["recipients"][4]["status"] == "payment_required"
     async with session_factory() as session:
         assert await claim_pending_recipients(session, limit=20) == []
+
+
+@pytest.mark.parametrize("additional", [False, True], ids=["initial", "additional"])
+async def test_payout_validates_final_notice_before_queue_and_after_profile_changes(
+    client, session_factory, admin_init_data, settings, caplog, additional
+):
+    caplog.set_level(logging.INFO)
+    previous_status = "sent" if additional else "draft"
+    old_status = "payment_received" if additional else "pending"
+    payout, users, old = await make_payout(session_factory, previous_status, (old_status,))
+    base = render_message_template(payout)
+    prefix = "Синтетический профиль\n💳"
+    available = 4096 - len(base + "\n\nПлатёжные данные:\n")
+
+    def details(length):
+        return prefix + "я" * (available + length - 4096 - len(prefix))
+
+    async with session_factory() as session:
+        for user in users[:3]:
+            # The existing row is in scope only for the initial send.
+            await upsert_payment_profile(session, user, details(4097))
+        if additional:
+            assert await queue_payout_ready(session, payout.id)
+        await session.commit()
+
+    endpoint = "send-additional" if additional else "send-selected"
+    audit_action = "send_additional_payout" if additional else "send_payout"
+    path = f"/api/admin/payouts/{payout.id}/{endpoint}"
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    selected = {"user_ids": [user.id for user in users[:5]]}
+    response = await client.post(path, headers=headers, json=selected)
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": f"Итоговое уведомление превышает 4096 символов. Проблемных получателей — {2 if additional else 3}."
+    }
+    async with session_factory() as session:
+        assert (await session.get(Payout, payout.id)).status == previous_status
+        rows = await get_payout_recipients(session, payout.id)
+        assert [(row.id, row.status) for row in rows] == [(old[0].id, old_status)]
+        assert await session.scalar(select(AuditLog.id).where(AuditLog.action == audit_action)) is None
+        if additional:
+            assert await session.scalar(select(PayoutReadyNotification.id)) is not None
+        else:
+            await upsert_payment_profile(session, users[0], details(4096))
+        for user, length in zip(users[1:4], (4095, 4096, 4096), strict=True):
+            await upsert_payment_profile(session, user, details(length))
+        await session.commit()
+
+    response = await client.post(path, headers=headers, json=selected)
+    assert response.status_code == 200
+    async with session_factory() as session:
+        await upsert_payment_profile(session, users[3], details(4097))
+        claimed = await claim_pending_recipients(session, limit=20)
+        await session.commit()
+
+    bot = FakeTelegram()
+    for recipient in claimed:
+        await process_recipient(bot, session_factory, settings, recipient.id)
+
+    assert dict(bot.messages) == {
+        **({} if additional else {users[0].telegram_id: base + "\n\nПлатёжные данные:\n" + details(4096)}),
+        users[1].telegram_id: base + "\n\nПлатёжные данные:\n" + details(4095),
+        users[2].telegram_id: base + "\n\nПлатёжные данные:\n" + details(4096),
+        users[4].telegram_id: base,
+    }
+    async with session_factory() as session:
+        rows = {row.user_id: row for row in await get_payout_recipients(session, payout.id)}
+        assert rows[users[3].id].status == "failed"
+        assert rows[users[3].id].failure_code == "local_error"
+        assert prefix.splitlines()[0] not in rows[users[3].id].failure_reason
+        assert rows[users[4].id].status == "payment_required"
+    assert prefix.splitlines()[0] not in caplog.text
 
 
 @pytest.mark.parametrize("old_state", ["claimed", "discarded", "delivered"])

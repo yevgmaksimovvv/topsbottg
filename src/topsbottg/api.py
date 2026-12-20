@@ -77,6 +77,7 @@ from topsbottg.services import (
     PayoutCreateConflict,
     PayoutDeliveryRetryConflict,
     PayoutLifecycleConflict,
+    PayoutNoticesTooLong,
     PayoutRecipientSetConflict,
     PayoutSendKeyConflict,
     SnapshotVersionConflict,
@@ -1306,6 +1307,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except InvalidAdditionalRecipients as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except PayoutNoticesTooLong as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.refresh(payout)
         recipients = await get_payout_recipients(session, payout_id)
         replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])

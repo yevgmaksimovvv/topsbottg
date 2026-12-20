@@ -593,3 +593,63 @@ async def test_first_send_replay_requires_same_admin_and_live_access(
             (await session.get(Payout, payout.id)).deleted_at = datetime.now(UTC)
             await session.commit()
         assert (await admin.post(path, json=body, headers=key)).status_code == 404
+
+
+async def test_keyed_first_send_checks_notice_only_before_queue(pg_payouts, settings, admin_headers, monkeypatch):
+    first, second, _ = pg_payouts
+    payout, users, old = await make_payout(first, "draft", ("pending",))
+    saved, selected = users[:2]
+    base = services.render_message_template(payout)
+    available = 4096 - len(base + "\n\nПлатёжные данные:\n")
+    fits = "я" * available
+    too_long = fits + "я"
+    payload = {"user_ids": [selected.id], "confirmed_user_ids": [saved.id, selected.id]}
+    path = f"/api/admin/payouts/{payout.id}/send-selected-v2"
+    headers = {"Idempotency-Key": "notice-length"}
+
+    preflight = services._validate_payout_notices
+    checked = []
+
+    async def record_preflight(session, current_payout, user_ids):
+        checked.append(sorted(user_ids))
+        await preflight(session, current_payout, user_ids)
+
+    monkeypatch.setattr(services, "_validate_payout_notices", record_preflight)
+    async with first() as session:
+        for user in (saved, selected):
+            await services.upsert_payment_profile(session, user, too_long)
+        await session.commit()
+
+    async with api_client(settings, second, admin_headers) as client:
+        response = await client.post(path, headers=headers, json=payload)
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": "Итоговое уведомление превышает 4096 символов. Проблемных получателей — 2."
+        }
+        async with first() as session:
+            assert (await session.get(Payout, payout.id)).status == "draft"
+            assert await session.get(PayoutSendReceipt, payout.id) is None
+            assert [row.id for row in await get_payout_recipients(session, payout.id)] == [old[0].id]
+            for user in (saved, selected):
+                await services.upsert_payment_profile(session, user, fits)
+            await session.commit()
+
+        accepted = await client.post(path, headers=headers, json=payload)
+        assert accepted.status_code == 200
+        assert accepted.json() == {"payout_id": payout.id, "status": "queued", "recipient_count": 2}
+        async with first() as session:
+            await services.upsert_payment_profile(session, selected, too_long)
+            await session.commit()
+
+        replay = await client.post(path, headers=headers, json=payload)
+        assert replay.status_code == 200
+        assert replay.json() == accepted.json()
+        assert checked == [sorted(payload["confirmed_user_ids"])] * 2
+
+    async with first() as session:
+        assert (await session.get(Payout, payout.id)).status == "sending"
+        assert sorted(row.user_id for row in await get_payout_recipients(session, payout.id)) == sorted(
+            payload["confirmed_user_ids"]
+        )
+        send_count = select(func.count()).select_from(AuditLog).where(AuditLog.action == "send_payout")
+        assert await session.scalar(send_count) == 1
