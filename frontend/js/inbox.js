@@ -1,7 +1,12 @@
+import { disableAdminControls } from "./admins.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { setToast, state } from "./store.js";
 import { telegramWebApp } from "./telegram.js";
-import { escapeHtml } from "./utils.js";
+import { fileSize, MAX_ATTACHMENT_BYTES } from "./inbox-attachments.js";
+import { el, label, status, text } from "./inbox-dom.js";
+import { createInboxEditor } from "./inbox-editor.js";
+import { createInboxList } from "./inbox-list.js";
+import { createInboxReadProgress } from "./inbox-read.js";
 import {
   backFromCampaignReview, bindCampaignControls, campaignsActive, leaveCampaignScreens,
   openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent,
@@ -9,25 +14,12 @@ import {
 
 const inbox = {
   client: null,
-  conversations: [],
-  nextCursor: null,
-  listRequest: 0,
-  listLoading: false,
-  listError: "",
-  listController: null,
-  listDepth: 1,
-  listRetry: null,
-  listAnchor: null,
-  listRefreshTimer: null,
-  listRefreshPending: false,
+  actorId: null,
   summaryController: null,
   summaryRequest: 0,
   historyController: null,
   openController: null,
   openRequest: 0,
-  readController: null,
-  query: "",
-  group: "",
   newQuery: "",
   newGroup: "",
   newUsers: [],
@@ -44,21 +36,13 @@ const inbox = {
   historyRequest: 0,
   historyLoading: false,
   historyError: "",
-  readThrough: 0,
-  firstUnread: null,
   historyNewestId: null,
   historyOldestId: null,
-  seenIncoming: new Set(),
   authorLabels: new Map(),
-  replyTo: null,
   unread: 0,
-  searchTimer: null,
   opener: null,
   backHandler: null,
-  sending: false,
   openingUser: false,
-  draftFile: null,
-  draftPending: null,
   mediaUrls: new Map(),
   mediaSizes: new Map(),
   mediaRequests: new Map(),
@@ -71,53 +55,51 @@ const inbox = {
 };
 let bound = false;
 
-const el = (id) => document.getElementById(id);
 const dialog = () => el("inbox-dialog");
 const isOpen = () => Boolean(dialog()?.open);
-const text = (value) => escapeHtml(String(value ?? ""));
-const time = (value) => {
-  if (!value) return "";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? ""
-    : new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
-};
-const label = (user) => user?.full_name || "Пользователь";
+const canReadHistory = () => isOpen() && !el("inbox-history-screen")?.hidden &&
+  document.visibilityState === "visible" && document.hasFocus();
+
+const conversations = createInboxList({
+  getClient: () => inbox.client,
+  isOpen,
+  canRefresh: () => !el("inbox-list-screen")?.hidden || inbox.current !== null,
+  handleRequestError,
+});
+const editor = createInboxEditor({
+  getView: () => ({ client: inbox.client, conversation: inbox.current, messages: inbox.messages }),
+  isOpen,
+  handleRequestError,
+  loadMessages,
+  renderHistory,
+  addMessage(message) {
+    inbox.messages.push(message);
+    inbox.messages.sort((a, b) => a.id - b.id);
+  },
+});
+const readProgress = createInboxReadProgress({
+  getView: () => ({
+    client: inbox.client, conversationId: inbox.current?.id, messages: inbox.messages,
+    oldestId: inbox.historyOldestId, blocked: inbox.historyLoading || inbox.historyError,
+  }),
+  canRead: canReadHistory,
+  visibleIncomingIds,
+  onSaved() {
+    renderHistory();
+    void loadSummary();
+  },
+  handleRequestError,
+});
+
 const statusText = {
   queued: "В очереди",
   sending: "Отправляется",
   sent: "Отправлено",
   failed: "Ошибка отправки",
+  unconfirmed: "Результат неизвестен",
 };
-const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
-// A fixed window batches a live burst without waiting for the stream to go quiet.
-const LIST_REFRESH_MS = 100;
-const CONVERSATION_PAGE_SIZE = 50;
-const MAX_ATTACHMENT_BYTES = 20_000_000;
-const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ITEMS = 8;
-const PHOTO_TYPES = new Set(["image/jpeg", "image/png"]);
-const FILE_TYPES = new Set([
-  "application/pdf", "application/zip", "text/plain",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ...PHOTO_TYPES, "audio/ogg",
-]);
-const bytesFormat = new Intl.NumberFormat("ru-RU");
-function fileSize(size, kind, limit = MAX_ATTACHMENT_BYTES) {
-  if (size == null) return "";
-  if (size > limit) return bytesFormat.format(size) + " Б";
-  const photo = kind === "photo";
-  const base = photo ? 1024 : 1000;
-  if (size < base) return size + " Б";
-  if (size < base * base) return (size / base).toFixed(1) + (photo ? " КиБ" : " КБ");
-  return (size / (base * base)).toFixed(1) + (photo ? " МиБ" : " МБ");
-}
-const fileKind = (file) => PHOTO_TYPES.has(file.type) ? "photo" :
-  file.type === "audio/ogg" ? "voice" : "document";
-
 function touchMedia(id) {
   const url = inbox.mediaUrls.get(id);
   if (!url) return;
@@ -199,11 +181,6 @@ export function isInboxEnabled() {
   return Boolean(inbox.client);
 }
 
-function status(nodeId, message) {
-  const node = el(nodeId);
-  if (node) node.textContent = message || "";
-}
-
 function isAbort(error) {
   return error?.name === "AbortError";
 }
@@ -218,7 +195,8 @@ function handleRequestError(error) {
 
 function cancelRequests() {
   clearMedia();
-  for (const prop of ["listController", "summaryController", "historyController", "openController", "readController", "newController"]) {
+  readProgress.reset();
+  for (const prop of ["summaryController", "historyController", "openController", "newController"]) {
     inbox[prop]?.abort();
     inbox[prop] = null;
   }
@@ -227,8 +205,7 @@ function cancelRequests() {
 export function disableInboxAccess() {
   if (!inbox.client) return;
   configureInboxClient(null);
-  state.adminRole = null;
-  el("admins-open")?.classList.add("hidden");
+  disableAdminControls();
   setToast("Доступ к переписке прекращён. Откройте Mini App заново после проверки прав.", "warning");
 }
 
@@ -259,7 +236,7 @@ async function loadSummary() {
 }
 
 function renderGroups() {
-  for (const [id, selected] of [["inbox-group", inbox.group], ["inbox-new-group", inbox.newGroup]]) {
+  for (const [id, selected] of [["inbox-group", conversations.group], ["inbox-new-group", inbox.newGroup]]) {
     const control = el(id);
     if (!control) continue;
     control.replaceChildren(new Option("Все группы", ""));
@@ -268,175 +245,6 @@ function renderGroups() {
     if (control.selectedIndex === -1) {
       control.add(new Option("Выбранная группа", selected));
       control.value = selected;
-    }
-  }
-}
-
-function renderConversations() {
-  const list = el("inbox-conversations");
-  if (!list) return;
-  const focusedId = document.activeElement?.dataset.inboxConversation;
-  const anchor = rememberListPosition();
-  list.innerHTML = inbox.conversations.map((item) => {
-    const user = item.user || {};
-    const last = item.last_message;
-    const snippet = typeof last === "string" ? last
-      : last?.text || last?.caption || (last?.kind ? "Вложение" : "Сообщений пока нет");
-    const unread = Math.max(0, Number(item.unread_count) || 0);
-    return '<button type="button" class="inbox-conversation" data-inbox-conversation="' + Number(item.id) + '">' +
-      '<span class="inbox-row-heading"><strong>' + text(label(user)) + '</strong>' +
-      '<time>' + text(time(item.last_message_at)) + '</time></span>' +
-      (user.study_group_name ? '<span class="inbox-row-subtitle">' + text(user.study_group_name) + '</span>' : "") +
-      '<span class="inbox-row-bottom"><span class="inbox-snippet">' + text(snippet) + '</span>' +
-      (unread ? '<span class="inbox-count" aria-label="Непрочитанных: ' + unread + '">' + (unread > 99 ? "99+" : unread) + '</span>' : "") +
-      '</span></button>';
-  }).join("");
-  restoreListPosition(anchor);
-  if (focusedId) {
-    const row = list.querySelector('[data-inbox-conversation="' + focusedId + '"]');
-    const viewport = list.getBoundingClientRect();
-    const bounds = row?.getBoundingClientRect();
-    // Transfer to the list itself when retaining focus would leave Enter acting on a hidden row.
-    const target = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : list;
-    target.focus({ preventScroll: true });
-  }
-}
-
-function rememberListPosition() {
-  const list = el("inbox-conversations");
-  if (el("inbox-list-screen").hidden) return inbox.listAnchor;
-  const top = list.getBoundingClientRect().top;
-  const row = list.scrollTop > 0
-    ? [...list.children].find((item) => item.getBoundingClientRect().bottom > top)
-    : null;
-  inbox.listAnchor = {
-    id: row?.dataset.inboxConversation,
-    offset: row ? row.getBoundingClientRect().top - top : 0,
-    scrollTop: list.scrollTop,
-  };
-  return inbox.listAnchor;
-}
-
-function restoreListPosition(anchor) {
-  if (!anchor || el("inbox-list-screen").hidden) return;
-  const list = el("inbox-conversations");
-  const row = list.querySelector('[data-inbox-conversation="' + anchor.id + '"]');
-  list.scrollTop = row
-    ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset
-    : anchor.scrollTop;
-}
-
-function paintListStatus() {
-  const more = el("inbox-more");
-  more?.classList.toggle("hidden", !inbox.nextCursor);
-  if (more) more.disabled = inbox.listLoading;
-  el("inbox-list-retry")?.classList.toggle("hidden", !inbox.listError);
-  status("inbox-list-status", inbox.listLoading
-    ? (inbox.conversations.length ? "" : "Загружаем диалоги…")
-    : inbox.listError || (inbox.conversations.length ? "" : "Диалогов пока нет."));
-}
-
-function clearListRefresh() {
-  clearTimeout(inbox.listRefreshTimer);
-  inbox.listRefreshTimer = null;
-  inbox.listRefreshPending = false;
-}
-
-function scheduleListRefresh() {
-  inbox.listRefreshPending = true;
-  if (inbox.listLoading || inbox.listRefreshTimer !== null) return;
-  inbox.listRefreshTimer = window.setTimeout(() => {
-    inbox.listRefreshTimer = null;
-    if (inbox.listRefreshPending && (!el("inbox-list-screen")?.hidden || inbox.current)) {
-      void loadConversations();
-    }
-  }, LIST_REFRESH_MS);
-}
-
-function cancelListRequest() {
-  ++inbox.listRequest;
-  inbox.listController?.abort();
-  inbox.listController = null;
-  inbox.listLoading = false;
-  clearTimeout(inbox.searchTimer);
-  clearListRefresh();
-}
-
-function resetList({ debounce = false } = {}) {
-  cancelListRequest();
-  inbox.conversations = [];
-  inbox.nextCursor = null;
-  inbox.listDepth = 1;
-  inbox.listError = "";
-  inbox.listRetry = null;
-  inbox.listAnchor = null;
-  el("inbox-conversations").replaceChildren();
-  if (debounce) {
-    inbox.listLoading = true;
-    paintListStatus();
-    inbox.searchTimer = window.setTimeout(() => {
-      inbox.listLoading = false;
-      void loadConversations();
-    }, SEARCH_DEBOUNCE_MS);
-  } else {
-    void loadConversations();
-  }
-}
-
-async function loadConversations(mode = "refresh", depth = inbox.listDepth + Number(mode === "more")) {
-  if (!inbox.client || !isOpen() || inbox.listLoading || (mode === "more" && !inbox.nextCursor)) return;
-  const generation = ++inbox.listRequest;
-  const client = inbox.client;
-  const controller = new AbortController();
-  inbox.listController = controller;
-  const options = { query: inbox.query, study_group_id: inbox.group, limit: CONVERSATION_PAGE_SIZE,
-    signal: controller.signal };
-  const isCurrent = () => generation === inbox.listRequest && client === inbox.client &&
-    !controller.signal.aborted && isOpen();
-
-  if (mode === "refresh") clearListRefresh();
-  inbox.listLoading = true;
-  inbox.listError = "";
-  paintListStatus();
-  try {
-    const append = mode === "more";
-    let restarted = false;
-    let cursor = append ? inbox.nextCursor : null;
-    let pagesLeft = append ? 1 : depth;
-    let byId = new Map((append ? inbox.conversations : []).map((item) => [item.id, item]));
-    do {
-      try {
-        const response = await client.conversations({ ...options, cursor });
-        if (!isCurrent()) return;
-        for (const item of response.items || []) byId.set(item.id, item);
-        cursor = response.next_cursor ?? null;
-        pagesLeft = cursor ? pagesLeft - 1 : 0;
-      } catch (error) {
-        if (!isCurrent() || restarted || !cursor ||
-            error?.status !== 422 || error.message !== "invalid cursor") throw error;
-        // An expired cursor cannot be combined with rows from a new snapshot.
-        restarted = true;
-        mode = "refresh";
-        cursor = null;
-        pagesLeft = depth;
-        byId = new Map();
-      }
-    } while (pagesLeft > 0);
-    inbox.conversations = [...byId.values()];
-    inbox.nextCursor = cursor;
-    inbox.listDepth = depth;
-    renderConversations();
-  } catch (error) {
-    if (isCurrent() && !isAbort(error) && !handleRequestError(error)) {
-      inbox.listError = error?.message || "Не удалось загрузить диалоги.";
-      inbox.listRetry = { mode, depth };
-    }
-  } finally {
-    if (isCurrent()) {
-      inbox.listController = null;
-      inbox.listLoading = false;
-      paintListStatus();
-      if (inbox.listRefreshPending) scheduleListRefresh();
     }
   }
 }
@@ -502,8 +310,8 @@ async function loadNewUsers(reset = false) {
 }
 
 function showNewDialog() {
-  rememberListPosition();
-  cancelListRequest();
+  conversations.rememberPosition();
+  conversations.cancel();
   inbox.newQuery = "";
   inbox.newGroup = "";
   inbox.newUsers = [];
@@ -524,53 +332,23 @@ function showNewDialog() {
 
 function showList({ reset = false } = {}) {
   leaveCampaignScreens();
-  clearDocumentDownloads();
-  ++inbox.historyRequest;
+  resetHistory();
   ++inbox.newRequest;
   ++inbox.openRequest;
   inbox.openController?.abort();
   inbox.openingUser = false;
   inbox.newController?.abort();
   clearTimeout(inbox.newSearchTimer);
-  inbox.historyController?.abort();
-  inbox.readController?.abort();
-  inbox.current = null;
-  inbox.messages = [];
-  inbox.seenIncoming.clear();
-  inbox.replyTo = null;
-  const anchor = inbox.listAnchor;
   el("inbox-list-screen").hidden = false;
-  restoreListPosition(anchor);
+  conversations.restorePosition();
   el("inbox-history-screen").hidden = true;
   el("inbox-new-screen").hidden = true;
   el("inbox-new").hidden = false;
   el("inbox-back").hidden = true;
   el("inbox-title").textContent = "Сообщения";
   el("inbox-search")?.focus();
-  if (reset) resetList();
-  else if (inbox.listLoading) scheduleListRefresh();
-  else void loadConversations();
+  conversations.resume({ reset });
   void loadSummary();
-}
-
-function renderReply() {
-  const node = el("inbox-reply");
-  if (!node) return;
-  node.replaceChildren();
-  if (inbox.replyTo == null) return;
-  const message = inbox.messages.find((item) => item.id === inbox.replyTo);
-  if (!message) {
-    inbox.replyTo = null;
-    return;
-  }
-  const line = document.createElement("span");
-  line.textContent = "Ответ на: " + (message.text || message.caption || "сообщение").slice(0, 90);
-  const button = document.createElement("button");
-  button.type = "button";
-  button.id = "inbox-clear-reply";
-  button.textContent = "×";
-  button.setAttribute("aria-label", "Отменить ответ");
-  node.append(line, button);
 }
 
 function messageClock(value) {
@@ -808,29 +586,7 @@ async function loadMedia(message, { download = false, focusFrom = null } = {}) {
   }
 }
 
-function renderFilePreview() {
-  const preview = el("inbox-file-preview");
-  if (!preview) return;
-  if (!inbox.draftFile) {
-    preview.hidden = true;
-    preview.replaceChildren();
-    status("inbox-file-status", "");
-    return;
-  }
-  const { file, kind } = inbox.draftFile;
-  const name = document.createElement("span");
-  name.textContent = (kind === "photo" ? "Фото: " : kind === "voice" ? "Голосовое: " : "Файл: ") +
-    file.name + " · " + fileSize(file.size, kind, maxUploadBytes(kind));
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.textContent = "×";
-  remove.setAttribute("aria-label", "Убрать вложение");
-  remove.id = "inbox-remove-file";
-  preview.replaceChildren(name, remove);
-  preview.hidden = false;
-}
-
-function reconcileHistory(list, markup, focusFrom) {
+function reconcileHistory(list, markup, focusFrom, retryFocus) {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const oldById = new Map([...list.querySelectorAll(":scope > [data-inbox-message]")].map(
@@ -872,7 +628,7 @@ function reconcileHistory(list, markup, focusFrom) {
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
     if (node !== previous && previous) {
-      if (active === previous ||
+      if (active === previous || (previous.contains(active) && active.hasAttribute("data-inbox-retry")) ||
           (oldMedia?.contains(active) && newMedia?.querySelector(".inbox-media-unavailable"))) {
         focusFrom = active;
         focusTo = proposed;
@@ -886,6 +642,11 @@ function reconcileHistory(list, markup, focusFrom) {
     }
     prepared.push(node);
   }
+  if (retryFocus?.from === active) {
+    focusFrom = active;
+    focusTo = prepared.find((node) => node.dataset.inboxMessage === String(retryFocus.to)) ??
+      el("inbox-history");
+  }
   const retained = new Set(prepared.filter((node) => node.parentElement === list));
   const transferFocus = focusTo && document.activeElement === focusFrom;
   for (const existing of [...list.children]) {
@@ -895,17 +656,28 @@ function reconcileHistory(list, markup, focusFrom) {
     if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
   });
   if (transferFocus) focusTo.focus({ preventScroll: true });
+  return transferFocus && retryFocus?.from === active ? focusTo : null;
 }
 
+function revealHistoryFocus(history, target) {
+  if (target === history) return;
+  const view = history.getBoundingClientRect();
+  const row = target.getBoundingClientRect();
+  const style = getComputedStyle(history);
+  const top = view.top + (parseFloat(style.scrollPaddingTop) || 0);
+  const bottom = view.bottom - (parseFloat(style.scrollPaddingBottom) || 0);
+  if (row.top < top || row.height > bottom - top) history.scrollTop += row.top - top;
+  else if (row.bottom > bottom) history.scrollTop += row.bottom - bottom;
+}
 
-function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
+function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = null } = {}) {
   const scroll = el("inbox-history");
   const list = el("inbox-messages");
   if (!scroll || !list) return;
   const oldHeight = scroll.scrollHeight;
   const oldTop = scroll.scrollTop;
   const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 75;
-  const unreadStart = unreadIncoming()[0]?.id;
+  const unreadStart = readProgress.unreadIncoming(inbox.messages, inbox.historyOldestId)[0]?.id;
   for (const message of inbox.messages) {
     if (message.direction !== "outgoing" || message.author_admin_telegram_id == null) continue;
     const id = String(message.author_admin_telegram_id);
@@ -914,21 +686,25 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
     }
   }
   const multipleAuthors = inbox.authorLabels.size > 1;
-  const markup = inbox.messages.map((message, index) => {
+  const rows = [...inbox.messages, ...editor.pendingInHistory()];
+  const markup = rows.map((message, index) => {
     const outgoing = message.direction === "outgoing";
     const delivery = outgoing && message.delivery_status ? message.delivery_status : null;
+    const retryWarningId = delivery === "failed" && message.delivery_outcome_uncertain
+      ? "inbox-retry-warning-" + text(message.id) : null;
     const body = message.text || message.caption || "";
     const isUnread = unreadStart === message.id;
     const authorId = message.author_admin_telegram_id;
-    const previous = inbox.messages[index - 1];
+    const previous = rows[index - 1];
     const showAuthor = outgoing && multipleAuthors && authorId != null &&
       (!previous || previous.direction !== "outgoing" || previous.author_admin_telegram_id !== authorId);
-    const replyId = message._replyTo || null;
+    const replyId = message.reply_to_message_id ?? message._sendRequest?.reply_to_message_id;
     const quoted = replyId != null
       ? inbox.messages.find((item) => Number(item.id) === Number(replyId))
       : message.reply_to_telegram_message_id == null ? null
         : inbox.messages.find((item) => Number(item.telegram_message_id) === Number(message.reply_to_telegram_message_id));
-    const hasReply = replyId != null || message.reply_to_telegram_message_id != null;
+    const hasReply = replyId != null || message.reply_to_telegram_message_id != null ||
+      message.delivery_error_code === "reply_unavailable";
     const quoteText = quoted?.text || quoted?.caption ||
       (quoted?.attachment ? "Вложение" : "Ответ на сообщение");
     const quote = !hasReply ? "" : quoted
@@ -939,7 +715,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       '<article class="inbox-message ' + (outgoing ? "is-outgoing" : "is-incoming") +
       (message.kind === "photo" && message.attachment?.available ? " has-photo" : "") +
       (message.kind === "voice" && message.attachment?.available ? " has-voice" : "") +
-      (delivery === "failed" ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
+      (["failed", "unconfirmed"].includes(delivery) ? ' has-failure' : "") + '" data-inbox-message="' + text(message.id) +
       '" tabindex="0">' +
       (showAuthor ? '<span class="inbox-message-author" title="Telegram ID: ' + text(authorId) +
         '">' + text(inbox.authorLabels.get(String(authorId))) + '</span>' : "") +
@@ -947,23 +723,38 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
       mediaMarkup(message) +
       (body ? '<span class="inbox-message-body">' + text(body) + '</span>' : "") +
       '<span class="inbox-message-meta"><time>' + text(messageClock(message.created_at)) + '</time>' +
-      (delivery ? '<span class="inbox-delivery' + (delivery === "failed" ? ' inbox-failed' : "") +
+      (delivery ? '<span class="inbox-delivery' + (["failed", "unconfirmed"].includes(delivery) ? ' inbox-failed' : "") +
         '">' + text(statusText[delivery] || delivery) + '</span>' : "") +
       '</span>' +
-      '<span class="inbox-message-actions">' +
-      '<button type="button" data-inbox-reply="' + text(message.id) +
-        '" aria-label="Ответить на сообщение" title="Ответить">↶</button>' +
-      (delivery === "failed" ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
-        text(message.id) + '">' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
-      '</span></article>';
+      (outgoing && message.delivery_outcome_uncertain
+        ? '<span class="inbox-delivery-warning"' +
+          (retryWarningId ? ' id="' + retryWarningId + '"' : "") + ">" +
+          (retryWarningId ? "Сообщение могло дойти. Повтор может создать дубль."
+            : delivery === "sent" ? "Возможен дубль: исход одной из попыток неизвестен."
+              : "Исход одной из попыток неизвестен. Возможна доставка.") + "</span>" : "") +
+      (delivery === "unconfirmed"
+        ? '<button type="button" class="button button-quiet inbox-check-send" data-inbox-retry="' +
+          text(message.id) + '">Сверить и повторить</button>'
+        : '<span class="inbox-message-actions">' +
+          (message._sendRequest ? "" : '<button type="button" data-inbox-reply="' + text(message.id) +
+            '" aria-label="Ответить на сообщение" title="Ответить">↶</button>') +
+          (delivery === "failed" && (!message._sendRequest || message._replyUnavailable) && !editor.retryTaken(message)
+            ? '<button type="button" class="inbox-retry-action" data-inbox-retry="' +
+              text(message.id) + '"' + (retryWarningId ? ' aria-describedby="' + retryWarningId + '"' : "") +
+              '>Отправить заново</button>' : "") + '</span>') +
+      '</article>';
   }).join("");
-  reconcileHistory(list, markup, focusFrom);
+  const focusedRetry = reconcileHistory(list, markup, focusFrom, retryFocus);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
   if (el("inbox-older")) el("inbox-older").disabled = inbox.historyLoading;
   status("inbox-history-status", inbox.historyLoading
-    ? "Загружаем сообщения…" : inbox.historyError || (inbox.messages.length ? "" : "Сообщений пока нет."));
-  renderReply();
+    ? "Загружаем сообщения…" : inbox.historyError || (rows.length ? "" : "Сообщений пока нет."));
+  editor.sync();
   syncMedia();
+  if (focusedRetry) {
+    revealHistoryFocus(scroll, focusedRetry);
+    return true;
+  }
   if (preserveScroll) scroll.scrollTop = oldTop + scroll.scrollHeight - oldHeight;
   else if (atBottom || !oldHeight) scroll.scrollTop = scroll.scrollHeight;
   else scroll.scrollTop = oldTop;
@@ -971,14 +762,14 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
 
 async function loadMessages({ older = false, refresh = false } = {}) {
   if (!inbox.client || !inbox.current || (inbox.historyLoading && older)) return;
+  const before = older ? inbox.historyCursor : null;
+  if (older && !before) return;
   const generation = ++inbox.historyRequest;
   inbox.historyController?.abort();
   const controller = new AbortController();
   inbox.historyController = controller;
   const client = inbox.client;
   const conversationId = inbox.current.id;
-  const before = older ? inbox.historyCursor : null;
-  if (older && !before) return;
   inbox.historyLoading = true;
   inbox.historyError = "";
   renderHistory();
@@ -996,26 +787,19 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     const byId = new Map(preserved.map((item) => [item.id, item]));
     for (const item of page) byId.set(item.id, item);
     inbox.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
-    if (refresh && !continuous) inbox.seenIncoming.clear();
+    const retryFocus = editor.reconcilePage(page, inbox.actorId, conversationId);
     if (!older) inbox.historyNewestId = page.at(-1)?.id ?? null;
     if (older || !refresh || !continuous) {
       inbox.historyCursor = response.next_cursor ?? null;
       inbox.historyOldestId = page[0]?.id ?? (older ? inbox.historyOldestId : null);
     }
-    const { last_read_message_id: through, first_unread_message_id: firstUnread } = response;
-    const knownId = (id) => id === null || (Number.isSafeInteger(id) && id > 0);
-    inbox.firstUnread = knownId(through) && knownId(firstUnread) ? firstUnread : null;
-    if (knownId(through) && through > inbox.readThrough) {
-      inbox.readThrough = through;
-      void loadSummary();
+    if (readProgress.reconcilePage(response, continuous)) void loadSummary();
+    if (!renderHistory({ retryFocus })) {
+      if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
+      else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
+      else list.scrollTop = oldTop;
     }
-    for (const seenId of inbox.seenIncoming) {
-      if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
-    }
-    renderHistory();
-    if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
-    else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
-    else list.scrollTop = oldTop;
+    return true;
   } catch (error) {
     if (generation === inbox.historyRequest && client === inbox.client && !isAbort(error)) {
       if (!handleRequestError(error)) inbox.historyError = error?.message || "Не удалось загрузить сообщения.";
@@ -1024,18 +808,18 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     if (inbox.historyController === controller) inbox.historyController = null;
     if (generation === inbox.historyRequest && client === inbox.client) {
       inbox.historyLoading = false;
-      status("inbox-history-status", inbox.historyError || (inbox.messages.length ? "" : "Сообщений пока нет."));
+      status("inbox-history-status", inbox.historyError ||
+        (inbox.messages.length || editor.pendingInHistory().length ? "" : "Сообщений пока нет."));
       el("inbox-older").disabled = false;
       el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
-      void markRead();
+      void readProgress.markRead();
     }
   }
 }
 
 function visibleIncomingIds() {
   const history = el("inbox-history");
-  if (!isOpen() || el("inbox-history-screen")?.hidden ||
-      document.visibilityState !== "visible" || !document.hasFocus() || !history) return [];
+  if (!history) return [];
   const viewport = history.getBoundingClientRect();
   if (!viewport.width || !viewport.height) return [];
   const visible = [];
@@ -1050,90 +834,40 @@ function visibleIncomingIds() {
   return visible;
 }
 
-function unreadIncoming() {
-  if (inbox.firstUnread === null) return [];
-  const { firstUnread, readThrough, messages, historyOldestId } = inbox;
-  // The first unread message may still be on an unopened page. If the marker
-  // has since advanced, the loaded interval must reach that newer boundary.
-  if (!messages.some((message) => message.id === firstUnread) &&
-      !(firstUnread <= readThrough && historyOldestId !== null && historyOldestId <= readThrough)) {
-    return [];
-  }
-  return messages.filter((message) => message.direction === "incoming" && message.id > readThrough);
-}
-
-async function markRead() {
-  if (!inbox.client || !inbox.current || !isOpen() || el("inbox-history-screen")?.hidden ||
-      document.visibilityState !== "visible" || !document.hasFocus()) return;
-  for (const id of visibleIncomingIds()) {
-    if (id > inbox.readThrough) inbox.seenIncoming.add(id);
-  }
-  if (inbox.historyLoading || inbox.historyError || inbox.readController) return;
-  let lastSeen = null;
-  for (const message of unreadIncoming()) {
-    if (!inbox.seenIncoming.has(message.id)) break;
-    lastSeen = message.id;
-  }
-  if (lastSeen === null) return;
-  const client = inbox.client;
-  const id = inbox.current.id;
-  const controller = new AbortController();
-  inbox.readController = controller;
-  let saved = false;
-  try {
-    const result = await client.read(id, lastSeen, { signal: controller.signal });
-    if (controller.signal.aborted || client !== inbox.client || inbox.current?.id !== id) return;
-    if (Number(result.last_read_message_id) <= inbox.readThrough) return;
-    inbox.readThrough = result.last_read_message_id;
-    for (const seenId of inbox.seenIncoming) {
-      if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
-    }
-    renderHistory();
-    void loadSummary();
-    saved = true;
-  } catch (error) {
-    if (!isAbort(error)) handleRequestError(error);
-  } finally {
-    if (inbox.readController === controller) inbox.readController = null;
-    if (saved) void markRead();
-  }
-}
-
 function reconcileFocusedHistory() {
-  if (!inbox.current || !isOpen() || el("inbox-history-screen")?.hidden ||
-      document.visibilityState !== "visible" || !document.hasFocus()) return;
+  if (!inbox.current || !canReadHistory()) return;
   if (!inbox.historyLoading) void loadMessages({ refresh: true });
   void loadSummary();
 }
 
-async function openConversation(conversation) {
-  rememberListPosition();
+function resetHistory() {
+  ++inbox.historyRequest;
+  inbox.historyController?.abort();
+  inbox.historyController = null;
+  inbox.historyLoading = false;
+  readProgress.reset();
+  editor.leave();
+  clearMedia();
+  inbox.current = null;
+  inbox.messages = [];
+  inbox.authorLabels.clear();
+  inbox.historyCursor = null;
+  inbox.historyNewestId = null;
+  inbox.historyOldestId = null;
+  inbox.historyError = "";
+  el("inbox-messages")?.replaceChildren();
+}
+
+async function openConversation(conversation, fromKeyboard = false) {
+  conversations.rememberPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
   clearTimeout(inbox.newSearchTimer);
   ++inbox.openRequest;
   inbox.openController?.abort();
   inbox.openingUser = false;
-  inbox.historyController?.abort();
-  inbox.readController?.abort();
-  inbox.readController = null;
+  resetHistory();
   inbox.current = conversation;
-  clearMedia();
-  inbox.messages = [];
-  inbox.seenIncoming.clear();
-  inbox.authorLabels.clear();
-  inbox.draftFile = null;
-  inbox.draftPending = null;
-  el("inbox-file").value = "";
-  renderFilePreview();
-  inbox.historyCursor = null;
-  inbox.readThrough = 0;
-  inbox.firstUnread = null;
-  inbox.historyNewestId = null;
-  inbox.historyOldestId = null;
-  inbox.historyError = "";
-  inbox.replyTo = null;
-  ++inbox.historyRequest;
   el("inbox-list-screen").hidden = true;
   el("inbox-new-screen").hidden = true;
   el("inbox-history-screen").hidden = false;
@@ -1144,14 +878,13 @@ async function openConversation(conversation) {
   const name = el("inbox-conversation-name");
   name.textContent = label(conversation.user);
   name.scrollTop = 0;
-  el("inbox-text").value = "";
-  resizeComposer();
   renderHistory();
-  el("inbox-text").focus();
+  if (fromKeyboard) name.focus();
+  else el("inbox-text").focus();
   await loadMessages();
 }
 
-async function openForUser(userId, user) {
+async function openForUser(userId, user, fromKeyboard) {
   if (!inbox.client || inbox.openingUser) return;
   inbox.openingUser = true;
   const generation = ++inbox.openRequest;
@@ -1162,10 +895,10 @@ async function openForUser(userId, user) {
   try {
     const result = await client.open(Number(userId), { signal: controller.signal });
     if (generation !== inbox.openRequest || controller.signal.aborted || client !== inbox.client || !isOpen()) return;
-    const existing = inbox.conversations.find((item) => Number(item.id) === Number(result.conversation_id));
+    const existing = conversations.find(result.conversation_id);
     await openConversation(existing || { id: result.conversation_id,
       user: { id: userId, full_name: user?.full_name, study_group_name: user?.study_group?.code },
-      unread_count: 0 });
+      unread_count: 0 }, fromKeyboard);
   } catch (error) {
     if (!isAbort(error) && generation === inbox.openRequest && client === inbox.client &&
         !handleRequestError(error))
@@ -1178,184 +911,12 @@ async function openForUser(userId, user) {
   }
 }
 
-async function deliverPending(pending) {
-  if (!inbox.client || !inbox.current || inbox.sending ||
-    !pending._sendRequest || pending.delivery_status === "sending" ||
-    Number(pending.conversation_id) !== Number(inbox.current.id)) return;
-
-  const id = inbox.current.id;
-  const client = inbox.client;
-  const send = el("inbox-send");
-  inbox.sending = true;
-  send.disabled = true;
-  pending.delivery_status = "sending";
-  renderHistory();
-  try {
-    const { message } = pending._sendRequest.file
-      ? await client.upload(id, pending._sendRequest)
-      : await client.send(id, pending._sendRequest);
-    if (client !== inbox.client || inbox.current?.id !== id) return;
-    if (pending._sendRequest.file && inbox.draftPending === pending) {
-      const { file, caption } = pending._sendRequest;
-      if (inbox.draftFile?.file === file && el("inbox-text").value === caption) {
-        inbox.draftFile = null;
-        inbox.draftPending = null;
-        el("inbox-file").value = "";
-        el("inbox-text").value = "";
-        inbox.replyTo = null;
-        resizeComposer();
-        renderFilePreview();
-      } else {
-        inbox.draftPending = null;
-      }
-    }
-    inbox.messages = inbox.messages.filter((item) => item !== pending && item.id !== message.id);
-    inbox.messages.push({ ...message, _replyTo: pending._replyTo });
-    inbox.messages.sort((a, b) => Number(a.id) - Number(b.id));
-    status("inbox-compose-status", "");
-    renderHistory();
-  } catch (error) {
-    if (client === inbox.client && inbox.current?.id === id && !handleRequestError(error)) {
-      pending.delivery_status = "failed";
-      status("inbox-compose-status", error?.message || "Не удалось отправить. Сообщение можно повторить.");
-      renderHistory();
-    }
-  } finally {
-    if (client === inbox.client) {
-      inbox.sending = false;
-      send.disabled = false;
-    }
-  }
-}
-
-function resizeComposer() {
-  const field = el("inbox-text");
-  if (!field) return;
-  field.style.height = "44px";
-  field.style.height = Math.min(140, Math.max(44, field.scrollHeight)) + "px";
-}
-
-function normalizedFile(file) {
-  if (file.type) return file;
-  const ext = file.name.split(".").at(-1)?.toLowerCase();
-  const mimes = {
-    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png",
-    pdf: "application/pdf", zip: "application/zip", txt: "text/plain",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ogg: "audio/ogg", oga: "audio/ogg",
-  };
-  return mimes[ext] ? new File([file], file.name, { type: mimes[ext] }) : file;
-}
-
-function maxUploadBytes(kind) {
-  return kind === "photo" ? MAX_PHOTO_BYTES : MAX_ATTACHMENT_BYTES;
-}
-
-function fileTooLargeText(kind) {
-  return kind === "photo"
-    ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
-    : "Файл превышает 20 МБ. Выберите файл меньшего размера.";
-}
-
-function chooseAttachment(file) {
-  inbox.draftFile = file ? { file: normalizedFile(file), kind: fileKind(normalizedFile(file)) } : null;
-  inbox.draftPending = null;
-  renderFilePreview();
-  status("inbox-file-status", "");
-  if (!inbox.draftFile) return;
-  if (inbox.draftFile.file.size > maxUploadBytes(inbox.draftFile.kind)) {
-    status("inbox-file-status", fileTooLargeText(inbox.draftFile.kind));
-  } else if (!FILE_TYPES.has(inbox.draftFile.file.type)) {
-    status("inbox-file-status", "Формат файла не поддерживается.");
-  }
-}
-
-function sendAttachment(caption, replyTo = null) {
-  if (!inbox.client || !inbox.current || !inbox.draftFile || inbox.sending) return;
-  const { file, kind } = inbox.draftFile;
-  if (file.size > maxUploadBytes(kind)) {
-    status("inbox-file-status", fileTooLargeText(kind));
-    return;
-  }
-  if (!FILE_TYPES.has(file.type)) {
-    status("inbox-file-status", "Формат файла не поддерживается.");
-    return;
-  }
-  if (caption.length > 1024) {
-    status("inbox-file-status", "Подпись не должна превышать 1024 символа.");
-    return;
-  }
-  const old = inbox.draftPending;
-  if (old && old._sendRequest?.file === file &&
-      old._sendRequest.caption === caption &&
-      old._sendRequest.reply_to_message_id === replyTo) {
-    void deliverPending(old);
-    return;
-  }
-  const request = Object.freeze({
-    file, kind, caption, reply_to_message_id: replyTo, idempotency_key: key(),
-  });
-  const pending = {
-    id: "pending-" + request.idempotency_key,
-    conversation_id: inbox.current.id,
-    direction: "outgoing",
-    kind,
-    text: null,
-    caption,
-    created_at: new Date().toISOString(),
-    author_admin_telegram_id: null,
-    telegram_message_id: null,
-    reply_to_telegram_message_id: null,
-    delivery_status: "queued",
-    delivery_error_code: null,
-    attachment: { kind, filename: file.name, size: file.size, mime_type: file.type, available: false },
-    _replyTo: replyTo,
-    _sendRequest: request,
-  };
-  inbox.messages.push(pending);
-  inbox.draftPending = pending;
-  status("inbox-file-status", "");
-  renderHistory();
-  void deliverPending(pending);
-}
-
-function sendMessage(textValue, replyTo = null) {
-  if (!inbox.client || !inbox.current || inbox.sending || !textValue.trim()) return;
-  const messageKey = key();
-  const request = Object.freeze({
-    text: textValue,
-    ...(replyTo != null ? { reply_to_message_id: replyTo } : {}),
-    idempotency_key: messageKey,
-  });
-  const pending = {
-    id: "pending-" + messageKey,
-    conversation_id: inbox.current.id,
-    direction: "outgoing",
-    kind: "text",
-    text: textValue,
-    caption: null,
-    created_at: new Date().toISOString(),
-    author_admin_telegram_id: null,
-    telegram_message_id: null,
-    reply_to_telegram_message_id: null,
-    delivery_status: "queued",
-    delivery_error_code: null,
-    attachment: null,
-    _sendRequest: request,
-  };
-  inbox.messages.push(pending);
-  el("inbox-text").value = "";
-  resizeComposer();
-  inbox.replyTo = null;
-  renderHistory();
-  void deliverPending(pending);
-}
-
 function openInbox() {
   if (!inbox.client || isOpen()) return;
-  inbox.opener = document.activeElement;
+  const opener = document.activeElement;
+  // Escape can close the dialog before the browser delivers its close event.
+  cleanupClosedInbox({ restoreFocus: false });
+  inbox.opener = opener;
   dialog().showModal();
   const back = telegramWebApp()?.BackButton;
   inbox.backHandler = navigateBack;
@@ -1366,6 +927,10 @@ function openInbox() {
 }
 
 function navigateBack() {
+  if (el("inbox-retry-dialog").open) {
+    editor.closeRetryReview();
+    return;
+  }
   if (backFromCampaignReview()) return;
   if (!el("inbox-list-screen")?.hidden) closeInbox();
   else showList();
@@ -1374,53 +939,59 @@ function navigateBack() {
 function closeInbox() {
   if (isOpen()) {
     dialog().close();
-    cleanup();
+    cleanupClosedInbox();
   }
 }
 
-function cleanup() {
+function cleanupClosedInbox({ restoreFocus = true } = {}) {
+  const { backHandler, opener } = inbox;
+  // A queued close event may run after the dialog has been reopened.
+  if (isOpen() || !backHandler) return;
+  inbox.backHandler = null;
+  inbox.opener = null;
+  resetHistory();
   leaveCampaignScreens();
-  cancelListRequest();
-  ++inbox.historyRequest;
+  conversations.cancel();
+  ++inbox.newRequest;
   ++inbox.summaryRequest;
   ++inbox.openRequest;
   cancelRequests();
   inbox.openingUser = false;
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
-  if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
-  inbox.backHandler = null;
+  back?.offClick?.(backHandler);
   back?.hide?.();
-  if (inbox.opener?.isConnected && !inbox.opener.closest(".hidden, [hidden]"))
-    inbox.opener.focus();
-  inbox.opener = null;
-  clearMedia();
+  if (!restoreFocus) return;
+  const active = document.activeElement;
+  // Native close can restore focus before this handler runs. A later Tab takes precedence.
+  if (active && active !== document.body && active !== document.documentElement && !dialog()?.contains(active)) return;
+  if (opener?.isConnected && !opener.closest(".hidden, [hidden]")) opener.focus();
 }
 
-export function configureInboxClient(client) {
+export function syncInboxViewport(updateViewport) {
+  const history = el("inbox-history");
+  const height = history?.clientHeight;
+  const wasAtBottom = height && history.scrollHeight - history.scrollTop - height <= 2;
+  updateViewport();
+  // Keep the last message visible when the keyboard shrinks the history.
+  if (wasAtBottom && history.clientHeight < height) history.scrollTop = history.scrollHeight;
+}
+
+export function configureInboxClient(client, { actorId = null } = {}) {
   if (client !== null && (!client || ["summary", "conversations", "users", "open", "messages", "send", "upload", "download", "read"].some((method) => typeof client[method] !== "function")))
     throw new TypeError("Inbox client does not implement contract #24");
   if (isOpen()) closeInbox();
+  else if (inbox.backHandler) cleanupClosedInbox({ restoreFocus: false });
+  editor.resetSession();
   inbox.client = client;
+  inbox.actorId = client ? actorId : null;
   inbox.unread = 0;
   if (!client) {
     leaveCampaignScreens();
     cancelRequests();
     ++inbox.summaryRequest;
-    inbox.conversations = [];
-    inbox.messages = [];
-    inbox.draftFile = null;
-    inbox.draftPending = null;
+    conversations.clear();
     inbox.newUsers = [];
-    inbox.seenIncoming.clear();
-    inbox.authorLabels.clear();
-    inbox.current = null;
-    inbox.nextCursor = null;
-    inbox.historyCursor = null;
-    inbox.listError = "";
-    inbox.historyError = "";
-    el("inbox-conversations")?.replaceChildren();
-    el("inbox-history")?.replaceChildren();
   }
   paintBadge();
   el("inbox-open")?.classList.toggle("hidden", !client);
@@ -1440,6 +1011,8 @@ export function bindInbox() {
   });
   el("inbox-open")?.addEventListener("click", openInbox);
   bindCampaignControls();
+  conversations.bind(openConversation);
+  editor.bind();
   el("inbox-campaign-new")?.addEventListener("click", () =>
     openCampaignCompose(inbox.client, handleRequestError));
   el("inbox-campaign-history")?.addEventListener("click", () =>
@@ -1466,44 +1039,13 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-new-user]");
     if (!row) return;
     const user = inbox.newUsers.find((item) => Number(item.id) === Number(row.dataset.inboxNewUser));
-    if (user) void openForUser(user.id, user);
+    if (user) void openForUser(user.id, user, event.detail === 0);
   });
   dialog()?.addEventListener("cancel", (event) => {
     if (backFromCampaignReview()) event.preventDefault();
   });
-  dialog()?.addEventListener("close", cleanup);
-  el("inbox-search")?.addEventListener("input", (event) => {
-    inbox.query = event.target.value;
-    resetList({ debounce: true });
-  });
-  el("inbox-group")?.addEventListener("change", (event) => {
-    inbox.group = event.target.value;
-    resetList();
-  });
-  el("inbox-more")?.addEventListener("click", () => void loadConversations("more"));
-  el("inbox-list-retry")?.addEventListener("click", () => {
-    if (inbox.listRetry) void loadConversations(inbox.listRetry.mode, inbox.listRetry.depth);
-  });
+  dialog()?.addEventListener("close", () => cleanupClosedInbox());
   el("inbox-older")?.addEventListener("click", () => void loadMessages({ older: true }));
-  el("inbox-conversations")?.addEventListener("keydown", (event) => {
-    const list = event.currentTarget;
-    if (event.target !== list || event.key !== "Tab" || event.shiftKey) return;
-    const viewport = list.getBoundingClientRect();
-    const row = [...list.children].find((item) => {
-      const bounds = item.getBoundingClientRect();
-      return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
-    });
-    if (row) {
-      event.preventDefault();
-      row.focus({ preventScroll: true });
-    }
-  });
-  el("inbox-conversations")?.addEventListener("click", (event) => {
-    const row = event.target.closest("[data-inbox-conversation]");
-    if (!row) return;
-    const item = inbox.conversations.find((conversation) => conversation.id === Number(row.dataset.inboxConversation));
-    if (item) void openConversation(item);
-  });
   el("inbox-history")?.addEventListener("click", (event) => {
     const reply = event.target.closest("[data-inbox-reply]");
     const retry = event.target.closest("[data-inbox-retry]");
@@ -1548,39 +1090,18 @@ export function bindInbox() {
         }
       }
     }
-    if (reply) {
-      const message = inbox.messages.find((item) => String(item.id) === reply.dataset.inboxReply);
-      if (message && Number.isInteger(Number(message.id))) {
-        inbox.replyTo = Number(message.id);
-        renderReply();
-        el("inbox-text").focus();
-      }
-    }
-    if (retry) {
-      const message = inbox.messages.find((item) => String(item.id) === retry.dataset.inboxRetry);
-      if (message?.delivery_status === "failed") {
-        if (message._sendRequest) void deliverPending(message);
-        else if (message.kind === "text" && message.text) sendMessage(message.text);
-        else status("inbox-compose-status", "Для повторной отправки вложения выберите исходный файл.");
-      }
-    }
+    if (reply) editor.replyTo(reply.dataset.inboxReply);
+    if (retry) editor.retry(retry.dataset.inboxRetry);
   });
   el("inbox-history")?.addEventListener("scroll", (event) => {
     const list = event.target;
     if (list.scrollTop < 48 && inbox.historyCursor && !inbox.historyLoading)
       void loadMessages({ older: true });
-    void markRead();
+    void readProgress.markRead();
     trimMediaCache();
   }, { passive: true });
   document.addEventListener("visibilitychange", reconcileFocusedHistory);
   window.addEventListener("focus", reconcileFocusedHistory);
-  el("inbox-reply")?.addEventListener("click", (event) => {
-    if (!event.target.closest("#inbox-clear-reply")) return;
-    inbox.replyTo = null;
-    renderReply();
-    el("inbox-text").focus();
-  });
-  el("inbox-text")?.addEventListener("input", resizeComposer);
   el("inbox-photo-close")?.addEventListener("click", () => el("inbox-photo-viewer")?.close());
   el("inbox-photo-viewer")?.addEventListener("close", (event) => {
     delete event.target.dataset.mediaId;
@@ -1588,22 +1109,6 @@ export function bindInbox() {
   });
   el("inbox-photo-viewer")?.addEventListener("click", (event) => {
     if (event.target.id === "inbox-photo-viewer") event.target.close();
-  });
-  el("inbox-file")?.addEventListener("change", (event) => {
-    chooseAttachment(event.target.files?.[0] || null);
-  });
-  el("inbox-file-preview")?.addEventListener("click", (event) => {
-    if (!event.target.closest("#inbox-remove-file")) return;
-    inbox.draftFile = null;
-    inbox.draftPending = null;
-    el("inbox-file").value = "";
-    renderFilePreview();
-  });
-  el("inbox-composer")?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    status("inbox-compose-status", "");
-    if (inbox.draftFile) sendAttachment(el("inbox-text").value, inbox.replyTo);
-    else void sendMessage(el("inbox-text").value, inbox.replyTo);
   });
 }
 
@@ -1615,7 +1120,7 @@ export function refreshInboxFromEvent(conversationId = null, { reconnect = false
     refreshCampaignsFromEvent();
     return;
   }
-  if (!el("inbox-list-screen")?.hidden || inbox.current) scheduleListRefresh();
+  if (!el("inbox-list-screen")?.hidden || inbox.current) conversations.scheduleRefresh();
   if (el("inbox-list-screen")?.hidden && inbox.current &&
       (reconnect || conversationId == null || Number(inbox.current.id) === Number(conversationId))) {
     void loadMessages({ refresh: true });

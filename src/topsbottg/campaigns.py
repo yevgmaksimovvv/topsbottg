@@ -9,7 +9,7 @@ import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -206,14 +206,21 @@ async def campaign_summaries(
         campaign.id: {"queued": 0, "sending": 0, "sent": 0, "failed": 0}
         for campaign in campaigns
     }
+    uncertain_by_id = dict.fromkeys(counts_by_id, 0)
     result = await session.execute(
-        select(CampaignRecipient.campaign_id, ChatMessageOutbox.status, func.count(ChatMessageOutbox.id))
+        select(
+            CampaignRecipient.campaign_id,
+            ChatMessageOutbox.status,
+            func.count(ChatMessageOutbox.id),
+            func.count(case((ChatMessageOutbox.outcome_uncertain, 1))),
+        )
         .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
         .where(CampaignRecipient.campaign_id.in_(counts_by_id))
         .group_by(CampaignRecipient.campaign_id, ChatMessageOutbox.status)
     )
-    for campaign_id, status, count in result.all():
+    for campaign_id, status, count, uncertain_count in result.all():
         counts_by_id[campaign_id][status] = int(count)
+        uncertain_by_id[campaign_id] += int(uncertain_count)
 
     summaries = []
     for campaign in campaigns:
@@ -228,6 +235,7 @@ async def campaign_summaries(
             admin_telegram_id=campaign.admin_telegram_id,
             queued_count=counts["queued"], sending_count=counts["sending"],
             sent_count=counts["sent"], failed_count=counts["failed"],
+            delivery_outcome_uncertain_count=uncertain_by_id[campaign.id],
         ))
     return summaries
 
@@ -239,7 +247,10 @@ async def campaign_summary(session: AsyncSession, campaign: MessageCampaign) -> 
 async def campaign_detail(session: AsyncSession, campaign: MessageCampaign) -> CampaignDetailOut:
     summary = await campaign_summary(session, campaign)
     rows = (await session.execute(
-        select(CampaignRecipient, ChatMessageOutbox.status, ChatMessageOutbox.error_code)
+        select(
+            CampaignRecipient, ChatMessageOutbox.status, ChatMessageOutbox.error_code,
+            ChatMessageOutbox.outcome_uncertain,
+        )
         .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
         .where(CampaignRecipient.campaign_id == campaign.id)
         .order_by(CampaignRecipient.user_id)
@@ -250,8 +261,9 @@ async def campaign_detail(session: AsyncSession, campaign: MessageCampaign) -> C
             study_group_name=row.study_group_name,
             conversation_id=row.conversation_id, message_id=row.message_id,
             status=status, error_code=error, retry_count=row.retry_count,
+            delivery_outcome_uncertain=uncertain,
         )
-        for row, status, error in rows
+        for row, status, error, uncertain in rows
     ]
     return CampaignDetailOut(**summary.model_dump(), recipients=recipients)
 

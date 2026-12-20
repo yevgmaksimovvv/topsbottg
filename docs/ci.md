@@ -6,7 +6,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 
 | Изменения | Проверки |
 | --- | --- |
-| `AGENTS.md`, `.agents/**`, `docs/**`, Markdown вне правил полного CI | Только `changes` и `checks` |
+| `AGENTS.md`, `.agents/skills/**`, `docs/**`, Markdown вне правил полного CI | `docs` |
 | `frontend/**` | `lint`, `browser`, `package` |
 | `src/**` | `lint`, `python`, `postgres`, `package` |
 | `src/topsbottg/models.py` | Как `src/**`, плюс `migrations` |
@@ -14,18 +14,20 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 | `tests/browser/**` | `lint`, `browser` (для `nginx-csp.mjs` также `package`) |
 | `tests/js/**` | `lint` (внутри него запускаются JS-тесты) |
 | Обычные Python-тесты | `lint`, `python` |
+| `tests/conftest.py` | `lint`, `python`, `postgres`, `package` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
-| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres`, для `scripts/ci/**` все проверки) |
-| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py` | `lint`, `python`, `package` |
+| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres` и `package`, для `scripts/ci/**` все проверки) |
+| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py`, `tests/test_deploy_script.py` | `lint`, `python`, `package` |
 | `nginx/**`, `docker-compose.yml` | `python`, `package` |
-| `.env.example` | `python` |
+| `.env.example` | `python`, `package` |
 | `Dockerfile`, `.dockerignore` | `package` |
 | `.github/**`, файлы зависимостей Python и npm, `scripts/ci/**`, пути вне известных групп | Все проверки |
 
-При изменении нескольких частей наборы объединяются. Например, изменение Python-сервиса запускает PostgreSQL-тесты даже без изменения схемы: поведение транзакций от схемы не зависит.
+При изменении нескольких частей наборы объединяются. Изменение сервиса в `src/**` запускает PostgreSQL-тесты даже без новой миграции. Сервис может изменить порядок блокировок, границы транзакций или условия записи при той же схеме. PostgreSQL-тесты проверяют эти операции вместе с реальными ограничениями БД и конкурентным доступом. Задача `migrations` отдельно проверяет применение схемы с нуля для путей из своей группы.
 
 Сами задачи:
 
+- `docs` — локальные ссылки, пути, Markdown-якоря и метаданные навыков, без установки зависимостей проекта;
 - `lint` — Ruff, `bash -n` для всех отслеживаемых `.sh`, `node --check` для frontend и тесты `tests/js/*.test.mjs`;
 - `python` — pytest без тестов с меткой `postgres`, с отчётом покрытия ветвлений;
 - `postgres` — pytest с меткой `postgres` на PostgreSQL 16;
@@ -33,7 +35,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 - `migrations` — `alembic upgrade head` на новой PostgreSQL 16;
 - `package` — `nginx -t`, проверка MIME, защитных и cache-заголовков HTML/CSS/ES-модулей, API и SSE на Nginx 1.27 с локальным upstream, браузерная проверка Mini App под реальной CSP (включая blob-медиа и SSE), сборка Docker-образа и изолированное переключение веб-слотов.
 
-Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`.
+Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`. Постоянные проверки сценариев из аудита описаны в [матрице регрессий](audit-regressions.md).
 
 При ручном запуске workflow (`workflow_dispatch`) **всегда запускаются все проверки**.
 
@@ -101,6 +103,15 @@ TOPSBOT_DEPLOY_COMPOSE_TEST=1 uv run --locked python -m pytest -q tests/test_dep
 
 ## Запуск проверок локально
 
+Запускайте команды из корня репозитория и выбирайте проверки по изменённым файлам.
+
+```bash
+git diff --check
+node scripts/ci/check-docs.mjs
+```
+
+Проверка документации читает отслеживаемые Git Markdown-файлы. Добавьте новые файлы в индекс перед запуском. Для проверяемых путей используйте Markdown-ссылки с адресом относительно файла или с начальным `/` от корня репозитория. Пути вида `./docs/ci.md` во встроенном коде также считаются путями от корня. В Markdown проверяются однострочные ссылки и их определения, якоря заголовков и явные HTML-якоря. Минимальный разбор блоков учитывает явные цитаты, обычные списки с пробельным отступом, ограждённые блоки и блоки кода с отступом. Полный синтаксис CommonMark, расчёт колонок табуляции и неявное продолжение абзацев не поддерживаются. Для `name` и `description` в `SKILL.md` используйте простые, кавычечные или блочные YAML-строки. Внешние адреса, примеры в блоках кода и фрагменты файлов других форматов пропускаются.
+
 На macOS выполните сценарии резервирования, восстановления и выкладки по [инструкции для отдельной Linux VM](linux-tests-macos.md).
 
 ```bash
@@ -108,8 +119,13 @@ uv sync --locked --extra dev
 uv run --locked ruff check .
 uv run --locked python -m pytest -q -m "not postgres"
 
-npm ci
 node --test tests/js/*.test.mjs
+```
+
+Проверьте синтаксис каждого изменённого JS-файла, например `node --check frontend/app.js`. Для изменений интерфейса запустите браузерные проверки. Установка Chromium нужна при первом запуске или смене версии Playwright.
+
+```bash
+npm ci
 npx playwright install chromium
 npm run test:browser
 ```

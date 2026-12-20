@@ -9,6 +9,7 @@ from typing import Protocol
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramBadRequest,
     TelegramEntityTooLarge,
     TelegramForbiddenError,
@@ -357,7 +358,10 @@ def _chat_delivery_error(exc: Exception) -> tuple[str, bool, float | None]:
     if isinstance(exc, TelegramForbiddenError):
         return "blocked", True, None
     if isinstance(exc, TelegramBadRequest):
-        if "chat not found" in exc.message.lower():
+        message = exc.message.lower()
+        if "message to be replied not found" in message or "reply message not found" in message:
+            return "reply_unavailable", True, None
+        if "chat not found" in message:
             return "chat_not_found", True, None
         return "bad_request", True, None
     if isinstance(exc, TelegramUnauthorizedError):
@@ -387,6 +391,7 @@ async def deliver_chat_outbox(
         error_code: str | None = None
         retry_after: float | None = None
         permanent = False
+        outcome_uncertain = False
         telegram_message_id: int | None = None
         telegram_file_id: str | None = None
         telegram_file_unique_id: str | None = None
@@ -426,6 +431,7 @@ async def deliver_chat_outbox(
             if type(telegram_message_id) is not int or telegram_message_id <= 0:
                 telegram_message_id = None
                 error_code = "missing_telegram_message_id"
+                outcome_uncertain = True
             if telegram_message_id is not None and claim.kind != "text":
                 if claim.kind == "photo":
                     photos = getattr(response, "photo", None) or []
@@ -437,10 +443,14 @@ async def deliver_chat_outbox(
                 if not telegram_file_id:
                     telegram_message_id = None
                     error_code = "missing_telegram_file_id"
+                    outcome_uncertain = True
         except FileNotFoundError:
             error_code, permanent = "staging_file_missing", True
         except Exception as exc:  # noqa: BLE001
             error_code, permanent, retry_after = _chat_delivery_error(exc)
+            outcome_uncertain = isinstance(
+                exc, (TelegramNetworkError, TelegramServerError, ClientDecodeError, TimeoutError)
+            ) and not isinstance(exc, TelegramEntityTooLarge)
 
         terminal = False
         async with session_factory() as session:
@@ -452,6 +462,7 @@ async def deliver_chat_outbox(
                 error_code=error_code,
                 retry_after=retry_after,
                 permanent=permanent,
+                outcome_uncertain=outcome_uncertain,
             )
             if changed:
                 from topsbottg.models import ChatMessageOutbox
@@ -473,6 +484,7 @@ async def run_worker(
 ) -> None:
     loop = asyncio.get_running_loop()
     sender = _TrackedSender(bot, progress) if progress is not None else bot
+    broadcast_interval = 1 / settings.broadcast_rate_per_second
     next_recovery = 0.0
     next_notification = 0.0
     next_invitations = 0.0
@@ -524,7 +536,10 @@ async def run_worker(
             payout_ids = {row.payout_id for row in rows}
             for row in rows:
                 await process_recipient(sender, session_factory, settings, row.id)
-                await asyncio.sleep(1 / max(1, int(settings.broadcast_rate_per_second)))
+                # Start a full interval after each attempt, including a slow one.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(loop.time() + broadcast_interval):
+                        await stop_event.wait()
             async with session_factory() as session:
                 payouts = await session.scalars(
                     select(Payout)

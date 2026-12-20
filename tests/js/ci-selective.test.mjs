@@ -22,7 +22,7 @@ function verify(enabled, deployment = {
 
 const scenarios = {
   "documentation only: skip all expensive checks": {
-    enabled: [], deployment: { eventName: "push", filterResult: "false", output: "false" },
+    enabled: ["docs"], deployment: { eventName: "push", filterResult: "false", output: "false" },
   },
   "frontend only: lint, browser and Nginx/Docker without PostgreSQL": {
     enabled: ["lint", "browser", "package"], deployment: { eventName: "push", filterResult: "true", output: "true" },
@@ -149,9 +149,24 @@ test("deploy gate evaluates the workflow's actual expression and rejects unsafe 
 });
 
 test("all previously selected jobs remain required in a mixed change", () => {
-  const { required, results } = policy(["lint", "python", "postgres", "browser", "package"]);
+  const { required, results } = policy(["lint", "python", "postgres", "browser", "package", "docs"]);
   results.python = "failure";
   assert.match(verifyResults("success", required, results, {
     eventName: "push", filterResult: "true", output: "true",
   }).join(" "), /python:.*actual=failure/u);
+});
+
+test("checks requires documentation success only when it is selected", () => {
+  const deployment = { eventName: "push", filterResult: "false", output: "false" };
+  for (const [selected, expected] of [["true", "success"], ["false", "skipped"]]) {
+    const { required, results } = policy(selected === "true" ? ["docs"] : []);
+    for (const result of ["success", "skipped", "failure", "cancelled"]) {
+      assert.deepEqual(
+        verifyResults("success", required, { ...results, docs: result }, deployment),
+        result === expected ? [] : [`docs: selected=${selected}, expected=${expected}, actual=${result}`],
+      );
+    }
+    assert.deepEqual(verifyResults("success", { ...required, docs: "" }, results, deployment),
+      ["docs: invalid or missing selection flag (missing)"]);
+  }
 });

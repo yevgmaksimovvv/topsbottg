@@ -182,7 +182,9 @@ for (const failure of [401, 403, 503, "timeout"]) {
       assert.deepEqual(deletes, ["sent"]);
       if (accessLost) {
         await row.waitFor({ state: "hidden" });
-        const message = failure === 401 ? "Требуется вход через Telegram." : "Недостаточно прав администратора.";
+        const message = failure === 401
+          ? "Требуется вход через Telegram. Откройте Mini App заново."
+          : "Недостаточно прав администратора. Проверьте доступ и откройте Mini App заново.";
         await page.getByText(message, { exact: true }).waitFor();
         return;
       }

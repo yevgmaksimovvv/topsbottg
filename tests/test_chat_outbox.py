@@ -158,6 +158,48 @@ async def test_outgoing_api_auth_validation_and_revocation(
 
 
 @pytest.mark.asyncio
+async def test_history_exposes_failed_reply_target_and_only_current_admins_request_key(
+    client, session_factory, admin_init_data, dynamic_admin_init_data,
+):
+    conversation_id, telegram_id = await _conversation(session_factory)
+    async with session_factory() as session:
+        original, _ = await record_incoming_message(
+            session, conversation_id=conversation_id, telegram_chat_id=telegram_id,
+            telegram_message_id=31, text="Исходный вопрос",
+        )
+        session.add(AdminGrant(
+            telegram_id=555, granted_by_telegram_id=123, granted_at=datetime.now(UTC),
+        ))
+        await session.commit()
+        reply_id = original.id
+
+    owner = {"X-Telegram-Init-Data": admin_init_data}
+    admin = {"X-Telegram-Init-Data": dynamic_admin_init_data}
+    path = f"/api/admin/conversations/{conversation_id}/messages"
+    response = await client.post(
+        path, headers={**owner, "Idempotency-Key": "failed-reply-key"},
+        json={"text": "Ответ", "reply_to_message_id": reply_id},
+    )
+    assert response.status_code == 202
+    bot = FakeTelegram([TelegramBadRequest(
+        method=SendMessage(chat_id=telegram_id, text="Ответ"),
+        message="Bad Request: message to be replied not found",
+    )])
+    await deliver_chat_outbox(bot, session_factory)
+    assert len(bot.calls) == 1
+
+    failed = (await client.get(path, headers=owner)).json()["items"][-1]
+    assert failed["delivery_status"] == "failed"
+    assert failed["delivery_error_code"] == "reply_unavailable"
+    assert failed["reply_to_telegram_message_id"] is None
+    assert failed["reply_to_message_id"] == reply_id
+    assert failed["own_request_key"] == "failed-reply-key"
+    assert (await client.get(path, headers=admin)).json()["items"][-1] == {
+        **failed, "own_request_key": None,
+    }
+
+
+@pytest.mark.asyncio
 async def test_worker_sends_reply_and_updates_delivery_status(
     client, session_factory, admin_init_data
 ):
@@ -178,6 +220,7 @@ async def test_worker_sends_reply_and_updates_delivery_status(
     )
     assert response.status_code == 202
     outgoing_id = response.json()["message"]["id"]
+    assert response.json()["message"]["reply_to_message_id"] == reply_id
     bot = FakeTelegram()
     await deliver_chat_outbox(bot, session_factory)
     assert bot.calls[0][0] == telegram_id
@@ -213,6 +256,7 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "queued" and row.attempts == 1 and row.error_code == "rate_limited"
+        assert row.outcome_uncertain is False
         assert row.retry_at is not None
         assert row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) + timedelta(seconds=30)
         row.retry_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -221,12 +265,14 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "queued" and row.attempts == 2 and row.error_code == "timeout"
+        assert row.outcome_uncertain is True
         row.retry_at = datetime.now(UTC) - timedelta(seconds=1)
         await session.commit()
     await deliver_chat_outbox(bot, session_factory)
     async with session_factory() as session:
         row = await session.scalar(select(ChatMessageOutbox))
         assert row.status == "sent" and row.attempts == 3 and row.error_code is None
+        assert row.outcome_uncertain is True
 
     await _outgoing(session_factory, cid, key="blocked")
     forbidden = FakeTelegram([
@@ -239,6 +285,7 @@ async def test_retry_429_timeout_and_terminal_blocked(session_factory):
         ))
         assert blocked.status == "failed" and blocked.error_code == "blocked"
         assert blocked.retry_at is None
+        assert blocked.outcome_uncertain is False
     assert len(forbidden.calls) == 1
 
 
