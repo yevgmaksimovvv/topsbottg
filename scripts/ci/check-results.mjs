@@ -5,13 +5,17 @@ import { fileURLToPath } from "node:url";
 
 export const suites = ["lint", "python", "postgres", "browser", "migrations", "package", "docs"];
 
+// Separate runner jobs inherit the selection of their parent suite.
+export const extraJobs = { python_tests: "python", bluegreen: "package" };
+export const jobs = [...suites, ...Object.keys(extraJobs)];
+
 export function verifyResults(changeDetection, required, results, deployment) {
   const problems = [];
   if (changeDetection !== "success") {
     problems.push(`Change detection must succeed (got: ${changeDetection || "missing"})`);
   }
-  for (const suite of suites) {
-    const selected = required[suite];
+  for (const suite of jobs) {
+    const selected = required[extraJobs[suite] ?? suite];
     const actual = results[suite];
     if (selected !== "true" && selected !== "false") {
       problems.push(`${suite}: invalid or missing selection flag (${selected || "missing"})`);
@@ -48,7 +52,7 @@ export function verifyResults(changeDetection, required, results, deployment) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const required = Object.fromEntries(suites.map((name) =>
     [name, process.env[`RUN_${name.toUpperCase()}`]]));
-  const results = Object.fromEntries(suites.map((name) =>
+  const results = Object.fromEntries(jobs.map((name) =>
     [name, process.env[`RESULT_${name.toUpperCase()}`]]));
   const deployment = {
     eventName: process.env.EVENT_NAME,
@@ -56,8 +60,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     output: process.env.DEPLOYMENT_OUTPUT,
   };
   const errors = verifyResults(process.env.CHANGES_RESULT, required, results, deployment);
-  for (const suite of suites) {
-    console.log(`${suite}: required=${required[suite]}, result=${results[suite]}`);
+  for (const suite of jobs) {
+    console.log(`${suite}: required=${required[extraJobs[suite] ?? suite]}, result=${results[suite]}`);
   }
   console.log(`deployment: event=${deployment.eventName}, filter=${deployment.filterResult || "not-run"}, output=${deployment.output || "missing"}`);
   if (errors.length) {

@@ -10,6 +10,8 @@ function policy(enabled) {
     [name, selected.has(name) ? "true" : "false"]));
   const results = Object.fromEntries(suites.map((name) =>
     [name, selected.has(name) ? "success" : "skipped"]));
+  results.python_tests = results.python;
+  results.bluegreen = results.package;
   return { required, results };
 }
 
@@ -168,5 +170,20 @@ test("checks requires documentation success only when it is selected", () => {
     }
     assert.deepEqual(verifyResults("success", { ...required, docs: "" }, results, deployment),
       ["docs: invalid or missing selection flag (missing)"]);
+  }
+});
+
+test("every parallel job must follow its suite selection", () => {
+  const deployment = { eventName: "pull_request", filterResult: "false", output: "false" };
+  for (const [job, parent] of [["python_tests", "python"], ["bluegreen", "package"]]) {
+    for (const selected of [true, false]) {
+      const { required, results } = policy(selected ? [parent] : []);
+      const expected = selected ? "success" : "skipped";
+      for (const result of ["success", "skipped", "failure", "cancelled", undefined]) {
+        const errors = verifyResults("success", required, { ...results, [job]: result }, deployment);
+        assert.deepEqual(errors, result === expected ? [] :
+          [`${job}: selected=${selected}, expected=${expected}, actual=${result || "missing"}`]);
+      }
+    }
   }
 });
