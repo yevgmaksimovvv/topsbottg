@@ -12,7 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import topsbottg.api as api_module
+import topsbottg.payout_api as payout_api
 from topsbottg.access import grant_admin, revoke_admin
 from topsbottg.api import create_app
 from topsbottg.models import AuditLog, Base, Payout, PayoutRecipient, PayoutStatus, RecipientStatus
@@ -211,7 +211,7 @@ async def test_pg_payout_retry_rechecks_grant_after_waiting_for_payout_lock(
         async with payout_send_lock(payout_id, session):
             yield
 
-    monkeypatch.setattr("topsbottg.api.payout_send_lock", observe_retry_lock)
+    monkeypatch.setattr(payout_api, "payout_send_lock", observe_retry_lock)
     path = f"/api/admin/payouts/{payout_id}/recipients/{target_id}/retry-delivery"
     async with factory() as blocker, payout_send_lock(payout_id, blocker):
         request = asyncio.create_task(client.post(
@@ -246,7 +246,7 @@ async def test_pg_payout_retry_rechecks_grant_after_waiting_for_payout_row(
             retry_pid.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
             yield
 
-    monkeypatch.setattr(api_module, "payout_send_lock", observe_retry_lock)
+    monkeypatch.setattr(payout_api, "payout_send_lock", observe_retry_lock)
     path = f"/api/admin/payouts/{payout_id}/recipients/{target_id}/{route}"
     payload = {"expected_retry_count": 0} if route == "retry-delivery" else None
     async with asyncio.timeout(10):
@@ -289,7 +289,7 @@ async def test_pg_concurrent_create_payout_serializes_same_key(
     contender_connected = asyncio.Event()
     payout_ids = []
     pids = []
-    original = api_module.create_payout
+    original = payout_api.create_payout
 
     async def hold_first_transaction(session, **kwargs):
         pids.append(await session.scalar(text("SELECT pg_backend_pid()")))
@@ -305,7 +305,7 @@ async def test_pg_concurrent_create_payout_serializes_same_key(
                 raise RuntimeError("Simulated failure before commit")
         return payout
 
-    monkeypatch.setattr(api_module, "create_payout", hold_first_transaction)
+    monkeypatch.setattr(payout_api, "create_payout", hold_first_transaction)
     path = "/api/admin/payouts"
     headers = {"X-Telegram-Init-Data": admin_init_data, "Idempotency-Key": "synthetic-concurrent"}
     payload = {"period_start_day": 1, "period_start_month": 11, "period_end_day": 7, "period_end_month": 11}
