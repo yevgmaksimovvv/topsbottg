@@ -12,7 +12,7 @@ const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend
 const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 
-async function browserFixture(role, run) {
+async function browserFixture(role, run, { controlledEvents = false } = {}) {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
     const file = resolve(root, path.replace(/^\/miniapp\/?/, "") || "index.html");
@@ -39,6 +39,7 @@ async function browserFixture(role, run) {
         { telegram_id: 555, role: "admin", full_name: "Администратор" },
       ],
       invitations: [],
+      ownerAccess: role === "owner",
       requests: [],
       directoryFailures: 0,
       searchFailures: 0,
@@ -48,7 +49,19 @@ async function browserFixture(role, run) {
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await installResponseCheckpoints(page);
-    await page.addInitScript((role) => {
+    await page.addInitScript((controlledEvents) => {
+      if (controlledEvents) {
+        window.__adminEventSources = [];
+        window.EventSource = class extends EventTarget {
+          static CLOSED = 2;
+          readyState = 1;
+          constructor() {
+            super();
+            window.__adminEventSources.push(this);
+          }
+          close() { this.readyState = EventSource.CLOSED; }
+        };
+      }
       const callbacks = {};
       const backHandlers = new Set();
       window.Telegram = {
@@ -71,7 +84,7 @@ async function browserFixture(role, run) {
           },
         },
       };
-    }, role);
+    }, controlledEvents);
     await page.route("https://telegram.org/**", (route) => route.abort());
     await page.route("**/api/**", async (route) => {
       const req = route.request();
@@ -98,13 +111,13 @@ async function browserFixture(role, run) {
         data = { items: [{ id: 1, full_name: "Тестовый получатель", study_group: null }],
           offset: 0, has_more: false };
       else if (path === "/api/admin/admin-directory" && method === "GET") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (state.directoryFailures > 0) {
           state.directoryFailures--;
           code = 503;
         } else data = state.members;
       } else if (path === "/api/admin/admin-invitations" && method === "GET")
-        role === "owner" ? data = state.invitations : code = 403;
+        state.ownerAccess ? data = state.invitations : code = 403;
       else if (path === "/api/admin/admin-candidates" && method === "GET") {
         state.candidateRequests.push(req.url());
         if (state.delayedCandidate?.name === search.get("search")) {
@@ -113,7 +126,7 @@ async function browserFixture(role, run) {
           await pending.response;
           headers = { "x-test-checkpoint": "stale-candidate" };
         }
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (state.searchFailures > 0) {
           state.searchFailures--;
           code = 503;
@@ -137,7 +150,7 @@ async function browserFixture(role, run) {
         }
       } else if (path === "/api/admin/admin-invitations" && method === "POST") {
         const payload = req.postDataJSON();
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else if (payload.target_telegram_id !== 777 ||
           Object.hasOwn(payload, "expected_username")) code = 409;
         else {
@@ -149,13 +162,13 @@ async function browserFixture(role, run) {
           code = 201;
         }
       } else if (path === "/api/admin/admin-invitations/42/cancel" && method === "POST") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else {
           state.invitations = [];
           data = { status: "cancelled" };
         }
       } else if (path === "/api/admin/admin-grants/555" && method === "DELETE") {
-        if (role !== "owner") code = 403;
+        if (!state.ownerAccess) code = 403;
         else {
           state.members = state.members.filter((member) => member.telegram_id !== 555);
           code = 204;
@@ -223,7 +236,7 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
     assert.equal(await page.getByRole("button", { name: "Найти", exact: true }).count(), 0);
     state.searchFailures = 1;
     await page.locator("#admins-search-input").fill("Анна");
-    await page.waitForFunction(() => document.querySelector("#admins-search-error")?.textContent.includes("Backend"));
+    await page.waitForFunction(() => document.querySelector("#admins-search-error")?.textContent.includes("Не удалось получить данные"));
     await page.locator("#admins-search-input").fill("Анн");
     await page.locator("#admins-search-input").fill("Анна");
     await page.locator("#admins-candidate").getByText("Анна Петрова").waitFor();
@@ -265,9 +278,10 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
 
     state.directoryFailures = 1;
     await page.locator("#admins-refresh").click();
-    await page.waitForFunction(() => document.querySelector("#admins-status")?.textContent.includes("Backend"));
+    await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
+    assert.equal(await page.locator("#admins-members [data-admin-action='revoke']").isDisabled(), true);
     await page.locator("#admins-refresh").click();
-    await page.waitForFunction(() => !document.querySelector("#admins-status")?.textContent.includes("Backend"));
+    await page.locator("#admins-members [data-admin-action='revoke']:enabled").waitFor();
 
     await page.locator("#admins-members [data-admin-action='revoke']").click();
     assert.equal(state.members.length, 3, "A single click must not revoke");
@@ -389,4 +403,231 @@ test("regular admin cannot access owner controls or owner-only endpoints", async
     assert.equal(status, 403);
     assert.equal(await page.locator('[data-mobile-view]').count(), 4);
   });
+});
+
+test("directory refresh error fits both themes at all supported widths", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    state.members = [
+      { telegram_id: 123, role: "owner", full_name: "Тестовый владелец" },
+      { telegram_id: 555, role: "admin", full_name: "Тестовый администратор" },
+    ];
+    await page.locator("#admins-open").click();
+    await page.locator("#admins-members .admins-member").first().waitFor();
+    await mkdir(evidence, { recursive: true });
+    const modal = page.locator("#admins-dialog");
+    const shots = process.env.BROWSER_EVIDENCE_DIR;
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        const webApp = window.Telegram.WebApp;
+        webApp.colorScheme = theme;
+        for (const cb of webApp.__callbacks.themeChanged || []) cb();
+      }, theme);
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 844 });
+        if (shots) await page.screenshot({ path: resolve(evidence, `115-current-${theme}-${width}.png`) });
+        state.directoryFailures = 1;
+        await page.locator("#admins-refresh").click();
+        await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
+        const box = await modal.boundingBox();
+        assert.ok(box && box.x >= -1 && box.x + box.width <= width + 1);
+        assert.equal(await modal.evaluate((el) => el.scrollWidth > el.clientWidth), false);
+        if (shots) await page.screenshot({ path: resolve(evidence, `115-error-${theme}-${width}.png`) });
+        await page.locator("#admins-refresh").click();
+        await page.locator("#admins-members [data-admin-action='revoke']:enabled").waitFor();
+      }
+    }
+  });
+});
+
+test("permission refresh discards a late snapshot and clears owner content after access denial", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    const refresh = page.locator("#admins-refresh");
+    const directory = page.locator("#admins-members");
+    const revoke = directory.getByRole("button", { name: "Отозвать", exact: true });
+    const path = "**/api/admin/admin-directory";
+    await page.locator("#admins-open").click();
+    await revoke.waitFor();
+    const held = Promise.withResolvers();
+    await page.route(path, async (route) => {
+      await page.unroute(path);
+      await held.promise;
+      return route.fulfill({
+        json: [{ telegram_id: 555, role: "admin", full_name: "Прошлый снимок" }],
+        headers: { "x-test-checkpoint": "old-directory" },
+      });
+    });
+    try {
+      await refresh.click();
+      await page.locator("#admins-status").getByText(/Сверяем права/).waitFor();
+      assert.equal(await revoke.isDisabled(), true);
+      state.members[2].full_name = "Актуальное имя";
+      await refresh.click();
+      await directory.getByText("Актуальное имя").waitFor();
+    } finally {
+      held.resolve();
+    }
+    await waitForResponseCheckpoint(page, "old-directory");
+    assert.equal(await directory.getByText("Прошлый снимок").count(), 0);
+
+    await revoke.click();
+    state.ownerAccess = false;
+    await directory.getByRole("button", { name: "Да, отозвать" }).click();
+    await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+    assert.equal(await directory.locator(".admins-member").count(), 0);
+    assert.equal(await page.locator("#admins-open").isVisible(), false);
+    assert.equal(state.members.length, 3, "Revoked owner cannot change grants");
+    assert.equal(state.requests.filter((req) => req === "DELETE /api/admin/admin-grants/555").length, 1);
+    await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+  });
+});
+
+test("permission writes distinguish validation, conflict and lost response", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    const directory = page.locator("#admins-members");
+    const revoke = directory.getByRole("button", { name: "Отозвать", exact: true });
+    const status = page.locator("#admins-status");
+    const refresh = page.locator("#admins-refresh");
+    let responseStatus = 422;
+    let attempts = 0;
+    await page.route("**/api/admin/admin-grants/555", (route) => {
+      attempts++;
+      if (responseStatus !== null) {
+        return route.fulfill({
+          status: responseStatus,
+          json: { detail: [{ msg: "synthetic-exception", input: "synthetic-session" }] },
+        });
+      }
+      state.members.pop();
+      return route.abort("connectionreset");
+    });
+    await page.locator("#admins-open").click();
+    for (const [result, message] of [
+      [422, /Проверьте выбранного пользователя/],
+      [409, /Права или приглашение изменились/],
+      [null, /Результат действия неизвестен/],
+    ]) {
+      responseStatus = result;
+      await revoke.click();
+      await directory.getByRole("button", { name: "Да, отозвать" }).click();
+      await status.getByText(message).waitFor();
+      assert.doesNotMatch(await status.innerText(), /synthetic|connectionreset/i);
+      assert.equal(await revoke.isDisabled(), result !== 422);
+      if (result !== 422) await refresh.click();
+    }
+    await revoke.waitFor({ state: "hidden" });
+    assert.equal(attempts, 3, "Refreshing permission reads never retries writes");
+    assert.equal(state.members.length, 2);
+  });
+});
+
+test("Permission denial clears cached rows after closing the dialog during a write", async () => {
+  await browserFixture("owner", async ({ page }) => {
+    const opener = page.locator("#admins-open");
+    const directory = page.locator("#admins-members");
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route("**/api/admin/admin-grants/555", async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({ status: 403, json: { detail: "owner only" } });
+    });
+    try {
+      await opener.click();
+      await directory.getByRole("button", { name: "Отозвать", exact: true }).click();
+      await directory.getByRole("button", { name: "Да, отозвать" }).click();
+      await started.promise;
+      await page.locator("#admins-close").click();
+      await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+    } finally {
+      held.resolve();
+    }
+    await opener.waitFor({ state: "hidden" });
+    assert.equal(await directory.locator(".admins-member").count(), 0);
+    await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+  });
+});
+
+for (const endpoint of ["admin-directory", "admin-invitations", "admin-candidates"]) {
+  test(`Late read denial clears permissions after closing the dialog (${endpoint})`, async () => {
+    await browserFixture("owner", async ({ page }) => {
+      const opener = page.locator("#admins-open");
+      const directory = page.locator("#admins-members");
+      await opener.click();
+      await directory.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+      const started = Promise.withResolvers();
+      const held = Promise.withResolvers();
+      await page.route(new RegExp(`/api/admin/${endpoint}(?:\\?|$)`), async (route) => {
+        started.resolve();
+        await held.promise;
+        return route.fulfill({ status: 403, json: { detail: "owner only" } });
+      }, { times: 1 });
+      try {
+        if (endpoint === "admin-candidates") await page.locator("#admins-search-input").fill("Анна");
+        else await page.locator("#admins-refresh").click();
+        await started.promise;
+        await page.locator("#admins-close").click();
+        await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+      } finally {
+        held.resolve();
+      }
+      await opener.waitFor({ state: "hidden" });
+      assert.equal(await directory.locator(".admins-member").count(), 0);
+      assert.equal(await page.locator("#admins-candidate .admins-candidate-card").count(), 0);
+      await page.locator("#toast").getByText(/Управление правами недоступно/).waitFor();
+    });
+  });
+}
+
+test("SSE failures leave the permissions warning visible until its normal dismissal", async () => {
+  await browserFixture("owner", async ({ page }) => {
+    await page.waitForFunction(() => window.__adminEventSources.at(-1)?.onerror);
+    await page.evaluate(() => window.__adminEventSources[0].dispatchEvent(new Event("open")));
+    await page.clock.install();
+    const started = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    await page.route(/\/api\/admin\/admin-candidates(?:\?|$)/, async (route) => {
+      started.resolve();
+      await held.promise;
+      return route.fulfill({ status: 403, json: { detail: "owner only" } });
+    });
+    try {
+      await page.locator("#admins-open").click();
+      await page.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+      await page.locator("#admins-search-input").fill("Анна");
+      await started.promise;
+      await page.locator("#admins-close").click();
+    } finally {
+      held.resolve();
+    }
+    const toast = page.locator("#toast");
+    const denied = /Управление правами недоступно/;
+    await toast.getByText(denied).waitFor();
+    assert.equal(await page.locator("#admins-members .admins-member").count(), 0);
+
+    await page.route("**/api/admin/events-token", (route) => route.fulfill({
+      status: 503,
+      json: {},
+      headers: { "x-test-checkpoint": "failed-events-token" },
+    }), { times: 1 });
+    await page.evaluate(() => window.__adminEventSources[0].onerror());
+    assert.match(await toast.innerText(), denied, "Stream failure must preserve the access warning");
+
+    await page.clock.runFor(500);
+    await waitForResponseCheckpoint(page, "failed-events-token");
+    assert.match(await toast.innerText(), denied, "Token retry failure must preserve the access warning");
+
+    await page.clock.runFor(5000);
+    await toast.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.__adminEventSources[1]?.onerror);
+    await page.evaluate(() => window.__adminEventSources[1].onerror());
+    await toast.getByText(/Realtime обновление временно недоступно/).waitFor();
+
+    await page.route(/\/api\/admin\/payouts$/, (route) =>
+      route.fulfill({ status: 403, json: { detail: "admin only" } }), { times: 1 });
+    await page.evaluate(async () => {
+      const { api } = await import("/miniapp/js/api.js");
+      await api("/admin/payouts").catch(() => {});
+    });
+    await toast.getByText(/Недостаточно прав администратора/).waitFor();
+  }, { controlledEvents: true });
 });

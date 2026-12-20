@@ -1095,7 +1095,7 @@ async def test_send_selected_requires_draft_status(session_factory):
         await session.commit()
         with pytest.raises(ValueError, match="payout can only be sent from draft"):
             await send_selected_payout(
-                session, payout.id, actor_telegram_id=123, user_ids=[], confirmed_user_ids=[]
+                session, payout.id, actor_telegram_id=123, user_ids=[], confirmed_user_ids=[], owner_ids={123}
             )
 
 

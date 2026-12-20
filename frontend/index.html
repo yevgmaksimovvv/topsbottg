@@ -226,7 +226,7 @@
           aria-labelledby="screen-title"
           hidden
         >
-          <div id="selection-payout-context" class="payout-context"></div>
+          <div id="selection-payout-context" class="payout-context" tabindex="-1"></div>
           <label class="search-field"
             ><span class="sr-only">Поиск пользователей по ФИО</span
             ><span aria-hidden="true">⌕</span
@@ -351,6 +351,7 @@
         >
           Разослать
         </button>
+        <p id="send-retry-note" class="selection-retry-note hidden" aria-live="polite"></p>
       </aside>
     </main>
 

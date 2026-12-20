@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, selectinload
 
 from topsbottg import payment_profiles
+from topsbottg.access import require_admin
 from topsbottg.admin_events import (
     ADMIN_EVENT_PAYOUT_CHANGED as ADMIN_EVENT_PAYOUT_CHANGED,
 )
@@ -48,6 +49,7 @@ from topsbottg.models import (
     PayoutDeliveryFailure,
     PayoutReadyNotification,
     PayoutRecipient,
+    PayoutSendReceipt,
     PayoutStatus,
     RecipientStatus,
     StudyGroup,
@@ -996,6 +998,10 @@ async def preview_payout_send(
     return PayoutSendPreviewOut(recipient_count=len(recipients), recipients=recipients)
 
 
+class PayoutSendKeyConflict(ValueError):
+    pass
+
+
 class PayoutNoticesTooLong(ValueError):
     def __init__(self, recipient_count: int) -> None:
         super().__init__(
@@ -1034,7 +1040,9 @@ async def send_selected_payout(
     actor_telegram_id: int,
     user_ids: Sequence[int],
     confirmed_user_ids: Sequence[int] | None,
-) -> Payout:
+    owner_ids: set[int],
+    idempotency_key: str | None = None,
+) -> Payout | PayoutSendReceipt:
     confirmed = set(user_ids if confirmed_user_ids is None else confirmed_user_ids)
     # Payment operations acquire User before Payout. SHARE protects registration without blocking FK key checks.
     locked_ids: set[int] = set()
@@ -1045,8 +1053,18 @@ async def send_selected_payout(
     payout = await session.scalar(
         select(Payout).where(Payout.id == payout_id).with_for_update().execution_options(populate_existing=True)
     )
+    # Lock the grant after User and Payout so a revocation cannot race the receipt or the write.
+    await require_admin(session, actor_telegram_id, owner_ids, lock_grant=True)
     if payout is None or payout.deleted_at is not None:
         raise LookupError("payout not found")
+    if idempotency_key is not None:
+        key_digest = sha256(idempotency_key.encode()).hexdigest()
+        payload_digest = sha256(json.dumps([sorted(set(user_ids)), sorted(confirmed)]).encode()).hexdigest()
+        receipt = await session.get(PayoutSendReceipt, payout_id)
+        if receipt is not None and receipt.actor_telegram_id == actor_telegram_id and receipt.key_digest == key_digest:
+            if receipt.payload_digest != payload_digest:
+                raise PayoutSendKeyConflict("payout_send_key_conflict")
+            return receipt
     if payout.status != PayoutStatus.draft.value:
         raise ValueError("payout can only be sent from draft")
 
@@ -1063,7 +1081,18 @@ async def send_selected_payout(
     new_ids = [recipient.user_id for recipient in preview.recipients if not recipient.saved]
     if new_ids:
         await add_recipients(session, payout, new_ids)
-    return await _set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
+    await _set_payout_sending(session, payout, actor_telegram_id=actor_telegram_id)
+    if idempotency_key is None:
+        return payout
+    receipt = PayoutSendReceipt(
+        payout_id=payout_id,
+        actor_telegram_id=actor_telegram_id,
+        key_digest=key_digest,
+        payload_digest=payload_digest,
+        recipient_count=preview.recipient_count,
+    )
+    session.add(receipt)
+    return receipt
 
 
 async def send_additional_payout(
