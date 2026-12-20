@@ -547,7 +547,8 @@ test("Additional payout rejection is visible while the selection list is scrolle
     await send.press("Enter");
     await confirm(page).press("Enter");
     const toast = page.locator("#toast");
-    await toast.getByText("Не удалось запустить рассылку для выплаты #71: Тестовый отказ").waitFor();
+    await toast.getByText(/Не удалось запустить рассылку для выплаты #71.*Проверьте данные выплаты/).waitFor();
+    assert.doesNotMatch(await toast.innerText(), /Тестовый отказ/);
     await page.waitForFunction(() => document.activeElement?.dataset.action === "send-payout");
     const geometry = await toast.evaluate((element) => {
       const notice = element.getBoundingClientRect();
@@ -610,7 +611,8 @@ test("An additional payout rejection only appears on its loaded selection screen
     } finally {
       detail.release();
     }
-    await toast.getByText("Не удалось запустить рассылку для выплаты #71: Тестовый запоздалый отказ").waitFor();
+    await toast.getByText(/Не удалось запустить рассылку для выплаты #71.*Проверьте данные выплаты/).waitFor();
+    assert.doesNotMatch(await toast.innerText(), /Тестовый запоздалый отказ/);
     assert.ok(await checkbox(page, 40).isChecked());
     await tab("composer");
     assert.ok(await toast.isHidden());
@@ -654,7 +656,7 @@ test("additional payout rechecks changed confirmations and reconciles ambiguous 
       await route.abort("connectionreset");
     });
     await confirm(page).click();
-    await page.getByText(/Не удалось запустить рассылку для выплаты #72/).waitFor();
+    await page.getByText(/Рассылка для выплаты #72. Результат действия неизвестен/).waitFor();
     assert.equal(await checkbox(page, 1).isDisabled(), true);
     assert.equal(await checkbox(page, 2).isChecked(), true);
     await sendButton(page).click();
@@ -1197,5 +1199,54 @@ test("SSE reconnect retries a temporary token failure without clearing the payou
     const dialog = page.locator("#confirm-dialog");
     assert.equal(await dialog.isVisible(), true);
     assert.ok((await dialog.innerText()).includes(phone));
+  });
+});
+
+const oversizedNoticeDetail = "Итоговое уведомление превышает 4096 символов. Проблемных получателей — 3.";
+
+for (const [id, endpoint] of [[74, "send-selected"], [71, "send-additional"]]) {
+  test(`Payout length validation displays only the exact count for ${endpoint}`, async () => {
+    await withApp("light", async ({ page, choose }) => {
+      await choose(id);
+      await checkbox(page, 2).check();
+      const toast = page.locator("#toast");
+      const url = `**/api/admin/payouts/${id}/${endpoint}`;
+      for (const [detail, expected] of [
+        [oversizedNoticeDetail, oversizedNoticeDetail],
+        [oversizedNoticeDetail + " synthetic internal details", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail + "\n", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail + "\nsynthetic internal details", "Проверьте данные выплаты и выбранных получателей."],
+        [oversizedNoticeDetail.replace("— 3.", "— 9007199254740992."), "Проверьте данные выплаты и выбранных получателей."],
+      ]) {
+        await page.route(url, (route) => route.fulfill({ status: 400, json: { detail } }), { times: 1 });
+        await sendButton(page).click();
+        await confirm(page).click();
+        await page.locator("#confirm-dialog").waitFor({ state: "hidden" });
+        await toast.getByText(`Не удалось запустить рассылку для выплаты #${id}. ${expected}`, { exact: true }).waitFor();
+      }
+    }, { initial: id === 74 });
+  });
+}
+
+test("The payout length detail is ignored on other routes and methods", async () => {
+  await withApp("light", async ({ page }) => {
+    for (const [path, method, status] of [
+      ["/admin/payouts/74/send-preview", "POST", 400],
+      ["/admin/payouts/74/send-selected", "GET", 400],
+      ["/admin/payouts/74/send-selected", "POST", 422],
+      ["/admin/payouts/74/send-selected?unexpected=1", "POST", 400],
+    ]) {
+      await page.route(new RegExp("/api" + path.replace("?", "\\?") + "$"), (route) =>
+        route.fulfill({ status, json: { detail: oversizedNoticeDetail } }), { times: 1 });
+      const outcome = await page.evaluate(async ({ path, method }) => {
+        const { api } = await import("/miniapp/js/api.js");
+        try {
+          await api(path, { method });
+        } catch (error) {
+          return { message: error.message, status: error.status };
+        }
+      }, { path, method });
+      assert.deepEqual(outcome, { message: "Проверьте данные выплаты и выбранных получателей.", status });
+    }
   });
 });

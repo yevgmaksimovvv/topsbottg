@@ -27,6 +27,7 @@ import {
 } from "./store.js";
 import {
   api,
+  isUnconfirmedWrite,
   loadPayouts,
   loadStudyGroups,
   loadUsers,
@@ -292,7 +293,7 @@ function bindEvents() {
                 await deleteSelectedPayout(payoutId, expectedStatus);
               } catch (error) {
                 if (state.initData !== initData) return;
-                const uncertain = !error.status || error.status >= 500;
+                const uncertain = isUnconfirmedWrite(error);
                 if (uncertain || error.status === 409 || error.status === 404) {
                   if (Number(state.selectedPayoutId) === payoutId) {
                     void refreshSelectedPayout({ silent: true });
@@ -337,7 +338,7 @@ function bindEvents() {
             return;
           }
           const intent = state.payoutCreateIntent;
-          if (!intent) return;
+          if (!intent || (intent.uncertain && !intent.historyChecked)) return;
           showConfirmation({
             title: "Начать новую выплату?",
             content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",
@@ -514,7 +515,8 @@ function bindEvents() {
           );
           const payout = state.selectedPayoutDetail?.payout;
           if (
-            !recipient || !payout || state.loading.markPaid ||
+            !recipient || !payout || state.loading.markPaid || state.loading.recipients ||
+            state.recipientsLoadError ||
             state.recipientRefreshRequired[Number(recipient.id)] ||
             recipient.status !== "payment_received" ||
             ["draft", "completed", "cancelled"].includes(payout.status)

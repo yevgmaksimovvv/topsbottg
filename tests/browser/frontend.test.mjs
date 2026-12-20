@@ -1492,8 +1492,8 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(() =>
       document.querySelector("#toast")?.classList.contains("toast-error"),
     );
-    assert.match(await page.locator("#toast").innerText(), /Backend временно недоступен/);
-    assert.match(await page.locator("#recipients-state").innerText(), /Backend временно недоступен/);
+    assert.match(await page.locator("#toast").innerText(), /Приложение временно недоступно/);
+    assert.match(await page.locator("#recipients-state").innerText(), /Приложение временно недоступно/);
 
     // SSE refreshes the selected payout, while an older payout response is still pending.
     const staleForSse = delayNextRequest("/api/admin/payouts/38");
@@ -1580,7 +1580,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await assertVisibleSelection([1, 2]);
-    await page.locator("#toast").getByText(/Не удалось запустить рассылку для выплаты #39/).waitFor();
+    await page.locator("#toast").getByText(/Рассылка для выплаты #39.*Результат действия неизвестен/).waitFor();
     const successfulSend = delayNextRequest("/api/admin/payouts/39/send-selected");
     const successfulSendStarted = page.waitForRequest(
       (request) =>
@@ -1697,7 +1697,7 @@ test("Mini App send and payment confirmation", async (t) => {
     latePaymentFailure.release({ status: 503, detail: "payment failed" });
     await paymentFailureResponse;
     await page.waitForFunction(() =>
-      document.querySelector("#toast")?.textContent.includes("Не удалось отметить оплату в выплате #38"),
+      document.querySelector("#toast")?.textContent.includes("Не удалось подтвердить отметку оплаты в выплате #38"),
     );
     assert.doesNotMatch(await page.locator("#toast").innerText(), /выплате #40/);
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);
@@ -2133,6 +2133,193 @@ test("Mini App payout hide and status conflict", async () => {
   });
 });
 
+test("A late payment success does not replace access denial", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, delayNextRequest }) => {
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await page.locator('[data-action="mark-paid"]').click();
+    const endpoint = "/api/admin/payouts/38/recipients/501/mark-paid";
+    const pending = delayNextRequest(endpoint);
+    const started = page.waitForRequest((request) =>
+      request.method() === "POST" && new URL(request.url()).pathname === endpoint,
+    );
+    try {
+      await page.locator("#dialog-confirm").click();
+      await started;
+      await page.route("**/api/admin/payouts/38", (route) =>
+        route.fulfill({ status: 403, json: { detail: "admin only" } }),
+        { times: 1 },
+      );
+      await page.evaluate(async () => {
+        const { api } = await import("/miniapp/js/api.js");
+        try { await api("/admin/payouts/38"); } catch (error) { if (error.status !== 403) throw error; }
+      });
+      const toast = page.locator("#toast");
+      assert.match(await toast.textContent(), /Недостаточно прав/);
+      pending.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return !state.loading.markPaid;
+      });
+      const value = await toast.textContent();
+      assert.match(value, /Недостаточно прав/);
+      assert.doesNotMatch(value, /#38/);
+    } finally {
+      pending.release();
+    }
+  });
+});
+
+test("A superseded payment verification does not contradict a confirmed paid status", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, delayNextRequest, updateHistoricalRecipients }) => {
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await page.locator('[data-action="mark-paid"]').click();
+    const endpoint = "/api/admin/payouts/38/recipients/501/mark-paid";
+    const pending = delayNextRequest(endpoint);
+    const started = page.waitForRequest((request) =>
+      request.method() === "POST" && new URL(request.url()).pathname === endpoint,
+    );
+    let reconciliation;
+    try {
+      await page.locator("#dialog-confirm").click();
+      await started;
+      reconciliation = delayNextRequest("/api/admin/payouts/38");
+      const reconciliationStarted = page.waitForRequest((request) =>
+        request.method() === "GET" && new URL(request.url()).pathname === "/api/admin/payouts/38",
+      );
+      pending.release({ status: 503, detail: "response lost" });
+      await reconciliationStarted;
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+        recipient.id === 501 ? { ...recipient, status: "paid" } : recipient,
+      ));
+      const refreshed = await page.evaluate(async () => {
+        const { refreshSelectedPayout } = await import("/miniapp/js/api.js");
+        return await refreshSelectedPayout({ silent: true });
+      });
+      assert.equal(refreshed, true);
+      assert.match(await page.locator('[data-recipient-row="501"] .badge').textContent(), /Выплачено/);
+      reconciliation.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return !state.loading.markPaid;
+      });
+      const value = await page.locator("#toast").textContent();
+      assert.doesNotMatch(value, /Сервер не подтвердил отметку оплаты/);
+    } finally {
+      pending.release();
+      reconciliation?.release();
+    }
+  });
+});
+
+test("Draft creation with a lost response requires a successful history read before retry", async () => {
+  await withPayoutFixture(async ({ page, payouts }) => {
+    const attempts = [];
+    let refuseHistory = true;
+    await page.route(/\/api\/admin\/payouts(?:\?|$)/, (route) => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        if (attempts.length && refuseHistory) return route.fulfill({ status: 503, json: {} });
+        return route.fallback();
+      }
+      attempts.push({ key: request.headers()["idempotency-key"], body: request.postData() });
+      if (attempts.length === 1) {
+        payouts.unshift({ id: 41, status: "draft", ...request.postDataJSON() });
+        return route.abort("connectionreset");
+      }
+      return route.fulfill({ json: payouts[0] });
+    });
+
+    await page.setViewportSize({ width: 320, height: 844 });
+    const create = page.locator('[data-action="create-payout"]');
+    const history = page.getByRole("button", { name: "Проверить историю выплат" });
+    await page.locator("#period-start").fill("01.11");
+    await page.locator("#period-end").fill("07.11");
+    await create.press("Enter");
+    await page.waitForFunction(() => document.activeElement?.id === "create-check-history");
+    assert.equal(await create.getAttribute("aria-disabled"), "true");
+    assert.equal(await page.getByRole("button", { name: "Начать новую выплату" }).isDisabled(), true);
+    if (process.env.BROWSER_EVIDENCE_DIR) {
+      await mkdir(evidence, { recursive: true });
+      await page.screenshot({ path: resolve(evidence, "create-history-check-keyboard-320.png") });
+    }
+    const refused = page.waitForResponse((response) =>
+      response.request().method() === "GET" && response.url().includes("/api/admin/payouts?") &&
+      response.status() === 503);
+    await page.keyboard.press("Enter");
+    await refused;
+    await page.locator('[data-screen="payouts"]').waitFor();
+    assert.equal(attempts.length, 1);
+
+    await page.locator('[data-mobile-view="composer"]').click();
+    assert.equal(await create.getAttribute("aria-disabled"), "true");
+    refuseHistory = false;
+    await history.press("Enter");
+    await page.locator('.payout-row[data-payout-id="41"]').waitFor();
+    await page.locator('[data-mobile-view="composer"]').click();
+    await create.press("Enter");
+    await page.locator("#create-success").waitFor();
+    assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  });
+});
+
+test("Superseded payment verification retains the warning when the latest snapshot is unpaid", async () => {
+  await withPayoutFixture(async ({ page, openPayoutUsers, delayNextRequest, updateHistoricalRecipients }) => {
+    await openPayoutUsers(38);
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="501"]').click();
+    await page.locator('[data-action="mark-paid"]').click();
+    const endpoint = "/api/admin/payouts/38/recipients/501/mark-paid";
+    const pending = delayNextRequest(endpoint);
+    const started = page.waitForRequest((request) =>
+      request.method() === "POST" && new URL(request.url()).pathname === endpoint,
+    );
+    let reconciliation;
+    try {
+      await page.locator("#dialog-confirm").click();
+      await started;
+      reconciliation = delayNextRequest("/api/admin/payouts/38");
+      const reconciliationStarted = page.waitForRequest((request) =>
+        request.method() === "GET" && new URL(request.url()).pathname === "/api/admin/payouts/38",
+      );
+      pending.release({ status: 503, detail: "response lost" });
+      await reconciliationStarted;
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+        recipient.id === 501 ? { ...recipient, status: "payment_received" } : recipient,
+      ));
+      const refreshed = await page.evaluate(async () => {
+        const { refreshSelectedPayout } = await import("/miniapp/js/api.js");
+        return await refreshSelectedPayout({ silent: true });
+      });
+      assert.equal(refreshed, true);
+      assert.match(await page.locator('[data-recipient-row="501"] .badge').textContent(), /Готов к оплате/);
+      reconciliation.release();
+      await page.waitForFunction(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return !state.loading.markPaid;
+      });
+      const row = page.locator('[data-recipient-row="501"]');
+      await row.getByText(/Не переводите повторно/).waitFor();
+      assert.equal(await row.locator('[data-action="mark-paid"]').isEnabled(), true);
+      updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
+        recipient.id === 501 ? { ...recipient, status: "paid" } : recipient,
+      ));
+      await page.evaluate(async () => {
+        const { refreshSelectedPayout } = await import("/miniapp/js/api.js");
+        await refreshSelectedPayout({ silent: true });
+      });
+      assert.match(await row.locator(".badge").textContent(), /Выплачено/);
+      assert.doesNotMatch(await row.textContent(), /Не переводите повторно/);
+    } finally {
+      pending.release();
+      reconciliation?.release();
+    }
+  });
+});
+
 test("Mini App payout flow across widths and themes", async () => {
   await withPayoutFixture(async ({ page, openPayoutUsers, requestLog }) => {
     const dir = process.env.PAYOUT_113_EVIDENCE || process.env.BROWSER_EVIDENCE_DIR;
@@ -2287,7 +2474,7 @@ test("Payout notifications stay visible after actions on scrolled screens", asyn
       route.fulfill({ status: 403, json: { detail: "admin only" } }),
     );
     await action.press("Enter");
-    await waitForToast("Недостаточно прав администратора.");
+    await waitForToast("Недостаточно прав администратора. Проверьте доступ и откройте Mini App заново.");
     assert.ok(await page.locator("#create-success").isHidden());
     assert.ok(await page.locator('[data-screen="users"]').isHidden());
   });
