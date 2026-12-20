@@ -1217,7 +1217,7 @@ test("SSE reconnect retries a temporary token failure without clearing the payou
 
 for (const theme of ["light", "dark"]) {
   test(`initial payout replays after a dropped HTTP response and a worker refresh (${theme})`, async () => {
-    await withApp(theme, async ({ page, choose, sent, initialSendOverride, fixtures, emit }) => {
+    await withApp(theme, async ({ page, choose, sent, initialSendOverride, fixtures, emit, detailOverride }) => {
       await choose(74);
       await checkbox(page, 2).check();
       const writes = [];
@@ -1341,8 +1341,27 @@ for (const theme of ["light", "dark"]) {
       assert.equal(await note.isHidden(), true);
       assert.equal(await search.evaluate((node) => document.activeElement === node), true);
       await choose(74);
-      await retry.click();
-      await page.getByText("Рассылка для выплаты #74 запущена.").waitFor();
+      const refreshed = barrier();
+      const context = page.locator("#selection-payout-context");
+      detailOverride(async (route, snapshot) => {
+        await refreshed.hold();
+        return route.fulfill({ json: snapshot });
+      });
+      await retry.press("Enter");
+      await refreshed.entered;
+      try {
+        await page.getByText("Рассылка для выплаты #74 запущена.").waitFor();
+        await retry.waitFor({ state: "hidden" });
+        assert.equal(await context.evaluate((node) => document.activeElement === node), true);
+        if (evidence) {
+          await page.screenshot({ path: resolve(evidence, `100-retry-success-${theme}-320.png`) });
+        }
+      } finally {
+        refreshed.release();
+      }
+      await checkbox(page, 3).waitFor();
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.recipients);
+      assert.equal(await context.evaluate((node) => document.activeElement === node), true);
       assert.equal(writes.length, 6);
       assert.equal(writes[0].action, "send-selected-v2");
       assert.ok(writes[0].key);
@@ -1362,3 +1381,88 @@ for (const theme of ["light", "dark"]) {
     }, { initial: true, layout: true });
   });
 }
+
+for (const { status, detail, moveFocus } of [
+  { status: 400, detail: "payout can only be sent from draft" },
+  { status: 409, detail: "payout_send_key_conflict" },
+  { status: 409, detail: "payout_send_key_conflict", moveFocus: true },
+  { status: 403, detail: "admin only", moveFocus: true },
+]) {
+  test(`initial payout retry focus after HTTP ${status}${moveFocus ? " with focus moved to search" : ""}`, async () => {
+    await withApp("light", async ({ page, choose, fixtures, emit, initialSendOverride }) => {
+      await choose(74);
+      await checkbox(page, 2).check();
+      await sendButton(page).press("Enter");
+      await confirm(page).waitFor();
+      initialSendOverride(() => "drop-response");
+      await confirm(page).press("Enter");
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+
+      const fixture = fixtures.get(74);
+      fixture.payout = { ...payout(74, "sent"), workflow_state: "awaiting_confirmation", recipient_count: 2 };
+      for (const recipient of fixture.recipients) recipient.status = "sent";
+      await emit(74);
+      const context = page.locator("#selection-payout-context");
+      await context.getByText(/Ожидает подтверждения/).waitFor();
+
+      const finish = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await finish.hold();
+        await route.fulfill({ status, json: { detail } });
+      }, { times: 1 });
+      await sendButton(page).press("Enter");
+      await finish.entered;
+      const search = page.locator("#users-search");
+      try {
+        if (moveFocus) await search.focus();
+      } finally {
+        finish.release();
+      }
+      await sendButton(page).waitFor({ state: "hidden" });
+      if (status === 403) {
+        await context.waitFor({ state: "hidden" });
+        assert.equal(await page.locator("#send-retry-note").isHidden(), true);
+      } else {
+        const cause = detail === "payout_send_key_conflict" ? /другого состава/ : /Не удалось запустить рассылку/;
+        await page.locator("#toast").getByText(cause).waitFor();
+      }
+      const destination = moveFocus ? search : context;
+      assert.equal(await destination.evaluate((node) => document.activeElement === node), true);
+    }, { initial: true, layout: true });
+  });
+}
+
+
+test("a new confirmation from a retry conflict respects focus moved to search", async () => {
+  await withApp("light", async ({ page, choose, initialSendOverride }) => {
+    await choose(74);
+    await checkbox(page, 2).check();
+    await sendButton(page).click();
+    initialSendOverride(() => "drop-response");
+    await confirm(page).click();
+    const retry = page.getByRole("button", { name: "Повторить запрос", exact: true });
+    await retry.waitFor();
+
+    const finish = barrier();
+    const recipients = [1, 2, 3].map((id) => ({
+      user_id: id, full_name: user(id).full_name, registered: true, saved: id !== 2,
+    }));
+    await page.route("**/74/send-selected-v2", async (route) => {
+      await finish.hold();
+      await route.fulfill({ status: 409, json: {
+        detail: { code: "payout_recipient_set_changed", preview: { recipients, recipient_count: recipients.length } },
+      } });
+    }, { times: 1 });
+    await retry.press("Enter");
+    await finish.entered;
+    const search = page.locator("#users-search");
+    try {
+      await search.focus();
+    } finally {
+      finish.release();
+    }
+    await page.getByText("Нужно заново сверить состав рассылки. Подтвердите получателей.").waitFor();
+    assert.equal(await page.locator("#confirm-dialog").isHidden(), true);
+    assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+  }, { initial: true, layout: true });
+});

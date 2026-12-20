@@ -172,6 +172,8 @@ export async function sendPayout(selectedIds, confirmedIds) {
   const listRequestId = state.payoutsRequestId;
   const selectionGeneration = state.selectionGenerationByPayout.get(id) || 0;
   const initData = state.initData;
+  const retryButton = pending && document.querySelector('[data-action="send-payout"]');
+  const retryFocusOrigin = pending && document.activeElement;
   const ids = pending?.ids ?? [...selectedIds];
   const isSameSession = () => state.initData === initData;
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
@@ -190,6 +192,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
   };
   if (intent) state.pendingPayoutSends.set(id, intent);
   if (pending) pending.checking = true;
+  let refreshAfterSend = false;
   sendInFlight = true;
   setLoading("sendPayout", true);
   renderApp();
@@ -228,8 +231,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
         ? `${plural(count, "Добавлен", "Добавлено", "Добавлено")} ${count} ${plural(count, "получатель", "получателя", "получателей")}. Рассылка запущена`
         : "Все выбранные уже входят в выплату", "success");
     }
-    if (isSelected()) void refreshSelectedPayout({ silent: true });
-    void loadPayouts({ silent: true });
+    refreshAfterSend = true;
   } catch (error) {
     if (!isSameSession()) return;
     if (intent) {
@@ -246,7 +248,12 @@ export async function sendPayout(selectedIds, confirmedIds) {
     if (!additional && error.conflictPreview && [
       "payout_recipient_set_changed", "payout_recipients_unregistered",
     ].includes(error.conflictType)) {
-      if (isSelected() && state.payoutSelectionRevision === selectionRevision) return error.conflictPreview;
+      if (pending && (!isSelected() || state.activeMobileView !== "users" ||
+          document.activeElement !== retryFocusOrigin)) {
+        reportResult("Нужно заново сверить состав рассылки. Подтвердите получателей.", "warning");
+      } else if (isSelected() && state.payoutSelectionRevision === selectionRevision) {
+        return error.conflictPreview;
+      }
       return;
     }
     if (additional && (!error.status || error.status >= 500 || error.status === 409)) {
@@ -276,10 +283,22 @@ export async function sendPayout(selectedIds, confirmedIds) {
             : error.message;
     reportResult(`Не удалось запустить рассылку для выплаты #${id}: ${message}`, "error");
   } finally {
+    // Capture focus before either render can hide the action after a final result.
+    const retryWasFocused = retryButton === document.activeElement;
     if (pending) pending.checking = false;
     sendInFlight = false;
     setLoading("sendPayout", false);
+    if (refreshAfterSend) {
+      if (isSelected()) void refreshSelectedPayout({ silent: true });
+      void loadPayouts({ silent: true });
+    }
     renderApp();
+    if (retryWasFocused && isSelected() && state.activeMobileView === "users" &&
+        retryButton.closest(".hidden, [hidden]") &&
+        [retryButton, document.body].includes(document.activeElement)) {
+      const context = $("selection-payout-context");
+      if (!context.closest(".hidden, [hidden]")) context.focus();
+    }
   }
 }
 
