@@ -20,6 +20,8 @@ from topsbottg import bot as bot_module
 from topsbottg.bot import (
     CHANGE_PAYMENT_DETAILS_BUTTON_TEXT,
     CHAT_ENTRYPOINT_TEXT,
+    MY_DATA_BUTTON_TEXT,
+    RegistrationFSM,
     build_router,
     main_keyboard,
 )
@@ -442,6 +444,68 @@ async def test_existing_user_can_change_group_without_re_registration(session_fa
     await dispatcher.feed_update(bot, _make_update(bot, 111, "Изменить группу", 6))
     await dispatcher.feed_update(bot, _make_update(bot, 111, "/start", 7))
     assert _last_method(recording_session).text == "Вы уже зарегистрированы. Что хотите изменить?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registration_state", [None, RegistrationFSM.change_full_name])
+@pytest.mark.parametrize(
+    ("event_type", "chat_type", "chat_id", "user_id"),
+    [
+        ("message", "group", -100, 111),
+        ("message", "supergroup", -200, 111),
+        ("message", "channel", -300, 111),
+        ("channel_post", "channel", -300, None),
+        ("message", "private", 222, 111),
+        ("message", "private", 111, None),
+    ],
+)
+async def test_my_data_is_ignored_outside_senders_private_chat(
+    settings, registration_state, event_type, chat_type, chat_id, user_id,
+):
+    def deny_database_access():
+        pytest.fail("The rejected message must not reach a database handler")
+
+    bot, recording_session = _make_bot()
+    dispatcher = _make_dispatcher(deny_database_access, settings)
+    state = dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=user_id or chat_id)
+    await state.set_state(registration_state)
+    await state.set_data({"test_marker": "unchanged"})
+    message = {
+        "message_id": 21,
+        "date": int(datetime.now(UTC).timestamp()),
+        "chat": {"id": chat_id, "type": chat_type},
+        "text": MY_DATA_BUTTON_TEXT,
+    }
+    if user_id is not None:
+        message["from"] = {"id": user_id, "is_bot": False, "first_name": "Test"}
+    update = Update.model_validate({"update_id": 11, event_type: message}, context={"bot": bot})
+
+    await dispatcher.feed_update(bot, update)
+
+    assert recording_session.methods == []
+    assert await state.get_state() == (registration_state.state if registration_state else None)
+    assert await state.get_data() == {"test_marker": "unchanged"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("details", [None, "Фиктивные реквизиты"])
+async def test_my_data_shows_profile_in_senders_private_chat(session_factory, settings, details):
+    async with session_factory() as session:
+        user = await get_or_create_user(session, 111, "Тестовый пользователь")
+        if details is not None:
+            await upsert_payment_profile(session, user, details)
+        await session.commit()
+
+    bot, recording_session = _make_bot()
+    dispatcher = create_bot_dispatcher(session_factory, settings)
+    await dispatcher.feed_update(bot, _make_update(bot, 111, MY_DATA_BUTTON_TEXT, 1))
+
+    method = _last_method(recording_session)
+    assert isinstance(method, SendMessage)
+    assert method.chat_id == 111
+    payment_line = "Платёжные данные: не заполнены" if details is None else f"Платёжные данные:\n{details}"
+    assert method.text == f"ФИО: Тестовый пользователь\nУчебная группа: не указана\n{payment_line}"
+    assert method.reply_markup == main_keyboard()
 
 
 @pytest.mark.asyncio

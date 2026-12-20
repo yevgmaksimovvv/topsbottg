@@ -226,7 +226,7 @@
           aria-labelledby="screen-title"
           hidden
         >
-          <div id="selection-payout-context" class="payout-context"></div>
+          <div id="selection-payout-context" class="payout-context" tabindex="-1"></div>
           <label class="search-field"
             ><span class="sr-only">Поиск пользователей по ФИО</span
             ><span aria-hidden="true">⌕</span
@@ -351,6 +351,7 @@
         >
           Разослать
         </button>
+        <p id="send-retry-note" class="selection-retry-note hidden" aria-live="polite"></p>
       </aside>
     </main>
 
@@ -405,7 +406,7 @@
                 <select id="campaign-user-filter"><option value="">Все группы</option></select>
               </div>
               <p id="campaign-user-status" class="inbox-feedback" role="status"></p>
-              <div id="campaign-users" class="campaign-users" aria-label="Найденные пользователи"></div>
+              <div id="campaign-users" class="campaign-users" role="group" aria-label="Найденные пользователи" tabindex="0"></div>
               <button type="button" id="campaign-more-users" class="button button-quiet" hidden>Ещё пользователи</button>
               <div class="campaign-selection">
                 <p id="campaign-selection" aria-live="polite"></p>
@@ -444,6 +445,7 @@
               <p id="campaign-detail-summary" class="campaign-selection"></p>
               <p id="campaign-detail-status" class="inbox-feedback" role="status"></p>
               <div id="campaign-detail-recipients" class="campaign-detail-recipients"></div>
+              <p id="campaign-retry-warning" class="campaign-retry-warning" hidden>Сообщения могли дойти. Повтор может создать дубли.</p>
               <button type="button" id="campaign-retry-button" class="button button-quiet" hidden>Повторить неуспешные</button>
             </section>
           </div>
@@ -451,7 +453,7 @@
         <section id="inbox-history-screen" class="inbox-screen" aria-labelledby="inbox-conversation-name" hidden>
           <h3 id="inbox-conversation-name" class="inbox-conversation-name" tabindex="0"></h3>
           <p id="inbox-history-status" class="inbox-feedback" role="status"></p>
-          <div id="inbox-history" class="inbox-scroll inbox-history-scroll" tabindex="0" aria-label="Сообщения диалога">
+          <div id="inbox-history" class="inbox-scroll inbox-history-scroll" role="region" tabindex="0" aria-label="Сообщения диалога">
             <button type="button" id="inbox-older" class="inbox-older-button hidden">Загрузить предыдущие сообщения</button>
             <div id="inbox-messages" class="inbox-messages"></div>
           </div>

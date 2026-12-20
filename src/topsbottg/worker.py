@@ -9,6 +9,7 @@ from typing import Protocol
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramBadRequest,
     TelegramEntityTooLarge,
     TelegramForbiddenError,
@@ -387,6 +388,7 @@ async def deliver_chat_outbox(
         error_code: str | None = None
         retry_after: float | None = None
         permanent = False
+        outcome_uncertain = False
         telegram_message_id: int | None = None
         telegram_file_id: str | None = None
         telegram_file_unique_id: str | None = None
@@ -426,6 +428,7 @@ async def deliver_chat_outbox(
             if type(telegram_message_id) is not int or telegram_message_id <= 0:
                 telegram_message_id = None
                 error_code = "missing_telegram_message_id"
+                outcome_uncertain = True
             if telegram_message_id is not None and claim.kind != "text":
                 if claim.kind == "photo":
                     photos = getattr(response, "photo", None) or []
@@ -437,10 +440,14 @@ async def deliver_chat_outbox(
                 if not telegram_file_id:
                     telegram_message_id = None
                     error_code = "missing_telegram_file_id"
+                    outcome_uncertain = True
         except FileNotFoundError:
             error_code, permanent = "staging_file_missing", True
         except Exception as exc:  # noqa: BLE001
             error_code, permanent, retry_after = _chat_delivery_error(exc)
+            outcome_uncertain = isinstance(
+                exc, (TelegramNetworkError, TelegramServerError, ClientDecodeError, TimeoutError)
+            ) and not isinstance(exc, TelegramEntityTooLarge)
 
         terminal = False
         async with session_factory() as session:
@@ -452,6 +459,7 @@ async def deliver_chat_outbox(
                 error_code=error_code,
                 retry_after=retry_after,
                 permanent=permanent,
+                outcome_uncertain=outcome_uncertain,
             )
             if changed:
                 from topsbottg.models import ChatMessageOutbox

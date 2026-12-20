@@ -19,6 +19,7 @@ import {
   isPayoutPreviewLoading,
   payoutMemberIds,
   payoutSendMode,
+  pendingPayoutSend,
   savePayoutSelection,
   payoutPeriodLabel,
   refreshTelegramAuthState,
@@ -27,6 +28,7 @@ import {
 } from "./store.js";
 import {
   api,
+  isUnconfirmedWrite,
   loadPayouts,
   loadStudyGroups,
   loadUsers,
@@ -43,7 +45,7 @@ import {
 } from "./api.js";
 import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
-import { bindInbox, configureInboxClient } from "./inbox.js";
+import { bindInbox, configureInboxClient, syncInboxViewport } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
@@ -292,7 +294,7 @@ function bindEvents() {
                 await deleteSelectedPayout(payoutId, expectedStatus);
               } catch (error) {
                 if (state.initData !== initData) return;
-                const uncertain = !error.status || error.status >= 500;
+                const uncertain = isUnconfirmedWrite(error);
                 if (uncertain || error.status === 409 || error.status === 404) {
                   if (Number(state.selectedPayoutId) === payoutId) {
                     void refreshSelectedPayout({ silent: true });
@@ -337,7 +339,7 @@ function bindEvents() {
             return;
           }
           const intent = state.payoutCreateIntent;
-          if (!intent) return;
+          if (!intent || (intent.uncertain && !intent.historyChecked)) return;
           showConfirmation({
             title: "Начать новую выплату?",
             content: "Предыдущая выплата могла сохраниться. Проверьте историю перед созданием новой.",
@@ -388,9 +390,14 @@ function bindEvents() {
           }
           return;
         case "send-payout": {
-          if (!canSendPayout() || isPayoutPreviewLoading()) return;
-          const payout = state.selectedPayoutDetail.payout;
-          const mode = payoutSendMode();
+          const pending = pendingPayoutSend();
+          if (!pending && (!canSendPayout() || isPayoutPreviewLoading())) return;
+          const payout = state.selectedPayoutDetail?.payout;
+          if (!payout) {
+            if (pending) await sendPayout();
+            return;
+          }
+          const mode = pending ? "initial" : payoutSendMode();
           const additional = mode === "additional";
           const revision = state.payoutSelectionRevision;
           const recipientIds = [...state.selectedUsers];
@@ -441,6 +448,11 @@ function bindEvents() {
               },
             });
           };
+          if (pending) {
+            const updated = await sendPayout();
+            if (updated) present(updated, true);
+            return;
+          }
           if (additional) {
             present();
             return;
@@ -514,7 +526,8 @@ function bindEvents() {
           );
           const payout = state.selectedPayoutDetail?.payout;
           if (
-            !recipient || !payout || state.loading.markPaid ||
+            !recipient || !payout || state.loading.markPaid || state.loading.recipients ||
+            state.recipientsLoadError ||
             state.recipientRefreshRequired[Number(recipient.id)] ||
             recipient.status !== "payment_received" ||
             ["draft", "completed", "cancelled"].includes(payout.status)
@@ -620,7 +633,7 @@ export async function bootstrap() {
     usersScreen.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
-  bindTelegramViewportEvents(syncViewportVariables);
+  bindTelegramViewportEvents(() => syncInboxViewport(syncViewportVariables));
   window.addEventListener("pagehide", stopAdminEvents);
   window.addEventListener("beforeunload", stopAdminEvents);
   if (!canUseApi()) return;

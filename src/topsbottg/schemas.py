@@ -95,6 +95,12 @@ class PayoutSendSelectedIn(PayoutSendPreviewIn):
     confirmed_user_ids: list[PayoutUserId] | None = None
 
 
+class PayoutSendReceiptOut(BaseModel):
+    payout_id: int
+    status: Literal["queued"] = "queued"
+    recipient_count: int
+
+
 class PayoutSendPreviewRecipientOut(BaseModel):
     user_id: int
     full_name: str | None
@@ -259,6 +265,7 @@ class CampaignOut(BaseModel):
     sending_count: int
     sent_count: int
     failed_count: int
+    delivery_outcome_uncertain_count: int
     text: str | None = None
 
 
@@ -271,6 +278,7 @@ class CampaignRecipientOut(BaseModel):
     status: str
     error_code: str | None
     retry_count: int
+    delivery_outcome_uncertain: bool
 
 
 class CampaignDetailOut(CampaignOut):
@@ -313,6 +321,7 @@ class ChatMessageOut(BaseModel):
     reply_to_telegram_message_id: int | None = None
     delivery_status: Literal["queued", "sending", "sent", "failed"] | None = None
     delivery_error_code: str | None = None
+    delivery_outcome_uncertain: bool = False
     attachment: dict | None = None
 
 
