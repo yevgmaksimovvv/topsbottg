@@ -1,0 +1,255 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { extname, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+
+const frontend = fileURLToPath(new URL("../../frontend/", import.meta.url));
+const evidence = process.env.BROWSER_EVIDENCE_DIR;
+const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
+const period = "01.03 – 14.03";
+const closeLabel = "Закрыть выплату";
+const cancelLabel = "Отменить выплату";
+const workflow = {
+  draft: "draft", sending: "sending", sent: "awaiting_confirmation",
+  partially_failed: "delivery_errors", completed: "closed", cancelled: "cancelled",
+};
+
+async function withHistory({ status = "partially_failed", width = 390, theme = "light" } = {}, scenario) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width, height: 740 } });
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    const writes = [];
+    const recipients = ["paid", "payment_received", "failed", "cancelled"].map((status, index) => ({
+      id: index + 10, user_id: index + 40, status, full_name: `Тестовый получатель ${index + 1}`,
+    }));
+    const payout = { id: 72, period_label: period, paid_recipient_count: 1, active_recipient_count: 3, cancelled_recipient_count: 1 };
+    const changeStatus = (next) => Object.assign(payout, { status: next, workflow_state: workflow[next] });
+    changeStatus(status);
+    const second = { id: 73, period_label: "15.03 – 31.03", status: "sent", workflow_state: workflow.sent };
+    let responder;
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.addInitScript((colorScheme) => {
+      window.Telegram = {
+        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {}, onEvent() {} },
+      };
+      window.EventSource = class extends EventTarget {
+        static CLOSED = 2;
+        constructor() { super(); window.testEvents = this; }
+        close() {}
+      };
+    }, theme);
+    await page.route("https://telegram.org/**", (route) => route.abort());
+    await page.route("http://payout.test/miniapp/**", (route) => {
+      const file = new URL(route.request().url()).pathname.slice("/miniapp/".length) || "index.html";
+      return route.fulfill({ path: resolve(frontend, file), contentType: mime[extname(file)] });
+    });
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      if (request.method() === "POST" && pathname.startsWith("/api/admin/payouts/")) {
+        writes.push({ path: pathname, body: request.postDataJSON() });
+        return responder(route);
+      }
+      const responses = {
+        "/api/admin/me": { telegram_user_id: 123, role: "admin", is_admin: true },
+        "/api/admin/events-token": { expires_in: 300 },
+        "/api/admin/study-groups": [],
+        "/api/admin/users": { items: [], offset: 0, has_more: false },
+        "/api/admin/conversations/summary": { unread_count: 0 },
+        "/api/admin/payouts": [payout, second],
+        "/api/admin/payouts/72": { payout, recipients },
+        "/api/admin/payouts/73": { payout: second, recipients: [] },
+      };
+      assert.ok(Object.hasOwn(responses, pathname), `Unexpected API route: ${pathname}`);
+      return route.fulfill({ json: responses[pathname] });
+    });
+    await page.goto("http://payout.test/miniapp/");
+    await page.locator('[data-mobile-view="payouts"]').click();
+    const row = page.locator('button[data-payout-id="72"]');
+    const otherRow = page.locator('button[data-payout-id="73"]');
+    const details = page.locator('[data-payout-history-menu="72"]');
+    const more = details.locator("summary");
+    const dialog = page.locator("#confirm-dialog");
+    await row.click();
+    await page.locator("#history-current-context").getByText(/Текущая: #72/).waitFor();
+    const open = async (label) => {
+      await more.click();
+      await details.getByRole("button", { name: label, exact: true }).click();
+      await dialog.waitFor();
+    };
+    const delayWrite = () => {
+      const entered = Promise.withResolvers();
+      responder = async (route) => {
+        const answer = Promise.withResolvers();
+        entered.resolve(answer.resolve);
+        const options = await answer.promise;
+        return route.fulfill(options);
+      };
+      return entered.promise;
+    };
+    const emitPayoutChanged = () => page.evaluate(() => {
+      window.testEvents.dispatchEvent(new MessageEvent("payout_changed", { data: '{"payout_id":72}' }));
+    });
+    await scenario({ page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite, emitPayoutChanged });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+
+async function capture(page, name) {
+  if (!evidence) return;
+  await mkdir(evidence, { recursive: true });
+  await page.screenshot({ path: resolve(evidence, `${name}.png`) });
+}
+
+async function assertFits(page, element, width) {
+  const box = await element.boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= width + 1, JSON.stringify(box));
+  assert.ok(box.y >= 0 && box.y + box.height <= 741, JSON.stringify(box));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+}
+
+for (const width of [320, 390, 768, 1280]) {
+  for (const theme of ["light", "dark"]) {
+    test(`independent payout actions fit ${width}px ${theme}`, async () => {
+      await withHistory({ width, theme }, async ({ page, details, more, dialog, open, writes }) => {
+        await more.click();
+        await assertFits(page, details.locator(".history-payout-menu-content"), width);
+        assert.deepEqual(await details.getByRole("button").allTextContents(), [closeLabel, cancelLabel, "Отменить и скрыть"]);
+        await capture(page, `after-menu-${theme}-${width}`);
+        await page.keyboard.press("Escape");
+        for (const [label, operation, warning] of [
+          [closeLabel, "close", "Статусы оплаты сохранятся."],
+          [cancelLabel, "cancel", "Отправленные сообщения останутся в Telegram."],
+        ]) {
+          await open(label);
+          assert.match(await dialog.innerText(), /Выплата #72 · 01\.03 – 14\.03/);
+          assert.match(await dialog.innerText(), /Незавершённых получателей: 2/);
+          assert.ok((await dialog.innerText()).includes(warning));
+          const back = dialog.getByRole("button", { name: "Назад" });
+          assert.equal(await back.evaluate((node) => node === document.activeElement), true);
+          await assertFits(page, dialog, width);
+          await capture(page, `after-${operation}-${theme}-${width}`);
+          await back.click();
+          await dialog.waitFor({ state: "hidden" });
+          assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+        }
+        assert.deepEqual(writes, []);
+      });
+    });
+  }
+}
+
+for (const [status, buttons] of [
+  ["draft", [cancelLabel, "Скрыть черновик"]], ["sending", [cancelLabel]],
+  ["sent", [closeLabel, cancelLabel, "Отменить и скрыть"]],
+  ["completed", ["Скрыть из истории"]], ["cancelled", ["Скрыть из истории"]],
+]) {
+  test(`payout state ${status} only offers permitted actions`, async () => {
+    await withHistory({ status }, async ({ details, more }) => {
+      await more.click();
+      assert.deepEqual(await details.getByRole("button").allTextContents(), buttons);
+    });
+  });
+}
+
+for (const [label, operation, status, result] of [
+  [closeLabel, "close", "completed", "Закрыта"], [cancelLabel, "cancel", "cancelled", "Отменена"],
+]) {
+  test(`${operation} submits once and reconciles the selected payout, history and payment card`, async () => {
+    await withHistory({}, async ({ page, row, more, dialog, open, writes, changeStatus, payout, delayWrite }) => {
+      await open(label);
+      const incoming = delayWrite();
+      const button = dialog.getByRole("button", { name: label, exact: true });
+      await button.dblclick();
+      const respond = await incoming;
+      assert.equal(await button.isDisabled(), true);
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Escape");
+      assert.equal(await dialog.isVisible(), true);
+      assert.deepEqual(writes, [{
+        path: `/api/admin/payouts/72/lifecycle/${operation}`,
+        body: { status: "partially_failed", period_label: period, unfinished_recipient_count: 2 },
+      }]);
+      changeStatus(status);
+      respond({ json: payout });
+      await dialog.waitFor({ state: "hidden" });
+      await row.getByText(result, { exact: true }).waitFor();
+      await page.locator("#history-current-context").getByText(new RegExp(`Текущая: #72.+${result}`)).waitFor();
+      assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.locator("#recipients-context").getByText(new RegExp(`Текущая: #72.+${result}`)).waitFor();
+      const badge = (id) => page.locator(`[data-recipient-row="${id}"] .badge`).innerText();
+      assert.deepEqual(await Promise.all([10, 11, 12, 13].map(badge)),
+        ["Выплачено", "Готов к оплате", "Ошибка отправки", "Отменён"]);
+    });
+  });
+}
+
+for (const mode of ["selection", "realtime"]) {
+  test(`payout confirmation rejects a stale ${mode} before sending`, async () => {
+    await withHistory({}, async ({ page, otherRow, dialog, open, writes, changeStatus, emitPayoutChanged }) => {
+      await open(closeLabel);
+      if (mode === "selection") {
+        await otherRow.evaluate((button) => button.click());
+        await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+      } else {
+        changeStatus("sending");
+        await emitPayoutChanged();
+        await page.locator("#history-current-context").getByText(/Текущая: #72.+Рассылается/).waitFor();
+      }
+      await dialog.getByRole("button", { name: closeLabel, exact: true }).click();
+      await dialog.waitFor({ state: "hidden" });
+      await page.locator("#toast").getByText(/Выплата изменилась/).waitFor();
+      assert.deepEqual(writes, []);
+    });
+  });
+}
+
+for (const status of [403, 404, 409]) {
+  test(`confirmed cancel handles ${status} without a fallback write`, async () => {
+    await withHistory({}, async ({ page, row, dialog, open, writes, changeStatus, delayWrite }) => {
+      await open(cancelLabel);
+      const incoming = delayWrite();
+      await dialog.getByRole("button", { name: cancelLabel, exact: true }).click();
+      const respond = await incoming;
+      if (status === 409) changeStatus("completed");
+      respond({ status, json: { detail: status === 409 ? "payout_status_changed" : "Not Found" } });
+      await dialog.waitFor({ state: "hidden" });
+      if (status === 403) {
+        await row.waitFor({ state: "detached" });
+        await page.getByText("Недостаточно прав администратора.", { exact: true }).waitFor();
+      } else if (status === 404) {
+        await page.getByText(/Действие недоступно/).waitFor();
+        await row.getByText("Ошибки рассылки", { exact: true }).waitFor();
+      } else {
+        await page.getByText(/Выплата изменилась/).waitFor();
+        await row.getByText("Закрыта", { exact: true }).waitFor();
+      }
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].path, "/api/admin/payouts/72/lifecycle/cancel");
+    });
+  });
+}
+
+test("a late close result updates history without replacing a different selected card", async () => {
+  await withHistory({}, async ({ page, row, otherRow, dialog, open, writes, changeStatus, payout, delayWrite }) => {
+    await open(closeLabel);
+    const incoming = delayWrite();
+    await dialog.getByRole("button", { name: closeLabel, exact: true }).click();
+    const respond = await incoming;
+    await otherRow.evaluate((button) => button.click());
+    await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+    changeStatus("completed");
+    respond({ json: payout });
+    await dialog.waitFor({ state: "hidden" });
+    await row.getByText("Закрыта", { exact: true }).waitFor();
+    await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+    assert.equal(writes.length, 1);
+  });
+});

@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
-from topsbottg.models import PayoutDeliveryFailure
+from topsbottg.models import PayoutDeliveryFailure, PayoutStatus
 
 
 class AdminInvitationCreateIn(BaseModel):
@@ -165,6 +165,14 @@ class RecipientOut(BaseModel):
     payment_snapshot_version: int = 0
     payment_snapshot_updated_at: datetime | None = None
     reply: ReplyOut | None = None
+
+
+class PayoutLifecycleConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: PayoutStatus
+    period_label: str = Field(min_length=1, max_length=32)
+    unfinished_recipient_count: int = Field(ge=0, strict=True)
 
 
 class PayoutOut(BaseModel):

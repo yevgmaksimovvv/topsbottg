@@ -1,6 +1,6 @@
 import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from uuid import uuid4
 
 import pytest
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_payout_additional import FakeTelegram, make_payout
 
 import topsbottg.services as services
+from topsbottg.access import grant_admin
 from topsbottg.api import create_app
 from topsbottg.models import AuditLog, Base, Payout, PayoutReadyNotification, User
 from topsbottg.services import (
@@ -379,3 +380,89 @@ async def test_initial_send_rechecks_after_concurrent_edit(pg_payouts, settings,
         async with second() as session:
             claimed = await claim_pending_recipients(session, limit=20)
             assert sorted(row.user_id for row in claimed) == expected
+
+
+@pytest.mark.parametrize("operation", ["close", "cancel"])
+async def test_lifecycle_rechecks_unfinished_count_after_overlapping_payment(
+    pg_payouts, settings, admin_headers, monkeypatch, operation
+):
+    first, second, wait_locked = pg_payouts
+    payout, _, [recipient] = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        async with pause_transaction(
+            monkeypatch, "recipient_marked_paid",
+            left.post(f"{path}/recipients/{recipient.id}/mark-paid", json={"expected_snapshot_version": 3}),
+        ) as (payment, release, tasks):
+            contender = tasks.create_task(right.post(f"{path}/lifecycle/{operation}", json={
+                "status": "sent", "period_label": "01.03 – 14.03", "unfinished_recipient_count": 1,
+            }))
+            await wait_locked()
+            release.set()
+        assert payment.result().status_code == 200
+        response = contender.result()
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "payout_confirmation_changed"
+        snapshot = (await right.get(path)).json()
+        assert snapshot["payout"]["status"] == "sent"
+        assert snapshot["recipients"][0]["status"] == "paid"
+
+
+@pytest.mark.parametrize(("operation", "status"), [("close", "sent"), ("cancel", "sending")])
+async def test_lifecycle_rejects_admin_revoked_while_waiting_for_payout(
+    pg_payouts, settings, admin_headers, dynamic_admin_init_data, operation, status
+):
+    first, second, wait_locked = pg_payouts
+    payout, _, _ = await make_payout(first, status, ("pending",))
+    path = f"/api/admin/payouts/{payout.id}"
+    async with first() as session:
+        await grant_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids=settings.admin_ids_set)
+        await session.commit()
+    dynamic_headers = {"X-Telegram-Init-Data": dynamic_admin_init_data}
+    async with (
+        api_client(settings, first, admin_headers) as owner,
+        api_client(settings, second, dynamic_headers) as admin,
+    ):
+        async with asyncio.TaskGroup() as tasks, first() as blocker:
+            sending_lock = services.payout_send_lock(payout.id, blocker) if status == "sending" else nullcontext()
+            async with sending_lock:
+                if status == "sending":
+                    # Model a sender in another process holding the advisory lock.
+                    services._send_locks.clear()
+                else:
+                    await blocker.scalar(select(Payout).where(Payout.id == payout.id).with_for_update())
+                contender = tasks.create_task(admin.post(f"{path}/lifecycle/{operation}", json={
+                    "status": status, "period_label": "01.03 – 14.03", "unfinished_recipient_count": 1,
+                }))
+                await wait_locked()
+                async with asyncio.timeout(5):
+                    assert (await owner.delete("/api/admin/admin-grants/555")).status_code == 204
+        assert contender.result().status_code == 403
+        snapshot = (await owner.get(path)).json()
+        assert snapshot["payout"]["status"] == status
+        assert snapshot["recipients"][0]["status"] == "pending"
+
+
+async def test_lifecycle_holds_grant_until_commit(
+    pg_payouts, settings, admin_headers, dynamic_admin_init_data, monkeypatch
+):
+    first, second, wait_locked = pg_payouts
+    payout, _, _ = await make_payout(first, "sent", ("pending",))
+    async with first() as session:
+        await grant_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids=settings.admin_ids_set)
+        await session.commit()
+    dynamic_headers = {"X-Telegram-Init-Data": dynamic_admin_init_data}
+    async with (
+        api_client(settings, first, dynamic_headers) as admin,
+        api_client(settings, second, admin_headers) as owner,
+    ):
+        async with pause_transaction(
+            monkeypatch, "complete_payout", admin.post(f"/api/admin/payouts/{payout.id}/lifecycle/close", json={
+                "status": "sent", "period_label": "01.03 – 14.03", "unfinished_recipient_count": 1,
+            }),
+        ) as (closing, release, tasks):
+            revocation = tasks.create_task(owner.delete("/api/admin/admin-grants/555"))
+            await wait_locked()
+            release.set()
+        assert closing.result().status_code == 200
+        assert revocation.result().status_code == 204

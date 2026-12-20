@@ -57,6 +57,12 @@ ADMIN_ROUTES = [
     ("POST", "/api/admin/payouts/10/send-additional", {"user_ids": [10]}),
     ("POST", "/api/admin/payouts/10/close", None),
     ("POST", "/api/admin/payouts/10/cancel", None),
+    ("POST", "/api/admin/payouts/10/lifecycle/close", {
+        "status": "sent", "period_label": "01.11 – 07.11", "unfinished_recipient_count": 0,
+    }),
+    ("POST", "/api/admin/payouts/10/lifecycle/cancel", {
+        "status": "draft", "period_label": "01.11 – 07.11", "unfinished_recipient_count": 0,
+    }),
     ("POST", "/api/admin/payouts/10/recipients/20/retry", None),
     ("POST", "/api/admin/payouts/10/recipients/20/retry-delivery", {"expected_retry_count": 0}),
     ("GET", "/api/admin/payouts/10/recipients", None),
@@ -93,6 +99,7 @@ def _route_template(path: str) -> str:
                     else "{campaign_id}" if value == "10" and parts[index - 1] == "message-campaigns"
                     else "{payout_id}" if value == "10" and parts[index - 1] == "payouts"
                     else "{recipient_id}" if value == "20" and parts[index - 1] == "recipients"
+                    else "{operation}" if parts[index - 1] == "lifecycle"
                     else value for index, value in enumerate(parts))
 
 
