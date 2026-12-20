@@ -392,5 +392,6 @@ test("returning to the previous roster shows rows but no saved bank data before 
       held.resolve();
     }
     await page.getByText(/Банк Пример/).waitFor();
+    assert.equal(await page.getByText(/Реквизиты изменились/).count(), 0);
   });
 });

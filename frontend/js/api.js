@@ -464,7 +464,7 @@ export function applySelectedPayoutSnapshot(detail, recipients) {
   for (const recipient of recipients) {
     const recipientId = Number(recipient.id);
     const old = previous.get(recipientId);
-    if (old && old.payment_snapshot_version !== recipient.payment_snapshot_version &&
+    if (old?.payment_snapshot_version != null && old.payment_snapshot_version !== recipient.payment_snapshot_version &&
         recipient.status === "payment_received" && state.expandedRecipients.has(recipientId)) {
       state.recipientSnapshotChecks.set(recipientId, recipient.payment_snapshot_version);
     }

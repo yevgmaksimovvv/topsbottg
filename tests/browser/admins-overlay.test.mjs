@@ -669,3 +669,23 @@ test("owner reuses warm directory and receives invitation changes while closed",
     assert.equal(calls().filter((key) => key.endsWith("/study-groups")).length, 1);
   });
 });
+
+test("owner makes one directory read per foreground transition, even across tasks", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    await page.locator("#admins-open").click();
+    const members = page.locator("#admins-members");
+    await members.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+    for (const name of ["После возврата", "После второго возврата"]) {
+      state.members[2].full_name = name;
+      const start = state.requests.length;
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("blur"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await members.getByText(name, { exact: true }).waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.equal(state.requests.slice(start).filter((req) => req === "GET /api/admin/admin-directory").length, 1);
+    }
+  });
+});

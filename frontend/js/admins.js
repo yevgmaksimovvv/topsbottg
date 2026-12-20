@@ -447,12 +447,22 @@ function resetDialog({ clearSnapshot = false } = {}) {
 }
 
 export function bindAdminControls() {
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) invalidateDirectory();
-  });
-  window.addEventListener("focus", () => {
-    if (!document.hidden) invalidateDirectory();
-  });
+  // A tab switch may report the same return through multiple browser events.
+  let checkedOnReturn = false;
+  const leave = () => { checkedOnReturn = false; };
+  const checkOnReturn = () => {
+    if (document.hidden) return leave();
+    if (checkedOnReturn) return;
+    checkedOnReturn = true;
+    invalidateDirectory();
+  };
+  document.addEventListener("visibilitychange", checkOnReturn);
+  window.addEventListener("focus", checkOnReturn);
+  window.addEventListener("blur", leave);
+  try {
+    telegramWebApp()?.onEvent?.("activated", checkOnReturn);
+    telegramWebApp()?.onEvent?.("deactivated", leave);
+  } catch { /* Older clients. */ }
   window.addEventListener("online", invalidateDirectory);
   window.addEventListener("offline", markDirectoryStale);
   $("admins-open")?.addEventListener("click", () => {
