@@ -14,11 +14,12 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 | `tests/browser/**` | `lint`, `browser` (для `nginx-csp.mjs` также `package`) |
 | `tests/js/**` | `lint` (внутри него запускаются JS-тесты) |
 | Обычные Python-тесты | `lint`, `python` |
+| `tests/conftest.py` | `lint`, `python`, `postgres`, `package` |
 | `tests/test_postgres*.py` | `lint`, `python`, `postgres` (для `test_postgres_legacy_migrations.py` также `migrations`) |
-| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres`, для `scripts/ci/**` все проверки) |
-| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py` | `lint`, `python`, `package` |
+| Shell-скрипты и шаблоны служб/таймеры systemd в `scripts/**` | `lint`, `python` (для `backup.sh` и `backup-archive.sh` также `postgres` и `package`, для `scripts/ci/**` все проверки) |
+| `scripts/check_nginx_mime.py`, `scripts/deploy-production.sh`, `scripts/deploy-state.py`, `scripts/deploy-bluegreen.py`, `tests/test_bluegreen_deploy.py`, `tests/test_deploy_script.py` | `lint`, `python`, `package` |
 | `nginx/**`, `docker-compose.yml` | `python`, `package` |
-| `.env.example` | `python` |
+| `.env.example` | `python`, `package` |
 | `Dockerfile`, `.dockerignore` | `package` |
 | `.github/**`, файлы зависимостей Python и npm, `scripts/ci/**`, пути вне известных групп | Все проверки |
 
@@ -34,7 +35,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 - `migrations` — `alembic upgrade head` на новой PostgreSQL 16;
 - `package` — `nginx -t`, проверка MIME, защитных и cache-заголовков HTML/CSS/ES-модулей, API и SSE на Nginx 1.27 с локальным upstream, браузерная проверка Mini App под реальной CSP (включая blob-медиа и SSE), сборка Docker-образа и изолированное переключение веб-слотов.
 
-Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`.
+Задача `changes` определяет набор проверок, а `checks` завершается успешно только тогда, когда все обязательные для изменения задачи прошли. `Skipped` у нерелевантной задачи — нормальный результат. Тесты маршрутизации находятся в `tests/js/ci-paths.test.mjs` и `tests/js/ci-selective.test.mjs`. Постоянные проверки сценариев из аудита описаны в [матрице регрессий](audit-regressions.md).
 
 При ручном запуске workflow (`workflow_dispatch`) **всегда запускаются все проверки**.
 

@@ -45,7 +45,7 @@ import {
 } from "./api.js";
 import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
-import { bindInbox, configureInboxClient } from "./inbox.js";
+import { bindInbox, configureInboxClient, syncInboxViewport } from "./inbox.js";
 import { createInboxApiClient } from "./inbox-client.js";
 import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
@@ -633,13 +633,13 @@ export async function bootstrap() {
     usersScreen.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
-  bindTelegramViewportEvents(syncViewportVariables);
+  bindTelegramViewportEvents(() => syncInboxViewport(syncViewportVariables));
   window.addEventListener("pagehide", stopAdminEvents);
   window.addEventListener("beforeunload", stopAdminEvents);
   if (!canUseApi()) return;
   void startAdminEvents();
-  const authTask = initAdminControls().then(() => {
-    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api));
+  const authTask = initAdminControls().then((actorId) => {
+    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api), { actorId });
   });
   await Promise.allSettled([
     authTask, loadStudyGroups(), loadUsers({ reset: true }), loadPayouts(),
