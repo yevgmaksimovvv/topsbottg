@@ -223,7 +223,8 @@ for (const status of [403, 404, 409]) {
       await dialog.waitFor({ state: "hidden" });
       if (status === 403) {
         await row.waitFor({ state: "detached" });
-        await page.getByText("Недостаточно прав администратора.", { exact: true }).waitFor();
+        await page.getByText("Недостаточно прав администратора. Проверьте доступ и откройте Mini App заново.",
+          { exact: true }).waitFor();
       } else if (status === 404) {
         await page.getByText(/Действие недоступно/).waitFor();
         await row.getByText("Ошибки рассылки", { exact: true }).waitFor();
