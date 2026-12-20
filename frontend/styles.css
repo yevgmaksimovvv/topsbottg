@@ -89,6 +89,7 @@ button {
 }
 button:disabled,
 [data-action="create-payout"][aria-disabled="true"],
+[data-action="send-payout"][aria-disabled="true"],
 [data-copy-recipient][aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 1;
@@ -618,6 +619,13 @@ textarea::placeholder {
   flex-wrap: wrap;
   align-items: center;
   gap: 0 8px;
+}
+.selection-retry-note {
+  flex: 0 0 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.35;
 }
 .selection-bar strong,
 .selection-bar button {

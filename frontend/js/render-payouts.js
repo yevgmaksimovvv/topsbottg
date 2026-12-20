@@ -189,6 +189,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
     selectionGeneration,
   };
   if (intent) state.pendingPayoutSends.set(id, intent);
+  if (pending) pending.checking = true;
   sendInFlight = true;
   setLoading("sendPayout", true);
   renderApp();
@@ -233,7 +234,11 @@ export async function sendPayout(selectedIds, confirmedIds) {
     if (!isSameSession()) return;
     if (intent) {
       if (!error.status || error.status === 408 || error.status >= 500 || (pending && error.status === 404)) {
-        reportResult(`Сервер не подтвердил запуск рассылки для выплаты #${id}. Повторите запрос.`, "warning");
+        intent.retryStatus = error.status === 404 ? "unavailable" : "unconfirmed";
+        const hint = intent.retryStatus === "unavailable"
+          ? "Проверьте историю выплат или обновите приложение."
+          : "Повторите запрос.";
+        reportResult(`Сервер не подтвердил запуск рассылки для выплаты #${id}. ${hint}`, "warning");
         return;
       }
       state.pendingPayoutSends.delete(id);
@@ -271,6 +276,7 @@ export async function sendPayout(selectedIds, confirmedIds) {
             : error.message;
     reportResult(`Не удалось запустить рассылку для выплаты #${id}: ${message}`, "error");
   } finally {
+    if (pending) pending.checking = false;
     sendInFlight = false;
     setLoading("sendPayout", false);
     renderApp();

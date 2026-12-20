@@ -1245,13 +1245,24 @@ for (const theme of ["light", "dark"]) {
       await emit(74);
       await page.waitForFunction(async () =>
         (await import("/miniapp/js/store.js")).state.selectedPayoutDetail?.payout?.status === "sent");
-      assert.equal(await sendButton(page).textContent(), "Повторить запрос");
+      await choose(73);
+      const note = page.locator("#send-retry-note");
+      await note.waitFor({ state: "hidden" });
+      await choose(74);
+      await page.locator("#toast").waitFor({ state: "hidden" });
+      const retry = sendButton(page);
+      await retry.waitFor();
+      assert.equal(await retry.textContent(), "Повторить запрос");
       assert.equal(await page.locator('[data-action="clear-selection"]').isHidden(), true);
+      assert.equal(await retry.getAttribute("aria-describedby"), "selected-count send-retry-note");
+      assert.match(await note.innerText(), /Результат первой рассылки неизвестен.*тем же подтверждённым составом/);
       const evidence = process.env.BROWSER_EVIDENCE_DIR;
       if (evidence) await mkdir(evidence, { recursive: true });
+
+      await retry.focus();
       for (const width of [320, 390, 768, 1280]) {
         await page.setViewportSize({ width, height: 740 });
-        assert.ok(await sendButton(page).evaluate((element) => {
+        assert.ok(await page.locator("#selection-bar").evaluate((element) => {
           const rect = element.getBoundingClientRect();
           return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth &&
             element.scrollWidth <= element.clientWidth;
@@ -1259,21 +1270,84 @@ for (const theme of ["light", "dark"]) {
         if (evidence) await page.screenshot({ path: resolve(evidence, `100-retry-${theme}-${width}.png`) });
       }
 
-      // An older API does not handle this route. Keep the pending request for the next retry.
-      const oldApi = (route) => route.fulfill({ status: 404, json: { detail: "Not Found" } });
-      await page.route("**/74/send-selected-v2", oldApi);
-      const oldResponse = page.waitForResponse((response) =>
-        response.url().endsWith("/74/send-selected-v2") && response.status() === 404);
-      await sendButton(page).click();
-      await oldResponse;
+      const failed = barrier();
+      const dropResponse = async (route) => {
+        await failed.hold();
+        await route.abort("connectionreset");
+      };
+      await page.route("**/74/send-selected-v2", dropResponse, { times: 1 });
+      await retry.press("Enter");
+      await failed.entered;
+      try {
+        assert.equal(await retry.getAttribute("aria-disabled"), "true");
+        assert.equal(await retry.getAttribute("aria-busy"), "true");
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+        await page.keyboard.press("Enter");
+        assert.equal(writes.length, 2);
+      } finally {
+        failed.release();
+      }
       await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
-      await page.unroute("**/74/send-selected-v2", oldApi);
-      await sendButton(page).click();
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+
+      // An older API does not handle this route. Keep the pending request for the next retry.
+      const unavailable = barrier();
+      const oldApi = async (route) => {
+        await unavailable.hold();
+        await route.fulfill({ status: 404, json: { detail: "Not Found" } });
+      };
+      await page.route("**/74/send-selected-v2", oldApi, { times: 1 });
+      await retry.press("Enter");
+      await unavailable.entered;
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      unavailable.release();
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      assert.match(await note.innerText(), /тем же составом.*Проверьте историю выплат или обновите приложение/);
+      assert.match(await page.locator("#toast").innerText(), /Проверьте историю выплат или обновите приложение/);
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      await page.setViewportSize({ width: 320, height: 740 });
+      if (evidence) await page.screenshot({ path: resolve(evidence, `100-retry-404-${theme}-320.png`) });
+
+      const moved = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await moved.hold();
+        await route.abort("connectionreset");
+      }, { times: 1 });
+      await retry.press("Enter");
+      await moved.entered;
+      const search = page.getByLabel("Поиск по ФИО", { exact: true });
+      try {
+        await search.focus();
+      } finally {
+        moved.release();
+      }
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+
+      const switched = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await switched.hold();
+        await route.abort("connectionreset");
+      }, { times: 1 });
+      await retry.press("Enter");
+      await switched.entered;
+      try {
+        await choose(73);
+        await search.focus();
+      } finally {
+        switched.release();
+      }
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+      assert.equal(await note.isHidden(), true);
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+      await choose(74);
+      await retry.click();
       await page.getByText("Рассылка для выплаты #74 запущена.").waitFor();
-      assert.equal(writes.length, 3);
+      assert.equal(writes.length, 6);
       assert.equal(writes[0].action, "send-selected-v2");
       assert.ok(writes[0].key);
-      assert.deepEqual(writes.slice(1), [writes[0], writes[0]]);
+      assert.ok(writes.every((write) => write.action === writes[0].action &&
+        write.key === writes[0].key && write.body === writes[0].body));
       assert.equal(fixture.recipients.length, 2);
       assert.equal(sent.filter((item) => item.confirmed).length, 2);
 

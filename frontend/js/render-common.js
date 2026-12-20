@@ -161,19 +161,33 @@ export function renderActionState() {
     }
   }
   const send = document.querySelector('[data-action="send-payout"]');
-  const retrying = Boolean(pendingPayoutSend());
-  const canSend = retrying ? canUseApi() && !state.loading.sendPayout : canSendPayout();
+  const intent = pendingPayoutSend();
+  const retrying = Boolean(intent?.retryStatus) && canUseApi();
+  const canSend = canSendPayout();
   if (send) {
     const previewLoading = isPayoutPreviewLoading();
-    send.disabled = !canSend || previewLoading;
-    send.setAttribute("aria-busy", String(previewLoading));
-    send.textContent = retrying ? "Повторить запрос"
-      : previewLoading ? "Сверяем…"
-        : payoutSendMode() === "additional" ? "Дорассылать" : "Разослать";
+    const retryBusy = retrying && Boolean(intent.checking);
+    // Keep the focused DOM button enabled while a retry is in flight.
+    // The send handler guards against a second POST.
+    send.disabled = !retrying && (!canSend || previewLoading);
+    if (retrying && state.loading.sendPayout) send.setAttribute("aria-disabled", "true");
+    else send.removeAttribute("aria-disabled");
+    send.setAttribute("aria-busy", String(previewLoading || retryBusy));
+    send.setAttribute("aria-describedby", retrying ? "selected-count send-retry-note" : "selected-count");
+    send.textContent = retryBusy ? "Проверяем…"
+      : retrying ? "Повторить запрос"
+        : previewLoading ? "Сверяем…"
+          : payoutSendMode() === "additional" ? "Дорассылать" : "Разослать";
+    const note = $("send-retry-note");
+    const text = intent?.retryStatus === "unavailable"
+      ? "Результат первой рассылки неизвестен. Повтор с тем же составом сейчас недоступен. Проверьте историю выплат или обновите приложение."
+      : "Результат первой рассылки неизвестен. Повтор с тем же подтверждённым составом не запустит её дважды.";
+    note.classList.toggle("hidden", !retrying);
+    if (note.textContent !== text) note.textContent = text;
   }
   $("selection-bar")?.classList.toggle(
     "hidden",
-    state.activeMobileView !== "users" || !canSend,
+    state.activeMobileView !== "users" || !(canSend || retrying),
   );
 }
 export function renderPreview() {
