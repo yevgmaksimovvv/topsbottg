@@ -90,10 +90,14 @@ jobs:
       - name: Test payout message length helpers
         run: node --test tests/js/*.test.mjs
 
-  python:
+  python_tests:
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    name: Python tests and branch coverage
+    name: Python tests (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [app, deploy, backup]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -115,6 +119,7 @@ jobs:
         run: uv sync --locked --extra dev
 
       - name: Install restic for encrypted backup integration tests
+        if: matrix.group == 'backup'
         shell: bash
         run: |
           set -euo pipefail
@@ -125,16 +130,63 @@ jobs:
           sudo install -m 0755 /tmp/restic /usr/local/bin/restic
           restic version
 
-      - name: Run pytest without PostgreSQL-only cases
-        run: uv run --locked --with pytest-cov==6.3.0 python -m pytest -q -m "not postgres" --cov=topsbottg --cov-branch --cov-report=term-missing --cov-report=xml:coverage.xml
+      - name: Verify the Python test groups cover the original suite exactly
+        if: matrix.group == 'deploy'
+        run: python scripts/ci/check-test-groups.py python
+
+      - name: Run selected Python tests with branch coverage
+        run: bash scripts/ci/test-group.sh "${{ matrix.group }}"
+
+      - name: Upload coverage data
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-data-${{ matrix.group }}
+          path: coverage-${{ matrix.group }}
+          if-no-files-found: error
+          retention-days: 7
+
+  python:
+    name: Python tests and branch coverage
+    needs: [changes, python_tests]
+    # Preserve the report on test failures. checks also requires python_tests to succeed.
+    if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project and development dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Download all coverage data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: python-data-*
+          path: coverage-data
+          merge-multiple: true
+
+      - name: Combine branch coverage
+        run: bash scripts/ci/combine-coverage.sh
 
       - name: Upload coverage report
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: python-coverage
           path: coverage.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   postgres:
@@ -343,7 +395,7 @@ jobs:
             -v "$GITHUB_WORKSPACE/nginx/snippets:/etc/nginx/snippets:ro" \
             -v "$GITHUB_WORKSPACE/frontend:/usr/share/nginx/html/miniapp:ro" \
             nginx:1.27-alpine
-          for attempt in {1..20}; do
+          for _ in {1..20}; do
             if curl --silent --fail "$NGINX_BASE_URL/miniapp/" >/dev/null &&
                curl --silent --fail -H 'X-Telegram-Init-Data: test-admin' "$NGINX_BASE_URL/api/admin/me" >/dev/null; then
               break
@@ -366,10 +418,38 @@ jobs:
       - name: Build Docker image
         run: docker build --tag topsbottg:ci .
 
+      - name: Verify both Blue-Green groups cover the original suite exactly
+        run: python scripts/ci/check-test-groups.py package
+
+      - name: Check release assets and API recovery
+        run: bash scripts/ci/test-group.sh package
+
+  bluegreen:
+    name: Blue-Green switch and rollback
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project and development dependencies
+        run: uv sync --locked --extra dev
+
       - name: Exercise blue-green releases with synthetic Telegram transport
-        env:
-          TOPSBOT_BLUEGREEN_TEST: "1"
-        run: uv run --locked python -m pytest -qs tests/test_bluegreen_deploy.py
+        run: bash scripts/ci/test-group.sh switch
 
   docs:
     name: Validate documentation and skills
@@ -389,7 +469,7 @@ jobs:
     name: checks
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, lint, python, postgres, browser, migrations, package, docs]
+    needs: [changes, lint, python, postgres, browser, migrations, package, docs, python_tests, bluegreen]
     steps:
       - name: Check out verification script
         uses: actions/checkout@v4
@@ -403,6 +483,7 @@ jobs:
           RUN_LINT: ${{ needs.changes.outputs.lint }}
           RESULT_LINT: ${{ needs.lint.result }}
           RUN_PYTHON: ${{ needs.changes.outputs.python }}
+          RESULT_PYTHON_TESTS: ${{ needs.python_tests.result }}
           RESULT_PYTHON: ${{ needs.python.result }}
           RUN_POSTGRES: ${{ needs.changes.outputs.postgres }}
           RESULT_POSTGRES: ${{ needs.postgres.result }}
@@ -411,6 +492,7 @@ jobs:
           RUN_MIGRATIONS: ${{ needs.changes.outputs.migrations }}
           RESULT_MIGRATIONS: ${{ needs.migrations.result }}
           RUN_PACKAGE: ${{ needs.changes.outputs.package }}
+          RESULT_BLUEGREEN: ${{ needs.bluegreen.result }}
           RESULT_PACKAGE: ${{ needs.package.result }}
           RUN_DOCS: ${{ needs.changes.outputs.docs }}
           RESULT_DOCS: ${{ needs.docs.result }}

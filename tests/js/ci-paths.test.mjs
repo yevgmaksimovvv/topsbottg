@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { posix as path } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
-import { suites, verifyResults } from "../../scripts/ci/check-results.mjs";
+import { extraJobs, jobs as workflowJobs, suites, verifyResults } from "../../scripts/ci/check-results.mjs";
 
 const source = await readFile(new URL("../../.github/ci-paths.yml", import.meta.url), "utf8");
 const workflow = await readFile(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
@@ -55,15 +55,41 @@ function changed(groups, files) {
     [name, files.some((file) => matches(file, rules))]));
 }
 
+function jobBlock(name) {
+  const block = workflow.split(`\n  ${name}:\n`)[1];
+  assert.ok(block, `Missing job: ${name}`);
+  return block.split(/\n  [\w-]+:/u)[0];
+}
+
 const selectors = Object.fromEntries(suites.map((suite) => {
   const output = new RegExp(`^ {6}${suite}: \\$\\{\\{ (.+) \\}\\}$`, "mu").exec(workflow);
   assert.ok(output, `Missing ${suite} selection expression`);
-  assert.ok(workflow.includes(`    if: needs.changes.outputs.${suite} == 'true'`));
+  const condition = suite === "python"
+    ? "    if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}"
+    : `    if: needs.changes.outputs.${suite} == 'true'`;
+  assert.ok(jobBlock(suite).includes(condition));
   assert.ok(workflow.includes(`          RUN_${suite.toUpperCase()}: \${{ needs.changes.outputs.${suite} }}`));
   assert.ok(workflow.includes(`          RESULT_${suite.toUpperCase()}: \${{ needs.${suite}.result }}`));
   return [suite, output[1]];
 }));
-assert.ok(workflow.includes(`    needs: [changes, ${suites.join(", ")}]`));
+assert.ok(workflow.includes(`    needs: [changes, ${workflowJobs.join(", ")}]`));
+for (const [job, suite] of Object.entries(extraJobs)) {
+  assert.ok(jobBlock(job).includes(`    if: needs.changes.outputs.${suite} == 'true'`));
+  assert.ok(workflow.includes(`          RESULT_${job.toUpperCase()}: \${{ needs.${job}.result }}`));
+}
+
+test("the workflow runs and combines all Python groups and isolates Blue-Green", () => {
+  assert.ok(jobBlock("python_tests").includes("group: [app, deploy, backup]"));
+  assert.ok(jobBlock("python_tests").includes('bash scripts/ci/test-group.sh "${{ matrix.group }}"'));
+  assert.ok(jobBlock("python_tests").includes("if-no-files-found: error"));
+  assert.ok(jobBlock("python_tests").includes("python scripts/ci/check-test-groups.py python"));
+  assert.ok(jobBlock("package").includes("python scripts/ci/check-test-groups.py package"));
+  assert.ok(jobBlock("python").includes("needs: [changes, python_tests]"));
+  assert.ok(jobBlock("python").includes("bash scripts/ci/combine-coverage.sh"));
+  assert.ok(jobBlock("package").includes("bash scripts/ci/test-group.sh package"));
+  assert.ok(jobBlock("bluegreen").includes("bash scripts/ci/test-group.sh switch"));
+  for (const name of ["bluegreen", "package"]) assert.ok(jobBlock(name).includes("needs: changes"));
+});
 
 function jobsFor(files, event = "pull_request") {
   const groups = changed(filters, files);
@@ -157,10 +183,11 @@ for (const { files, expected, deployment } of cases) {
     assert.equal(deploy, deployment);
 
     const required = Object.fromEntries(suites.map((suite) => [suite, String(jobs.includes(suite))]));
-    const results = Object.fromEntries(suites.map((suite) => [suite, jobs.includes(suite) ? "success" : "skipped"]));
+    const results = Object.fromEntries(workflowJobs.map((job) =>
+      [job, jobs.includes(extraJobs[job] ?? job) ? "success" : "skipped"]));
     const deploymentResult = { eventName: "pull_request", filterResult: String(deploy), output: String(deploy) };
     assert.deepEqual(verifyResults("success", required, results, deploymentResult), []);
-    for (const suite of jobs) {
+    for (const suite of workflowJobs.filter((job) => results[job] === "success")) {
       assert.deepEqual(
         verifyResults("success", required, { ...results, [suite]: "skipped" }, deploymentResult),
         [`${suite}: selected=true, expected=success, actual=skipped`],
