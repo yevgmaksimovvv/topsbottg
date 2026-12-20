@@ -210,6 +210,9 @@ async def test_sse_stream_stops_before_emitting_after_revocation(
     response = await route.endpoint(token=token)
     stream = response.body_iterator
     assert "event: ping" in await anext(stream)
+    publish_admin_event("directory_changed", {})
+    publish_admin_event("users_changed", {})
+    assert "event: users_changed" in await anext(stream)
     try:
         async with session_factory() as session:
             await revoke_admin(

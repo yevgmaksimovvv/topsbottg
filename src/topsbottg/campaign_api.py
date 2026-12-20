@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from topsbottg.campaigns import (
     CampaignRecipientSetChanged,
+    CampaignRetrySetChanged,
     campaign_detail,
     campaign_summaries,
     campaign_summary,
@@ -30,6 +31,7 @@ from topsbottg.schemas import (
     CampaignPageOut,
     CampaignPreviewOut,
     CampaignRecipientsIn,
+    CampaignRetryIn,
 )
 
 
@@ -116,6 +118,7 @@ def register_campaign_routes(
     @app.post("/api/admin/message-campaigns/{campaign_id}/retry-failed", response_model=CampaignOut)
     async def admin_campaign_retry_failed(
         campaign_id: int,
+        payload: CampaignRetryIn | None = None,
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> CampaignOut:
@@ -123,6 +126,12 @@ def register_campaign_routes(
         campaign = await session.get(MessageCampaign, campaign_id)
         if campaign is None:
             raise HTTPException(status_code=404, detail="campaign not found")
-        await retry_failed_campaign(session, campaign)
+        try:
+            await retry_failed_campaign(
+                session, campaign, payload.retry_failed_sha256 if payload else None,
+            )
+        except CampaignRetrySetChanged as exc:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="campaign_retry_set_changed") from exc
         await session.commit()
         return await campaign_summary(session, campaign)

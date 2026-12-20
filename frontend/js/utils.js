@@ -26,14 +26,12 @@ export function initials(name) {
   return parts.map((part) => part[0].toUpperCase()).join("");
 }
 
+const timeFormat = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
+});
+
 export function formatTime(value) {
-  const date = value ? new Date(value) : new Date();
-  return new Intl.DateTimeFormat("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
+  return timeFormat.format(value ? new Date(value) : new Date());
 }
 
 export function emptyStateMarkup(title, text) {

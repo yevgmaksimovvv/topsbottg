@@ -12,7 +12,7 @@ import time
 from contextlib import suppress
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 SHA = re.compile(r"[0-9a-f]{40}")
 REVISION = "org.opencontainers.image.revision"
@@ -20,6 +20,9 @@ SLOTS = ("web-blue", "web-green")
 BACKGROUND = ("polling", "worker")
 MOUNT = "/srv/top"
 EVENTS_PATH = "/api/admin/events"
+RELEASE_PREFIX = "/miniapp/releases/"
+RELEASE_ASSET = rf"{SHA.pattern}/.+\.(?:js|css)"
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 WORKER_SHUTDOWN = 125
 DRAIN_LIMIT = WORKER_SHUTDOWN + 5
 
@@ -103,8 +106,22 @@ def nginx_config(release, slot):
             and template.count("    location /miniapp/ {") == 1
             and template.count("http://app:8000") == 3, "Unsupported gateway template.")
     assets = f"{MOUNT}/assets"
+    asset_cache = f"""
+    map $status $release_asset_cache {{
+        default no-store;
+        200 "{IMMUTABLE_CACHE}";
+        304 "{IMMUTABLE_CACHE}";
+    }}
+"""
     versioned = f"""
-    location ^~ /miniapp/releases/ {{
+    location ~ "^{RELEASE_PREFIX}(?<release_file>{RELEASE_ASSET})$" {{
+        {headers}
+        # Serve complete JS/CSS; the range filter runs after add_header and can change status to 416.
+        max_ranges 0;
+        add_header Cache-Control $release_asset_cache always;
+        alias {assets}/$release_file;
+    }}
+    location {RELEASE_PREFIX} {{
         {headers}
         add_header Cache-Control "no-store" always;
         alias {assets}/;
@@ -117,11 +134,11 @@ def nginx_config(release, slot):
     # Read the route from the serving workers, even after an interrupted rename or reload.
     status = f'server {{ listen 127.0.0.1:8089; location = / {{ return 200 "{slot} {sha}"; }} }}'
     return f"worker_shutdown_timeout {WORKER_SHUTDOWN}s;\n" + base.replace(
-        "include /etc/nginx/conf.d/*.conf;", status + "\n" + template
+        "include /etc/nginx/conf.d/*.conf;", asset_cache + status + "\n" + template
     )
 
 
-def request(port, path, status, mime):
+def request(port, path, status, mime, *, allow_legacy_cache=False):
     if isinstance(port, str):
         connection = HTTPSConnection(port, timeout=5)
     else:
@@ -135,9 +152,14 @@ def request(port, path, status, mime):
             require(response.getheader("X-Content-Type-Options") == "nosniff", "Missing nosniff.")
             require("default-src 'self'" in response.getheader("Content-Security-Policy", ""), "Missing CSP.")
             require(response.getheader("Referrer-Policy") == "no-referrer", "Missing Referrer-Policy.")
-            cache = "no-cache" if path == EVENTS_PATH else "no-store"
-            directives = response.getheader("Cache-Control", "").lower().split(",")
-            require(cache in {item.strip() for item in directives}, f"Missing {cache}.")
+            directives = {item.strip() for item in response.getheader("Cache-Control", "").lower().split(",")}
+            if status == 200 and re.fullmatch(RELEASE_PREFIX + RELEASE_ASSET, urlsplit(path).path):
+                immutable = set(IMMUTABLE_CACHE.split(", "))
+                require(directives == immutable or (allow_legacy_cache and directives == {"no-store"}),
+                        "Unexpected release asset cache policy.")
+            else:
+                cache = "no-cache" if path == EVENTS_PATH else "no-store"
+                require(cache in directives and "immutable" not in directives, f"Expected {cache}.")
             # A TLS proxy may consume this upstream control header.
             if path == EVENTS_PATH and isinstance(port, int):
                 require(response.getheader("X-Accel-Buffering") == "no", "Unexpected SSE buffering header.")
@@ -148,7 +170,7 @@ def request(port, path, status, mime):
         connection.close()
 
 
-def probe(port, sha, previous, *, check_sse=False):
+def probe(port, sha, previous, *, check_sse=False, allow_legacy_cache=False):
     request(port, "/healthz", 200, "json")
     request(port, "/api/admin/me", 401, "json")
     if check_sse:
@@ -158,7 +180,7 @@ def probe(port, sha, previous, *, check_sse=False):
         require(f"/miniapp/releases/{sha}/{filename}".encode() in html, "Wrong release HTML.")
     for version in {sha, previous} - {None}:
         prefix = f"/miniapp/releases/{version}/"
-        request(port, prefix + "styles.css", 200, "text/css")
+        request(port, prefix + "styles.css", 200, "text/css", allow_legacy_cache=allow_legacy_cache)
         pending = [prefix + "app.js"]
         visited = set()
         while pending:
@@ -167,8 +189,10 @@ def probe(port, sha, previous, *, check_sse=False):
                 continue
             require(path.startswith(prefix) and len(visited) < 256, "Unexpected module path.")
             visited.add(path)
-            source = request(port, path, 200, "javascript").decode()
-            imports = re.findall(r"""(?:\bfrom\s*|^\s*import\s*)["']([^"']+)["']""", source, re.MULTILINE)
+            source = request(port, path, 200, "javascript", allow_legacy_cache=allow_legacy_cache).decode()
+            imports = re.findall(
+                r"""(?:\bfrom\s*|^\s*import\s*|\bimport\s*\(\s*)["']([^"']+)["']""", source, re.MULTILINE,
+            )
             pending.extend(urljoin(path, item) for item in imports)
 
 
@@ -358,13 +382,13 @@ class Deployment:
             "--wait", "--wait-timeout", "180", service,
             timeout=570)
 
-    def public_probe(self, slot, sha, previous, *, check_sse=False):
+    def public_probe(self, slot, sha, previous, *, check_sse=False, allow_legacy_cache=False):
         container = self.container(slot)
         require_running(container, slot)
         env = dict(item.split("=", 1) for item in container["Config"]["Env"])
         domain = env["APP_DOMAIN"]
         if domain != "localhost":
-            probe(domain, sha, previous, check_sse=check_sse)
+            probe(domain, sha, previous, check_sse=check_sse, allow_legacy_cache=allow_legacy_cache)
 
     def check_gateway(self, edge):
         require(any(m["Destination"] == MOUNT and m["Source"] == str(self.root) and not m["RW"]
@@ -491,8 +515,8 @@ class Deployment:
                 pending_reload = self.drain.exists() and json.loads(self.drain.read_text())["confirmed"] is None
                 if serving != old or pending_reload:
                     self.reload(known_config, old)
-                    probe(18080, sha, None)
-                    self.public_probe(slot, sha, None)
+                    probe(18080, sha, None, allow_legacy_cache=True)
+                    self.public_probe(slot, sha, None, allow_legacy_cache=True)
                 else:
                     write(self.current, known_config)
             else:
@@ -501,8 +525,8 @@ class Deployment:
                 api_sha = self.revision(slot)
                 require(api_sha, "No verified route.")
                 known_config = (self.root / f"{sha}.conf").read_text()
-                probe(18080, sha, None)
-                self.public_probe(slot, sha, None)
+                probe(18080, sha, None, allow_legacy_cache=True)
+                self.public_probe(slot, sha, None, allow_legacy_cache=True)
                 write(self.verified, f"{slot} {sha} {api_sha}")
                 old = serving
         else:
@@ -572,8 +596,8 @@ class Deployment:
             if old:
                 print("[deploy] Restoring previous HTTP route.", flush=True)
                 self.reload(known_config, old)
-                probe(18080, old[1], None)
-                self.public_probe(old[0], old[1], None)
+                probe(18080, old[1], None, allow_legacy_cache=True)
+                self.public_probe(old[0], old[1], None, allow_legacy_cache=True)
             raise
         print(f"[deploy] Verified {slot}, revision {self.sha}.")
 

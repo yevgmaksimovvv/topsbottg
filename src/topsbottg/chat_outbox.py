@@ -8,7 +8,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from topsbottg.attachment_staging import StagedUpload
@@ -130,6 +130,52 @@ async def create_outgoing_message(
     )
     queue_admin_event(session, "chat.changed", {"conversation_id": conversation_id})
     return message, True
+
+
+async def insert_campaign_messages(
+    session: AsyncSession, *, campaign_id: int, actor_id: int,
+    text: str, conversations: dict[int, int],
+) -> dict[int, tuple[int, int]]:
+    """Insert one message and job per already locked conversation."""
+    messages = dict((await session.execute(
+        insert(ChatMessage).returning(ChatMessage.conversation_id, ChatMessage.id),
+        [
+            {
+                "conversation_id": conversation_id, "direction": "outgoing", "kind": "text",
+                "text": text, "author_admin_telegram_id": actor_id, "source": "campaign",
+            }
+            for conversation_id in conversations.values()
+        ],
+    )).all())
+    fingerprint = _fingerprint(text, None)
+    jobs = (await session.execute(
+        insert(ChatMessageOutbox).returning(
+            ChatMessageOutbox.conversation_id, ChatMessageOutbox.message_id, ChatMessageOutbox.id,
+        ),
+        [
+            {
+                "conversation_id": conversation_id,
+                "message_id": messages[conversation_id],
+                "admin_telegram_id": actor_id,
+                "idempotency_key": f"\x1fcampaign:{campaign_id}:{user_id}",
+                "payload_fingerprint": fingerprint,
+                "status": "queued",
+            }
+            for user_id, conversation_id in conversations.items()
+        ],
+    )).all()
+    now = func.now()
+    await session.execute(
+        update(Conversation).where(Conversation.id.in_(messages)).values(
+            last_message_at=case(
+                (Conversation.last_message_at.is_(None), now),
+                (Conversation.last_message_at < now, now),
+                else_=Conversation.last_message_at,
+            ),
+            updated_at=now,
+        )
+    )
+    return {conversation_id: (message_id, job_id) for conversation_id, message_id, job_id in jobs}
 
 
 def _attachment_fingerprint(

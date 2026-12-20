@@ -199,10 +199,10 @@ jobs:
       - name: Install browser test dependencies
         run: npm ci
 
-      - name: Install Chromium for Mini App browser checks
-        run: npx playwright install --with-deps chromium
+      - name: Install Chromium and WebKit for Mini App browser checks
+        run: npx playwright install --with-deps chromium webkit
 
-      - name: Test Mini App workflows in Chromium
+      - name: Test Mini App workflows in Chromium and WebKit
         run: npm run test:browser
 
       - name: Upload browser screenshots

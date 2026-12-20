@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_payout_additional import FakeTelegram, make_payout
 
@@ -383,7 +384,7 @@ async def test_initial_send_rechecks_after_concurrent_edit(pg_payouts, settings,
             assert sorted(row.user_id for row in claimed) == expected
 
 
-@pytest.mark.parametrize("operation", ["close", "cancel"])
+@pytest.mark.parametrize("operation", ["close", "cancel", "archive"])
 async def test_lifecycle_rechecks_unfinished_count_after_overlapping_payment(
     pg_payouts, settings, admin_headers, monkeypatch, operation
 ):
@@ -409,7 +410,7 @@ async def test_lifecycle_rechecks_unfinished_count_after_overlapping_payment(
         assert snapshot["recipients"][0]["status"] == "paid"
 
 
-@pytest.mark.parametrize(("operation", "status"), [("close", "sent"), ("cancel", "sending")])
+@pytest.mark.parametrize(("operation", "status"), [("close", "sent"), ("cancel", "sending"), ("archive", "sent")])
 async def test_lifecycle_rejects_admin_revoked_while_waiting_for_payout(
     pg_payouts, settings, admin_headers, dynamic_admin_init_data, operation, status
 ):
@@ -653,3 +654,84 @@ async def test_keyed_first_send_checks_notice_only_before_queue(pg_payouts, sett
         )
         send_count = select(func.count()).select_from(AuditLog).where(AuditLog.action == "send_payout")
         assert await session.scalar(send_count) == 1
+
+
+@pytest.mark.parametrize("contender", ["payment", "archive"])
+async def test_archive_serializes_with_payment_and_retry(
+    pg_payouts, settings, admin_headers, monkeypatch, contender,
+):
+    first, second, wait_locked = pg_payouts
+    payout, _, [recipient] = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+    body = {"status": "sent", "period_label": "01.03 – 14.03", "unfinished_recipient_count": 1}
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        async with pause_transaction(
+            monkeypatch, "archive_payout", left.post(f"{path}/lifecycle/archive", json=body),
+        ) as (archive, release, tasks):
+            competing = tasks.create_task(
+                right.post(f"{path}/recipients/{recipient.id}/mark-paid", json={"expected_snapshot_version": 3})
+                if contender == "payment" else right.post(f"{path}/lifecycle/archive", json=body)
+            )
+            await wait_locked()
+            release.set()
+        assert archive.result().status_code == 200
+        result = competing.result()
+        if contender == "payment":
+            assert result.status_code == 409, result.text
+            assert result.json()["detail"] == "payout_closed"
+        else:
+            assert result.status_code == 200, result.text
+            assert result.json() == archive.result().json()
+        snapshot = (await right.get(path)).json()
+        assert snapshot["payout"]["status"] == "completed"
+        assert snapshot["payout"]["archived_at"]
+        assert snapshot["recipients"][0]["status"] == "payment_received"
+        async with second() as session:
+            count = await session.scalar(select(func.count()).select_from(AuditLog).where(
+                AuditLog.action == "archive_payout", AuditLog.entity_id == str(payout.id),
+            ))
+        assert count == 1
+
+
+async def test_archive_rolls_back_status_timestamp_and_audit(
+    pg_payouts, settings, admin_headers, monkeypatch,
+):
+    first, second, _ = pg_payouts
+    payout, _, _ = await make_payout(first, "sent", ("payment_received",))
+    path = f"/api/admin/payouts/{payout.id}"
+    body = {"status": "sent", "period_label": "01.03 – 14.03", "unfinished_recipient_count": 1}
+    log_audit = services.log_audit
+
+    async def fail_after_audit(session, **kwargs):
+        await log_audit(session, **kwargs)
+        if kwargs["action"] == "archive_payout":
+            raise RuntimeError("synthetic transaction failure")
+
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        with monkeypatch.context() as patch:
+            patch.setattr(services, "log_audit", fail_after_audit)
+            with pytest.raises(RuntimeError, match="synthetic transaction failure"):
+                await left.post(f"{path}/lifecycle/archive", json=body)
+        snapshot = (await right.get(path)).json()
+        assert snapshot["payout"]["status"] == "sent"
+        assert snapshot["payout"]["archived_at"] is None
+        async with second() as session:
+            assert await session.scalar(select(AuditLog.id).where(AuditLog.action == "archive_payout")) is None
+        assert (await left.post(f"{path}/lifecycle/archive", json=body)).status_code == 200
+
+
+async def test_old_release_cannot_hide_or_reopen_archived_payout(pg_payouts):
+    first, _, _ = pg_payouts
+    payout, _, _ = await make_payout(first, "completed", ("payment_received",))
+    async with first() as session:
+        record = await session.get(Payout, payout.id)
+        record.archived_at = datetime.now(UTC)
+        await session.commit()
+    for change in ({"deleted_at": datetime.now(UTC)}, {"status": "sent"}):
+        async with first() as session:
+            record = await session.get(Payout, payout.id)
+            for key, value in change.items():
+                setattr(record, key, value)
+            with pytest.raises(IntegrityError, match="ck_payouts_archive_final_visible"):
+                await session.commit()
+            await session.rollback()

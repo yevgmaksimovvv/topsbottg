@@ -341,3 +341,38 @@ async def test_other_owner_can_invite_and_revoke_and_admin_cannot(session_factor
             session, actor_telegram_id=123, target_telegram_id=555,
             owner_ids=settings.admin_ids_set
         )
+
+
+@pytest.mark.asyncio
+async def test_active_invitations_filtered_before_paging(client, session_factory, admin_init_data):
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        for index in range(202):
+            session.add(AdminInvitation(
+                target_telegram_id=1000 + index, created_by_owner_id=123,
+                status="pending" if index <= 101 else "cancelled",
+                expires_at=now + timedelta(hours=-1 if index == 101 else 1),
+            ))
+        await session.commit()
+    url = "/api/admin/admin-invitations?pending_only=true"
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    first = (await client.get(url, headers=headers)).json()
+    assert len(first) == 100
+    second = (await client.get(f"{url}&before_id={first[-1]['id']}", headers=headers)).json()
+    assert [row["target_telegram_id"] for row in first + second] == list(range(1100, 999, -1))
+
+
+@pytest.mark.asyncio
+async def test_directory_event_is_transactional_and_contains_no_identity(app, session_factory, settings):
+    await known(session_factory)
+    queue = app.state.admin_events_broadcaster.subscribe()
+    async with session_factory() as session:
+        for commit in (False, True):
+            await create_invitation(session, actor_id=123, target_id=555, owner_ids=settings.admin_ids_set)
+            assert queue.empty()
+            if commit:
+                await session.commit()
+            else:
+                await session.rollback()
+                assert queue.empty()
+    assert queue.get_nowait() == {"event": "directory_changed", "payload": {}}

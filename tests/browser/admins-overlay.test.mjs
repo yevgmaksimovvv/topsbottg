@@ -12,7 +12,12 @@ const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend
 const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbottg-browser-evidence");
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 
-async function browserFixture(role, run, { controlledEvents = false } = {}) {
+async function directoryChanged(page) {
+  await page.waitForFunction(() => window.__adminEventSources.at(-1)?.onerror);
+  await page.evaluate(() => window.__adminEventSources.at(-1).dispatchEvent(new Event("directory_changed")));
+}
+
+async function browserFixture(role, run, { controlledEvents = true } = {}) {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
     const file = resolve(root, path.replace(/^\/miniapp\/?/, "") || "index.html");
@@ -116,9 +121,12 @@ async function browserFixture(role, run, { controlledEvents = false } = {}) {
           state.directoryFailures--;
           code = 503;
         } else data = state.members;
-      } else if (path === "/api/admin/admin-invitations" && method === "GET")
-        state.ownerAccess ? data = state.invitations : code = 403;
-      else if (path === "/api/admin/admin-candidates" && method === "GET") {
+      } else if (path === "/api/admin/admin-invitations" && method === "GET") {
+        assert.equal(search.get("pending_only"), "true");
+        const cursor = Number(search.get("before_id")) || Infinity;
+        if (state.ownerAccess) data = state.invitations.filter((row) => row.id < cursor).slice(0, 100);
+        else code = 403;
+      } else if (path === "/api/admin/admin-candidates" && method === "GET") {
         state.candidateRequests.push(req.url());
         if (state.delayedCandidate?.name === search.get("search")) {
           const pending = state.delayedCandidate;
@@ -254,14 +262,14 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
     await page.locator("#admins-pending").getByText("В очереди на отправку").waitFor();
     assert.equal(state.invitations.length, 1);
     state.invitations[0].delivery_state = "unknown";
-    await page.locator("#admins-refresh").click();
+    await directoryChanged(page);
     await page.locator("#admins-pending").getByText("Результат отправки неизвестен").waitFor();
     state.invitations[0].delivered_at = new Date().toISOString();
     state.invitations[0].delivery_state = "delivered";
-    await page.locator("#admins-refresh").click();
+    await directoryChanged(page);
     await page.locator("#admins-pending").getByText("Ожидает ответа").waitFor();
     await page.locator("#admins-pending [data-admin-action='cancel-invite']").click();
-    await page.locator("#admins-pending").getByText("Нет ожидающих приглашений.").waitFor();
+    await page.locator("#admins-pending").waitFor({ state: "hidden" });
     assert.equal(state.invitations.length, 0);
     await page.locator("#admins-search-group").selectOption("9");
     await page.locator("#admins-candidate").getByText("Анна Смирнова").waitFor();
@@ -277,7 +285,7 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
     assert.equal(await page.locator("#admins-candidate [data-admin-action='invite']").count(), 0);
 
     state.directoryFailures = 1;
-    await page.locator("#admins-refresh").click();
+    await directoryChanged(page);
     await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
     assert.equal(await page.locator("#admins-members [data-admin-action='revoke']").isDisabled(), true);
     await page.locator("#admins-refresh").click();
@@ -293,7 +301,7 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
     state.members.push({
       telegram_id: 777, role: "admin", full_name: "Анна Петрова",
     });
-    await page.locator("#admins-refresh").click();
+    await directoryChanged(page);
     await page.locator("#admins-members").getByText("Анна Петрова").waitFor();
 
     await mkdir(evidence, { recursive: true });
@@ -303,11 +311,14 @@ test("owner can invite, cancel, revoke; modal retains payout state and supports 
         webApp.colorScheme = scheme;
         for (const cb of webApp.__callbacks.themeChanged || []) cb();
       }, theme);
-      for (const width of [320, 390, 768]) {
+      for (const width of [320, 390, 768, 1280]) {
         await page.setViewportSize({ width, height: 844 });
         const box = await modal.boundingBox();
         assert.ok(box && box.x >= -1 && box.x + box.width <= width + 1,
           `Admin dialog outside viewport at ${width}px: ${JSON.stringify(box)}`);
+        for (const id of ["admins-search-group", "admins-search-input"]) {
+          assert.equal((await page.locator("#" + id).boundingBox()).height, 44);
+        }
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
         assert.equal(overflow, false, `Horizontal overflow at ${width}px`);
         await page.screenshot({ path: resolve(evidence, `admin-dialog-${theme}-${width}.png`) });
@@ -426,13 +437,13 @@ test("directory refresh error fits both themes at all supported widths", async (
         await page.setViewportSize({ width, height: 844 });
         if (shots) await page.screenshot({ path: resolve(evidence, `115-current-${theme}-${width}.png`) });
         state.directoryFailures = 1;
-        await page.locator("#admins-refresh").click();
+        await directoryChanged(page);
         await page.locator("#admins-status").getByText(/Список прав и приглашений устарел/).waitFor();
         const box = await modal.boundingBox();
         assert.ok(box && box.x >= -1 && box.x + box.width <= width + 1);
         assert.equal(await modal.evaluate((el) => el.scrollWidth > el.clientWidth), false);
         if (shots) await page.screenshot({ path: resolve(evidence, `115-error-${theme}-${width}.png`) });
-        await page.locator("#admins-refresh").click();
+        await directoryChanged(page);
         await page.locator("#admins-members [data-admin-action='revoke']:enabled").waitFor();
       }
     }
@@ -441,7 +452,6 @@ test("directory refresh error fits both themes at all supported widths", async (
 
 test("permission refresh discards a late snapshot and clears owner content after access denial", async () => {
   await browserFixture("owner", async ({ page, state }) => {
-    const refresh = page.locator("#admins-refresh");
     const directory = page.locator("#admins-members");
     const revoke = directory.getByRole("button", { name: "Отозвать", exact: true });
     const path = "**/api/admin/admin-directory";
@@ -457,11 +467,11 @@ test("permission refresh discards a late snapshot and clears owner content after
       });
     });
     try {
-      await refresh.click();
-      await page.locator("#admins-status").getByText(/Сверяем права/).waitFor();
+      await directoryChanged(page);
+      await page.locator("#admins-members[aria-busy=true]").waitFor();
       assert.equal(await revoke.isDisabled(), true);
       state.members[2].full_name = "Актуальное имя";
-      await refresh.click();
+      await directoryChanged(page);
       await directory.getByText("Актуальное имя").waitFor();
     } finally {
       held.resolve();
@@ -563,7 +573,7 @@ for (const endpoint of ["admin-directory", "admin-invitations", "admin-candidate
       }, { times: 1 });
       try {
         if (endpoint === "admin-candidates") await page.locator("#admins-search-input").fill("Анна");
-        else await page.locator("#admins-refresh").click();
+        else await directoryChanged(page);
         await started.promise;
         await page.locator("#admins-close").click();
         await page.locator("#admins-dialog").waitFor({ state: "hidden" });
@@ -630,4 +640,52 @@ test("SSE failures leave the permissions warning visible until its normal dismis
     });
     await toast.getByText(/Недостаточно прав администратора/).waitFor();
   }, { controlledEvents: true });
+});
+
+test("owner reuses warm directory and receives invitation changes while closed", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    await page.locator("#admins-open").click();
+    await page.locator("[data-admin-action=revoke]:enabled").waitFor();
+    await page.locator("#admins-close").click();
+    await page.locator("#admins-dialog").waitFor({ state: "hidden" });
+    state.invitations = Array.from({ length: 101 }, (_, index) => ({
+      id: 101 - index, target_telegram_id: 2000 + index, status: "pending",
+      full_name: "Тест " + index, delivery_state: "delivered",
+    }));
+    await directoryChanged(page);
+    await page.locator("[data-invite-id='1']").waitFor({ state: "attached" });
+    const calls = () => state.requests.filter((key) => /admin-(invitations|directory)|study-groups/.test(key));
+    const before = calls();
+    await page.locator("#admins-open").click();
+    assert.equal(await page.locator("#admins-pending .admins-member").count(), 101);
+    assert.ok(await page.locator("[data-admin-action=revoke]").isEnabled());
+    assert.ok(await page.locator("#admins-refresh").isHidden());
+    assert.deepEqual(calls(), before);
+    state.invitations = [];
+    state.members.push({ telegram_id: 2100, role: "admin", full_name: "Тест 100" });
+    await directoryChanged(page);
+    await page.locator("#admins-members").getByText("Тест 100").waitFor();
+    assert.ok(await page.locator("#admins-pending").isHidden());
+    assert.equal(calls().filter((key) => key.endsWith("/study-groups")).length, 1);
+  });
+});
+
+test("owner makes one directory read per foreground transition, even across tasks", async () => {
+  await browserFixture("owner", async ({ page, state }) => {
+    await page.locator("#admins-open").click();
+    const members = page.locator("#admins-members");
+    await members.getByRole("button", { name: "Отозвать", exact: true }).waitFor();
+    for (const name of ["После возврата", "После второго возврата"]) {
+      state.members[2].full_name = name;
+      const start = state.requests.length;
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("blur"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await members.getByText(name, { exact: true }).waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      assert.equal(state.requests.slice(start).filter((req) => req === "GET /api/admin/admin-directory").length, 1);
+    }
+  });
 });

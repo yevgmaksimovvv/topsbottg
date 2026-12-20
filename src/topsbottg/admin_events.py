@@ -22,9 +22,11 @@ ADMIN_EVENT_USERS_CHANGED = "users_changed"
 ADMIN_EVENT_PAYOUTS_CHANGED = "payouts_changed"
 ADMIN_EVENT_PAYOUT_CHANGED = "payout_changed"
 ADMIN_EVENT_PAYOUT_RECIPIENTS_CHANGED = "payout_recipients_changed"
+ADMIN_EVENT_DIRECTORY_CHANGED = "directory_changed"
 ADMIN_EVENT_PING = "ping"
 
 _EVENT_ID_KEYS = {
+    ADMIN_EVENT_DIRECTORY_CHANGED: None,
     ADMIN_EVENT_USERS_CHANGED: None,
     ADMIN_EVENT_PAYOUTS_CHANGED: "payout_id",
     ADMIN_EVENT_PAYOUT_CHANGED: "payout_id",
@@ -40,8 +42,9 @@ def notification(event_type: str, payload: dict[str, object]) -> str | None:
     public = {}
     if key is not None and type(payload.get(key)) is int:
         public[key] = payload[key]
-    if key == "payout_id" and payload.get("reason") == "delete_payout":
-        public["reason"] = "delete_payout"
+    reason = payload.get("reason")
+    if key == "payout_id" and reason in ("delete_payout", "archive_payout"):
+        public["reason"] = reason
     return json.dumps([event_type, public], separators=(",", ":"))
 
 

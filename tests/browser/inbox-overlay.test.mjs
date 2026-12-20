@@ -87,6 +87,7 @@ async function withPage(run) {
     });
     await page.goto("http://127.0.0.1:" + server.address().port + "/miniapp/");
     await page.waitForFunction(async () => (await import("/miniapp/js/store.js")).state.adminRole === "owner");
+    await page.locator("#inbox-open").waitFor({ state: "visible" });
     await run({ page, requests });
     assert.deepEqual(errors, []);
     assert.equal(requests.some((request) => /\/conversations\/\d+\/messages/.test(request)), false,

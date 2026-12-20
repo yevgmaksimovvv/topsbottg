@@ -52,7 +52,9 @@ export function showConfirmation({
   confirmationHandlers = new AbortController();
   const { signal } = confirmationHandlers;
   dialog.querySelector("#dialog-title").textContent = title;
-  dialog.querySelector("#dialog-content").textContent = content;
+  const contentNode = dialog.querySelector("#dialog-content");
+  if (typeof content === "string") contentNode.textContent = content;
+  else contentNode.replaceChildren(content);
   const recipientList = dialog.querySelector("#dialog-recipients");
   recipientList.replaceChildren();
   recipientList.classList.toggle("hidden", !recipients?.length);

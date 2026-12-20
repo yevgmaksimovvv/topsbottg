@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from topsbottg.access import get_principal
+from topsbottg.admin_events import ADMIN_EVENT_DIRECTORY_CHANGED
 from topsbottg.attachment_staging import (
     cleanup_staging,
     release_staging_reference,
@@ -280,13 +281,13 @@ async def deliver_admin_invitations(
     """Резервируем отправку до Telegram API. Неопределённые результаты не повторяем."""
     now = datetime.now(UTC)
     async with session_factory() as session:
-        await session.execute(
+        expired = await session.execute(
             update(AdminInvitation)
             .where(AdminInvitation.status == "pending", AdminInvitation.expires_at <= now)
             .values(status="expired", decided_at=now)
         )
         # Незавершённый вызов Telegram мог доставить сообщение. Повтор запрещён.
-        await session.execute(
+        stalled = await session.execute(
             update(AdminInvitation)
             .where(
                 AdminInvitation.status == "pending",
@@ -295,6 +296,8 @@ async def deliver_admin_invitations(
             )
             .values(delivery_state="unknown", last_delivery_error="delivery_outcome_unknown")
         )
+        if expired.rowcount or stalled.rowcount:
+            queue_admin_event(session, ADMIN_EVENT_DIRECTORY_CHANGED)
         await session.commit()
 
     for _ in range(10):
@@ -318,6 +321,7 @@ async def deliver_admin_invitations(
             invitation.delivery_state = "sending"
             invitation_id = invitation.id
             target_id = invitation.target_telegram_id
+            queue_admin_event(session, ADMIN_EVENT_DIRECTORY_CHANGED)
             await session.commit()
 
         error: Exception | None = None
@@ -346,6 +350,7 @@ async def deliver_admin_invitations(
                 # Ошибка сети не доказывает, что Telegram не доставил сообщение.
                 invitation.delivery_state = "unknown"
                 invitation.last_delivery_error = type(error).__name__[:80]
+            queue_admin_event(session, ADMIN_EVENT_DIRECTORY_CHANGED)
             await session.commit()
 
 

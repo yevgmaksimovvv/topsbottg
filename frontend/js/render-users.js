@@ -2,7 +2,7 @@
 import { escapeHtml, plural } from "./utils.js";
 import { renderActionState } from "./render-common.js";
 function userGroupLabel(user) {
-  return user.study_group?.code ? `Группа: ${user.study_group.code}` : "Группа не указана";
+  return user.study_group?.code || "Без группы";
 }
 
 function userMarkup(user, locked) {
@@ -78,9 +78,9 @@ export function renderUsersInto() {
   else if (ids.join(",") !== old.join(",")) {
     root.innerHTML = list.map((u) => userMarkup(u, locked)).join("");
   }
-  for (const user of list) {
+  for (const [index, user] of list.entries()) {
     const id = Number(user.id);
-    const row = root.querySelector(`[data-user-row="${id}"]`);
+    const row = root.children[index];
     const checkbox = row?.querySelector("input[data-user-id]");
     const member = members.has(id);
     const savedInDraft = draft && members.get(id) === "pending";

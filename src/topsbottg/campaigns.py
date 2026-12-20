@@ -9,13 +9,13 @@ import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, insert, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from topsbottg.chat_outbox import IdempotencyConflict, create_outgoing_message
-from topsbottg.conversations import get_or_create_conversation
+from topsbottg.chat_outbox import IdempotencyConflict, insert_campaign_messages
+from topsbottg.conversations import lock_campaign_conversations, provision_campaign_conversations
 from topsbottg.models import (
     CampaignRecipient,
     ChatMessageOutbox,
@@ -39,6 +39,15 @@ class CampaignRecipientSetChanged(Exception):
     """The resolved recipients differ from the confirmed snapshot."""
 
 
+class CampaignRetrySetChanged(Exception):
+    """Retry requires a fresh confirmation of the failed delivery jobs."""
+
+
+def retry_set_sha256(failed: Iterable[tuple[int, bool, int]]) -> str:
+    encoded = json.dumps(sorted(failed), separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def recipient_set_sha256(user_ids: Iterable[int]) -> str:
     encoded = json.dumps(sorted(set(user_ids)), separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -54,11 +63,14 @@ def _dialect_insert(session: AsyncSession):
 
 
 def _fingerprint(payload: CampaignCreateIn) -> str:
-    canonical = {
+    canonical: dict[str, object] = {
         "user_ids": sorted(set(payload.user_ids)),
         "study_group_ids": sorted(set(payload.study_group_ids)),
         "text": payload.text,
     }
+    # Preserve the stored fingerprint and legacy replay for manual campaigns.
+    if payload.scope == "all_registered":
+        canonical["scope"] = payload.scope
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -66,22 +78,24 @@ def _fingerprint(payload: CampaignCreateIn) -> str:
 async def resolve_campaign_recipients(
     session: AsyncSession, payload: CampaignRecipientsIn,
 ) -> list[CampaignPreviewRecipientOut]:
-    """Resolve the current union; explicit users need not belong to a group."""
-    user_ids = sorted(set(payload.user_ids))
-    group_ids = sorted(set(payload.study_group_ids))
-    if not user_ids and not group_ids:
-        return []
-    rows = (await session.execute(
+    """Resolve the selected scope using the same eligibility rules for preview and creation."""
+    query = (
         select(User.id, User.full_name, StudyGroup.display_code)
         .outerjoin(StudyGroup, StudyGroup.id == User.study_group_id)
         .where(
-            or_(User.id.in_(user_ids), User.study_group_id.in_(group_ids)),
             User.registration_completed_at.is_not(None),
             func.trim(User.full_name) != "",
             func.trim(User.full_name) != "Без ФИО",
         )
         .order_by(User.id)
-    )).all()
+    )
+    if payload.scope == "manual":
+        user_ids = sorted(set(payload.user_ids))
+        group_ids = sorted(set(payload.study_group_ids))
+        if not user_ids and not group_ids:
+            return []
+        query = query.where(or_(User.id.in_(user_ids), User.study_group_id.in_(group_ids)))
+    rows = (await session.execute(query)).all()
     return [
         CampaignPreviewRecipientOut(
             user_id=user_id, full_name=name, study_group_name=group_name,
@@ -136,6 +150,8 @@ async def create_campaign(
             raise RuntimeError("campaign conflict did not yield an existing row")
         if existing.payload_fingerprint != digest:
             raise IdempotencyConflict("idempotency key belongs to another campaign")
+        if payload.scope == "all_registered" and payload.recipient_set_sha256 is None:
+            raise ValueError("recipient_set_sha256 is required")
         if payload.recipient_set_sha256 is not None:
             saved_ids = await session.scalars(
                 select(CampaignRecipient.user_id).where(CampaignRecipient.campaign_id == existing.id)
@@ -156,30 +172,36 @@ async def create_campaign(
     if not recipients:
         raise ValueError("campaign has no registered recipients")
     campaign.recipient_count = len(recipients)
-    for recipient in recipients:
-        conversation = await get_or_create_conversation(
-            session, user_id=recipient.user_id,
+    # Resolve order is by user ID. Keep that order across batches so overlapping
+    # campaigns acquire the same conversation locks in the same order.
+    batch_size = 500
+    # Another campaign may span the same users in a single batch. Inserting a
+    # later conversation while holding an earlier row lock can deadlock with it.
+    for start in range(0, len(recipients), batch_size):
+        await provision_campaign_conversations(
+            session, [row.user_id for row in recipients[start:start + batch_size]],
         )
-        message, created = await create_outgoing_message(
-            session,
-            conversation_id=conversation.id,
-            admin_telegram_id=actor_id,
-            idempotency_key=f"\x1fcampaign:{campaign.id}:{recipient.user_id}",
-            text=payload.text,
+    for start in range(0, len(recipients), batch_size):
+        batch = recipients[start:start + batch_size]
+        conversations = await lock_campaign_conversations(
+            session, [recipient.user_id for recipient in batch],
         )
-        if not created or message.outbox is None:
-            raise RuntimeError("campaign outbox key collision")
-        message.source = "campaign"
-        session.add(CampaignRecipient(
-            campaign_id=campaign.id,
-            user_id=recipient.user_id,
-            full_name=recipient.full_name,
-            study_group_name=recipient.study_group_name,
-            conversation_id=conversation.id,
-            message_id=message.id,
-            outbox_id=message.outbox.id,
-            status="queued",
-        ))
+        jobs = await insert_campaign_messages(
+            session, campaign_id=campaign.id, actor_id=actor_id,
+            text=payload.text, conversations=conversations,
+        )
+        snapshot = []
+        for recipient in batch:
+            conversation_id = conversations[recipient.user_id]
+            message_id, outbox_id = jobs[conversation_id]
+            snapshot.append({
+                "campaign_id": campaign.id, "user_id": recipient.user_id,
+                "full_name": recipient.full_name, "study_group_name": recipient.study_group_name,
+                "conversation_id": conversation_id, "message_id": message_id,
+                "outbox_id": outbox_id, "status": "queued",
+            })
+        await session.execute(insert(CampaignRecipient), snapshot)
+    queue_admin_event(session, "chat.changed", {})
     await session.flush()
     return campaign, True
 
@@ -265,24 +287,49 @@ async def campaign_detail(session: AsyncSession, campaign: MessageCampaign) -> C
         )
         for row, status, error, uncertain in rows
     ]
-    return CampaignDetailOut(**summary.model_dump(), recipients=recipients)
+    return CampaignDetailOut(
+        **summary.model_dump(), recipients=recipients,
+        retry_failed_sha256=retry_set_sha256(
+            (row.user_id, row.delivery_outcome_uncertain, row.retry_count)
+            for row in recipients if row.status == "failed"
+        ),
+    )
 
 
 async def retry_failed_campaign(
-    session: AsyncSession, campaign: MessageCampaign,
+    session: AsyncSession, campaign: MessageCampaign, confirmed_sha256: str | None = None,
 ) -> int:
     """Requeue failed delivery jobs in place; never create another chat message."""
-    rows = (await session.execute(
-        select(CampaignRecipient, ChatMessageOutbox)
-        .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
-        .where(
-            CampaignRecipient.campaign_id == campaign.id,
-            ChatMessageOutbox.status == "failed",
-        )
-        .order_by(CampaignRecipient.user_id)
+    # Worker writes lock the outbox before touching its recipient mirror.
+    # After waiting for those locks, read the mirror in a fresh statement.
+    jobs = (await session.scalars(
+        select(ChatMessageOutbox)
+        .join(CampaignRecipient, CampaignRecipient.outbox_id == ChatMessageOutbox.id)
+        .where(CampaignRecipient.campaign_id == campaign.id)
+        .execution_options(populate_existing=True)
+        .order_by(ChatMessageOutbox.id)
         .with_for_update(of=ChatMessageOutbox)
     )).all()
-    for recipient, outbox in rows:
+    failed_jobs = {job.id: job for job in jobs if job.status == "failed"}
+    failed = []
+    if failed_jobs:
+        recipients = await session.scalars(
+            select(CampaignRecipient)
+            .join(ChatMessageOutbox, ChatMessageOutbox.id == CampaignRecipient.outbox_id)
+            .where(CampaignRecipient.campaign_id == campaign.id, ChatMessageOutbox.status == "failed")
+            .execution_options(populate_existing=True)
+        )
+        failed = [(recipient, failed_jobs[recipient.outbox_id]) for recipient in recipients]
+    if confirmed_sha256 is not None:
+        current_sha256 = retry_set_sha256(
+            (recipient.user_id, outbox.outcome_uncertain, recipient.retry_count)
+            for recipient, outbox in failed
+        )
+        if confirmed_sha256 != current_sha256:
+            raise CampaignRetrySetChanged
+    elif any(outbox.outcome_uncertain for _, outbox in failed):
+        raise CampaignRetrySetChanged
+    for recipient, outbox in failed:
         outbox.status = "queued"
         outbox.attempts = 0
         outbox.error_code = None
@@ -292,9 +339,10 @@ async def retry_failed_campaign(
         recipient.status = "queued"
         recipient.error_code = None
         recipient.retry_count += 1
-        queue_admin_event(session, "chat.changed", {"conversation_id": recipient.conversation_id})
-    await session.flush()
-    return len(rows)
+    if failed:
+        queue_admin_event(session, "chat.changed", {})
+        await session.flush()
+    return len(failed)
 
 
 def encode_campaign_cursor(campaign_id: int) -> str:

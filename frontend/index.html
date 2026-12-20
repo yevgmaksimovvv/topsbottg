@@ -9,6 +9,23 @@
     <meta name="color-scheme" content="light dark" />
     <title>topsbottg</title>
     <link rel="stylesheet" href="/miniapp/styles.css?v=20261116-inbox-media" />
+    <link rel="modulepreload" href="/miniapp/app.js?v=20261116-inbox-media" />
+    <link rel="modulepreload" href="/miniapp/js/bootstrap.js?v=20261116-campaigns" />
+    <link rel="modulepreload" href="/miniapp/js/admins.js" />
+    <link rel="modulepreload" href="/miniapp/js/api.js" />
+    <link rel="modulepreload" href="/miniapp/js/confirmation-dialog.js" />
+    <link rel="modulepreload" href="/miniapp/js/constants.js" />
+    <link rel="modulepreload" href="/miniapp/js/message-editor.js" />
+    <link rel="modulepreload" href="/miniapp/js/message-limit.js" />
+    <link rel="modulepreload" href="/miniapp/js/payment-details.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-app.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-common.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-payouts.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-recipients.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-users.js" />
+    <link rel="modulepreload" href="/miniapp/js/store.js" />
+    <link rel="modulepreload" href="/miniapp/js/telegram.js" />
+    <link rel="modulepreload" href="/miniapp/js/utils.js" />
   </head>
   <body>
     <main class="app-shell">
@@ -272,45 +289,8 @@
           hidden
         >
           <div id="recipients-context" class="payout-context"></div>
-          <div id="recipient-summary" class="recipient-summary"></div>
-          <div
-            id="recipient-filters"
-            class="filter-row"
-            role="group"
-            aria-label="Фильтр получателей"
-          >
-            <button
-              type="button"
-              class="filter-button active"
-              data-filter="all"
-              aria-pressed="true"
-            >
-              Все
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="payable"
-              aria-pressed="false"
-            >
-              К оплате
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="paid"
-              aria-pressed="false"
-            >
-              Выплачено
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="problems"
-              aria-pressed="false"
-            >
-              Проблемы
-            </button>
+          <div id="recipient-filters" role="group" aria-label="Фильтр получателей">
+            <div id="recipient-summary" class="recipient-summary"></div>
           </div>
           <div id="recipients-state" class="list-state" role="status"></div>
           <div id="recipients-list" class="recipient-list"></div>
@@ -392,58 +372,63 @@
           <button type="button" id="inbox-new-more" class="button button-quiet inbox-page-button hidden">Загрузить ещё</button>
         </section>
         <section id="inbox-campaign-compose-screen" class="inbox-screen" aria-label="Создание рассылки" hidden>
-          <div class="campaign-content inbox-scroll">
-            <p id="campaign-compose-error" class="inbox-feedback" role="alert"></p>
-            <div id="campaign-editor">
-              <fieldset class="campaign-groups">
-                <legend>Включить группы целиком</legend>
-                <div id="campaign-group-options" class="campaign-group-options"></div>
-              </fieldset>
+          <div class="campaign-content inbox-scroll" id="campaign-editor">
+            <fieldset class="campaign-scope">
+              <legend>Получатели</legend>
+              <label class="campaign-group">
+                <input type="radio" name="campaign-scope" value="all_registered" />
+                <span>Все зарегистрированные <small>Включая пользователей без группы</small></span>
+              </label>
+              <label class="campaign-group">
+                <input type="radio" name="campaign-scope" value="manual" /> Выбрать вручную
+              </label>
+              <button type="button" class="button button-quiet" id="campaign-clear-scope" hidden>Снять выбор</button>
+            </fieldset>
+            <div class="campaign-manual" id="campaign-manual" hidden>
               <div class="campaign-filters">
-                <label for="campaign-user-search">Добавить по одному</label>
+                <label for="campaign-user-search">Поиск получателей</label>
                 <input id="campaign-user-search" type="search" autocomplete="off" placeholder="Поиск по ФИО">
                 <label for="campaign-user-filter">Фильтр списка</label>
-                <select id="campaign-user-filter"><option value="">Все группы</option></select>
+                <div class="group-filter-control">
+                  <select id="campaign-user-filter"><option value="">Все группы</option></select>
+                </div>
               </div>
               <p id="campaign-user-status" class="inbox-feedback" role="status"></p>
               <div id="campaign-users" class="campaign-users" role="group" aria-label="Найденные пользователи" tabindex="0"></div>
               <button type="button" id="campaign-more-users" class="button button-quiet" hidden>Ещё пользователи</button>
-              <div class="campaign-selection">
+              <button type="button" id="campaign-user-retry" class="button button-quiet" hidden>Повторить поиск</button>
+              <details id="campaign-groups" class="campaign-groups">
+                <summary id="campaign-groups-label">Добавить группы</summary>
+                <div id="campaign-group-options" class="campaign-group-options"></div>
+              </details>
+              <div class="campaign-selection" id="campaign-manual-selection" hidden>
                 <p id="campaign-selection" aria-live="polite"></p>
                 <div id="campaign-hidden-selection" hidden>
                   <p>Выбраны вручную и скрыты из списка</p>
                   <ul id="campaign-hidden-users"></ul>
                 </div>
               </div>
-              <label for="campaign-text" class="campaign-text-label">Текст рассылки</label>
-              <textarea id="campaign-text" rows="3" maxlength="4096" placeholder="Напишите сообщение для адресатов"></textarea>
-              <button type="button" id="campaign-preview-button" class="button button-primary campaign-action">Проверить адресатов</button>
             </div>
-            <section id="campaign-preview" class="campaign-preview" aria-labelledby="campaign-review-title" hidden>
-              <h3 id="campaign-review-title" tabindex="-1">Проверьте текст и список</h3>
-              <p id="campaign-preview-text" class="campaign-preview-message"></p>
-              <p id="campaign-preview-count"></p>
-              <div id="campaign-preview-users" class="campaign-preview-users" role="region" aria-label="Итоговый список адресатов" tabindex="0"></div>
-              <p id="campaign-warning" class="campaign-warning">Рассылку поставим в очередь. Отменить отправку здесь нельзя.</p>
-              <button type="button" id="campaign-confirm-button" class="button button-primary campaign-action">Отправить рассылку</button>
-              <button type="button" id="campaign-edit-button" class="button button-quiet campaign-action">Вернуться к редактированию</button>
-            </section>
-            <p id="campaign-send-status" class="inbox-feedback" role="status" aria-live="polite"></p>
+            <label for="campaign-text" class="campaign-text-label">Текст рассылки</label>
+            <textarea id="campaign-text" rows="3" maxlength="4096" placeholder="Напишите сообщение для адресатов"></textarea>
+          </div>
+          <div class="campaign-footer">
+            <p id="campaign-compose-error" class="inbox-feedback" role="alert"></p>
+            <button type="button" id="campaign-preview-button" class="button button-primary campaign-action" disabled>Разослать</button>
           </div>
         </section>
         <section id="inbox-campaign-history-screen" class="inbox-screen" aria-label="История текстовых кампаний" hidden>
           <div class="campaign-content inbox-scroll">
-            <div class="campaign-history-tools">
-              <button type="button" id="campaign-history-refresh" class="button button-quiet">Обновить статусы</button>
-              <button type="button" id="campaign-history-new" class="button button-quiet">Создать рассылку</button>
-            </div>
+            <button type="button" id="campaign-history-new" class="button button-primary campaign-action">Создать рассылку</button>
             <p id="campaign-history-status" class="inbox-feedback" role="status"></p>
+            <button type="button" id="campaign-history-refresh" class="button button-quiet" hidden>Повторить загрузку</button>
             <div id="campaign-history-list" class="campaign-history-list"></div>
             <button type="button" id="campaign-history-more" class="button button-quiet" hidden>Загрузить ещё</button>
-            <section id="campaign-detail" class="campaign-detail" hidden>
-              <h3>Доставки кампании <span id="campaign-detail-id"></span></h3>
-              <p id="campaign-detail-summary" class="campaign-selection"></p>
+            <section id="campaign-detail" class="campaign-detail" aria-label="Подробности рассылки" hidden>
+              <p class="campaign-detail-id" id="campaign-detail-id"></p>
+              <p class="campaign-preview-message" id="campaign-detail-text"></p>
               <p id="campaign-detail-status" class="inbox-feedback" role="status"></p>
+              <button type="button" id="campaign-detail-refresh" class="button button-quiet" hidden>Повторить загрузку получателей</button>
               <div id="campaign-detail-recipients" class="campaign-detail-recipients"></div>
               <p id="campaign-retry-warning" class="campaign-retry-warning" hidden>Сообщения могли дойти. Повтор может создать дубли.</p>
               <button type="button" id="campaign-retry-button" class="button button-quiet" hidden>Повторить неуспешные</button>
@@ -520,7 +505,7 @@
           <section aria-labelledby="admins-members-title" class="admins-section">
             <div class="admins-section-heading">
               <h3 id="admins-members-title">Команда</h3>
-              <button type="button" id="admins-refresh" class="admins-text-button">Обновить</button>
+              <button type="button" id="admins-refresh" hidden class="admins-text-button">Повторить</button>
             </div>
             <p id="admins-status" class="admins-feedback" role="status"></p>
             <div id="admins-members" class="admins-members"></div>
@@ -532,14 +517,16 @@
               <input id="admins-search-input" name="search" type="text" maxlength="128"
                 autocomplete="off" placeholder="ФИО или Telegram ID" />
               <label for="admins-search-group" class="sr-only">Учебная группа — необязательно</label>
-              <select id="admins-search-group" aria-label="Учебная группа — необязательно">
-                <option value="">Все группы</option>
-              </select>
+              <div class="group-filter-control">
+                <select id="admins-search-group" aria-label="Учебная группа — необязательно">
+                  <option value="">Все группы</option>
+                </select>
+              </div>
             </div>
             <p id="admins-search-error" class="admins-feedback" role="status"></p>
             <div id="admins-candidate" aria-live="polite"></div>
           </section>
-          <section aria-labelledby="admins-pending-title" class="admins-section">
+          <section hidden aria-labelledby="admins-pending-title" class="admins-section">
             <h3 id="admins-pending-title">Приглашения</h3>
             <div id="admins-pending" class="admins-members"></div>
           </section>

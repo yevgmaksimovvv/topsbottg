@@ -3,21 +3,21 @@ import { mkdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 
 const frontend = fileURLToPath(new URL("../../frontend/", import.meta.url));
 const evidence = process.env.BROWSER_EVIDENCE_DIR;
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 const period = "01.03 – 14.03";
-const closeLabel = "Закрыть выплату";
+const archiveLabel = "В архив";
 const cancelLabel = "Отменить выплату";
 const workflow = {
   draft: "draft", sending: "sending", sent: "awaiting_confirmation",
   partially_failed: "delivery_errors", completed: "closed", cancelled: "cancelled",
 };
 
-async function withHistory({ status = "partially_failed", width = 390, theme = "light" } = {}, scenario) {
-  const browser = await chromium.launch();
+async function withHistory({ status = "partially_failed", width = 390, theme = "light", engine = chromium } = {}, scenario) {
+  const browser = await engine.launch();
   try {
     const page = await browser.newPage({ viewport: { width, height: 740 } });
     page.setDefaultTimeout(5000);
@@ -25,6 +25,10 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
     const writes = [];
     const recipients = ["paid", "payment_received", "failed", "cancelled"].map((status, index) => ({
       id: index + 10, user_id: index + 40, status, full_name: `Тестовый получатель ${index + 1}`,
+      ...(status === "payment_received" ? {
+        payment_snapshot_version: 1,
+        payment_profile_snapshot: { raw_payment_details: "Банк Пример · +79000000011" },
+      } : {}),
     }));
     const payout = { id: 72, period_label: period, paid_recipient_count: 1, active_recipient_count: 3, cancelled_recipient_count: 1 };
     const changeStatus = (next) => Object.assign(payout, { status: next, workflow_state: workflow[next] });
@@ -34,7 +38,8 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript((colorScheme) => {
       window.Telegram = {
-        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {}, onEvent() {} },
+        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {},
+        onEvent(name, callback) { if (name === "activated") window.activateMiniApp = callback; } },
       };
       window.EventSource = class extends EventTarget {
         static CLOSED = 2;
@@ -43,8 +48,10 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
       };
     }, theme);
     await page.route("https://telegram.org/**", (route) => route.abort());
+    const scripts = [];
     await page.route("http://payout.test/miniapp/**", (route) => {
       const file = new URL(route.request().url()).pathname.slice("/miniapp/".length) || "index.html";
+      if (file.endsWith(".js")) scripts.push(file);
       return route.fulfill({ path: resolve(frontend, file), contentType: mime[extname(file)] });
     });
     await page.route("**/api/**", async (route) => {
@@ -94,7 +101,10 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
     const emitPayoutChanged = () => page.evaluate(() => {
       window.testEvents.dispatchEvent(new MessageEvent("payout_changed", { data: '{"payout_id":72}' }));
     });
-    await scenario({ page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite, emitPayoutChanged });
+    await scenario({
+      page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite,
+      emitPayoutChanged, recipients, scripts,
+    });
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -115,40 +125,42 @@ async function assertFits(page, element, width) {
 }
 
 for (const width of [320, 390, 768, 1280]) {
-  for (const theme of ["light", "dark"]) {
-    test(`independent payout actions fit ${width}px ${theme}`, async () => {
-      await withHistory({ width, theme }, async ({ page, details, more, dialog, open, writes }) => {
-        await more.click();
-        await assertFits(page, details.locator(".history-payout-menu-content"), width);
-        assert.deepEqual(await details.getByRole("button").allTextContents(), [closeLabel, cancelLabel, "Отменить и скрыть"]);
-        await capture(page, `after-menu-${theme}-${width}`);
-        await page.keyboard.press("Escape");
-        for (const [label, operation, warning] of [
-          [closeLabel, "close", "Статусы оплаты сохранятся."],
-          [cancelLabel, "cancel", "Отправленные сообщения останутся в Telegram."],
-        ]) {
-          await open(label);
-          assert.match(await dialog.innerText(), /Выплата #72 · 01\.03 – 14\.03/);
-          assert.match(await dialog.innerText(), /Незавершённых получателей: 2/);
-          assert.ok((await dialog.innerText()).includes(warning));
-          const back = dialog.getByRole("button", { name: "Назад" });
-          assert.equal(await back.evaluate((node) => node === document.activeElement), true);
-          await assertFits(page, dialog, width);
-          await capture(page, `after-${operation}-${theme}-${width}`);
-          await back.click();
-          await dialog.waitFor({ state: "hidden" });
-          assert.equal(await more.evaluate((node) => node === document.activeElement), true);
-        }
-        assert.deepEqual(writes, []);
+  for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+    for (const theme of ["light", "dark"]) {
+      test(`archive and cancel fit ${width}px ${theme} ${engineName}`, async () => {
+        await withHistory({ width, theme, engine }, async ({ page, details, more, dialog, open, writes }) => {
+          await more.click();
+          await assertFits(page, details.locator(".history-payout-menu-content"), width);
+          assert.deepEqual(await details.getByRole("button").allTextContents(), [archiveLabel, cancelLabel]);
+          await capture(page, `after-menu-${theme}-${width}-${engineName}`);
+          await page.keyboard.press("Escape");
+          for (const [label, operation, warning] of [
+            [archiveLabel, "archive", "Неоплаченные получатели останутся неоплаченными."],
+            [cancelLabel, "cancel", "Отправленные сообщения останутся в Telegram."],
+          ]) {
+            await open(label);
+            assert.match(await dialog.innerText(), /Выплата #72 · 01\.03 – 14\.03/);
+            assert.match(await dialog.innerText(), /Незавершённых получателей: 2/);
+            assert.ok((await dialog.innerText()).includes(warning));
+            const back = dialog.getByRole("button", { name: "Назад" });
+            assert.equal(await back.evaluate((node) => node === document.activeElement), true);
+            await assertFits(page, dialog, width);
+            await capture(page, `after-${operation}-${theme}-${width}-${engineName}`);
+            await back.click();
+            await dialog.waitFor({ state: "hidden" });
+            assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+          }
+          assert.deepEqual(writes, []);
+        });
       });
-    });
+    }
   }
 }
 
 for (const [status, buttons] of [
-  ["draft", [cancelLabel, "Скрыть черновик"]], ["sending", [cancelLabel]],
-  ["sent", [closeLabel, cancelLabel, "Отменить и скрыть"]],
-  ["completed", ["Скрыть из истории"]], ["cancelled", ["Скрыть из истории"]],
+  ["draft", [cancelLabel]], ["sending", [cancelLabel]],
+  ["sent", [archiveLabel, cancelLabel]],
+  ["completed", [archiveLabel]], ["cancelled", [archiveLabel]],
 ]) {
   test(`payout state ${status} only offers permitted actions`, async () => {
     await withHistory({ status }, async ({ details, more }) => {
@@ -159,7 +171,7 @@ for (const [status, buttons] of [
 }
 
 for (const [label, operation, status, result] of [
-  [closeLabel, "close", "completed", "Закрыта"], [cancelLabel, "cancel", "cancelled", "Отменена"],
+  [archiveLabel, "archive", "completed", "Закрыта"], [cancelLabel, "cancel", "cancelled", "Отменена"],
 ]) {
   test(`${operation} submits once and reconciles the selected payout, history and payment card`, async () => {
     await withHistory({}, async ({ page, row, more, dialog, open, writes, changeStatus, payout, delayWrite }) => {
@@ -177,16 +189,27 @@ for (const [label, operation, status, result] of [
         body: { status: "partially_failed", period_label: period, unfinished_recipient_count: 2 },
       }]);
       changeStatus(status);
+      if (operation === "archive") payout.archived_at = "2026-12-20T13:00:00Z";
       respond({ json: payout });
       await dialog.waitFor({ state: "hidden" });
+      if (operation === "archive") {
+        await page.locator(".payout-archive > summary").click();
+        assert.equal(await page.locator(".payout-archive").locator(row).count(), 1);
+      }
       await row.getByText(result, { exact: true }).waitFor();
       await page.locator("#history-current-context").getByText(new RegExp(`Текущая: #72.+${result}`)).waitFor();
-      assert.equal(await more.evaluate((node) => node === document.activeElement), true);
+      if (operation === "archive") {
+        assert.equal(await more.count(), 0);
+        await row.click();
+      }
       await page.locator('[data-mobile-view="recipients"]').click();
       await page.locator("#recipients-context").getByText(new RegExp(`Текущая: #72.+${result}`)).waitFor();
       const badge = (id) => page.locator(`[data-recipient-row="${id}"] .badge`).innerText();
       assert.deepEqual(await Promise.all([10, 11, 12, 13].map(badge)),
-        ["Выплачено", "Готов к оплате", "Ошибка отправки", "Отменён"]);
+        ["Выплачено", "Не оплачено", "Ошибка отправки", "Отменён"]);
+      await page.locator('[data-expand-recipient="11"]').click();
+      assert.equal(await page.locator('[data-copy-recipient="11"], [data-action="mark-paid"]').count(), 0);
+      assert.match(await page.locator('[data-recipient-details="11"]').innerText(), /Банк Пример/);
     });
   });
 }
@@ -194,7 +217,7 @@ for (const [label, operation, status, result] of [
 for (const mode of ["selection", "realtime"]) {
   test(`payout confirmation rejects a stale ${mode} before sending`, async () => {
     await withHistory({}, async ({ page, otherRow, dialog, open, writes, changeStatus, emitPayoutChanged }) => {
-      await open(closeLabel);
+      await open(archiveLabel);
       if (mode === "selection") {
         await otherRow.evaluate((button) => button.click());
         await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
@@ -203,7 +226,7 @@ for (const mode of ["selection", "realtime"]) {
         await emitPayoutChanged();
         await page.locator("#history-current-context").getByText(/Текущая: #72.+Рассылается/).waitFor();
       }
-      await dialog.getByRole("button", { name: closeLabel, exact: true }).click();
+      await dialog.getByRole("button", { name: archiveLabel, exact: true }).click();
       await dialog.waitFor({ state: "hidden" });
       await page.locator("#toast").getByText(/Выплата изменилась/).waitFor();
       assert.deepEqual(writes, []);
@@ -238,19 +261,150 @@ for (const status of [403, 404, 409]) {
   });
 }
 
-test("a late close result updates history without replacing a different selected card", async () => {
+test("a late archive result updates history without replacing a different selected card", async () => {
   await withHistory({}, async ({ page, row, otherRow, dialog, open, writes, changeStatus, payout, delayWrite }) => {
-    await open(closeLabel);
+    await open(archiveLabel);
     const incoming = delayWrite();
-    await dialog.getByRole("button", { name: closeLabel, exact: true }).click();
+    await dialog.getByRole("button", { name: archiveLabel, exact: true }).click();
     const respond = await incoming;
     await otherRow.evaluate((button) => button.click());
     await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
     changeStatus("completed");
+    payout.archived_at = "2026-12-20T13:00:00Z";
     respond({ json: payout });
     await dialog.waitFor({ state: "hidden" });
+    await page.locator(".payout-archive > summary").click();
     await row.getByText("Закрыта", { exact: true }).waitFor();
     await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
     assert.equal(writes.length, 1);
   });
 });
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`waiting and empty payment snapshots are safe in ${engineName}`, async () => {
+    await withHistory({ engine, width: 320, theme: "dark" }, async ({ page, recipients, emitPayoutChanged }) => {
+      Object.assign(recipients[1], { payment_snapshot_version: 0, payment_profile_snapshot: null });
+      recipients.unshift(
+        { id: 20, full_name: "Заполняет реквизиты", status: "payment_required" },
+        { id: 21, full_name: "Подтверждает реквизиты", status: "sent" },
+        { id: 22, full_name: "Ждёт отправки", status: "pending" },
+        { id: 23, full_name: "Получает уведомление", status: "sending" },
+      );
+      await emitPayoutChanged();
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.locator('[data-recipient-row="20"]').waitFor();
+      await page.locator('[data-filter="problems"]').click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["12"]);
+      await page.locator('[data-filter="awaiting"]').click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["20", "21"]);
+      await page.locator('[data-expand-recipient="20"]').click();
+      await page.getByText("Получатель ещё заполняет реквизиты.").waitFor();
+      await page.locator('[data-filter="payable"]').click();
+      await page.locator('[data-expand-recipient="11"]').click();
+      await page.getByText("Реквизиты отсутствуют.").waitFor();
+      assert.equal(await page.locator('[data-copy-recipient], [data-action="mark-paid"]').count(), 0);
+    });
+  });
+}
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`one expanded payment checks only its snapshot in ${engineName}`, async () => {
+    await withHistory({ engine }, async ({ page, changeStatus, emitPayoutChanged }) => {
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.route(/\/payouts\/72\?.*check_recipient_id=11/, async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        assert.equal(query.get("include_replies"), "false");
+        assert.equal(query.get("check_status"), "partially_failed");
+        return route.fulfill({ json: {
+          payout_id: 72, status: "partially_failed",
+          checked_recipient: { id: 11, payment_snapshot_version: 2,
+            payment_profile_snapshot: { raw_payment_details: "Новый банк · +79000000022" } },
+        } });
+      });
+      await page.locator('[data-expand-recipient="11"]').click();
+      await page.getByText("Новый банк · +79000000022").waitFor();
+      await page.getByText(/Реквизиты изменились/).waitFor();
+      changeStatus("completed");
+      await emitPayoutChanged();
+      await page.locator('[data-filter="payable"]').filter({ hasText: "Не оплачено" }).click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["11", "12"]);
+      assert.equal(await page.locator('[data-copy-recipient], [data-action="mark-paid"]').count(), 0);
+    });
+  });
+}
+
+test("focus refreshes a visible payment and interrupted events block stale copying", async () => {
+  await withHistory({}, async ({ page, recipients }) => {
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="11"]').click();
+    await page.getByText(/Банк Пример/).waitFor();
+    const reads = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/admin/payouts/72") reads.push(request.url());
+    });
+    recipients[1].payment_snapshot_version++;
+    recipients[1].payment_profile_snapshot = { raw_payment_details: "После фокуса" };
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.activateMiniApp();
+    });
+    await page.getByText("После фокуса").waitFor();
+    assert.equal(reads.length, 1);
+    await page.evaluate(() => { window.previousSource = window.testEvents; window.testEvents.onerror(); });
+    await page.getByText(/Связь прервана/).waitFor();
+    assert.equal(await page.locator("[data-copy-recipient]").getAttribute("aria-disabled"), "true");
+    assert.equal(await page.locator('[data-action="mark-paid"]').count(), 0);
+    assert.equal(await page.getByText("После фокуса").count(), 0);
+    recipients[1].payment_snapshot_version++;
+    recipients[1].payment_profile_snapshot = { raw_payment_details: "После подключения" };
+    await page.getByRole("button", { name: "Подключиться снова" }).click();
+    await page.waitForFunction(() => window.testEvents !== window.previousSource &&
+      window.testEvents.readyState !== 2);
+    await page.evaluate(() => window.testEvents.dispatchEvent(new Event("open")));
+    await page.getByText("После подключения").waitFor();
+    assert.equal(await page.locator("[data-copy-recipient]").getAttribute("aria-disabled"), "false");
+  });
+});
+
+test("returning to the previous roster shows rows but no saved bank data before verification", async () => {
+  await withHistory({}, async ({ page, row, otherRow }) => {
+    await page.locator('[data-payout-history-menu="72"]').waitFor();
+    await otherRow.click();
+    await page.locator('[data-payout-history-menu="73"]').waitFor();
+    const held = Promise.withResolvers();
+    await page.route(/\/payouts\/72\?/, async (route) => {
+      await held.promise;
+      return route.fallback();
+    });
+    try {
+      await row.click();
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.locator('[data-expand-recipient="11"]').click();
+      assert.equal(await page.locator("[data-copy-recipient]").count(), 0);
+      assert.equal(await page.getByText(/Банк Пример/).count(), 0);
+      assert.equal(await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.recipients.some((r) => r.payment_profile_snapshot != null);
+      }), false);
+    } finally {
+      held.resolve();
+    }
+    await page.getByText(/Банк Пример/).waitFor();
+    assert.equal(await page.getByText(/Реквизиты изменились/).count(), 0);
+  });
+});
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`opening the admin interface fetches each Mini App module once in ${engineName}`, async () => {
+    await withHistory({ engine }, async ({ page, scripts }) => {
+      await page.locator("#inbox-open").waitFor();
+      assert.ok(scripts.includes("js/campaigns.js"));
+      assert.deepEqual(scripts, [...new Set(scripts)]);
+    });
+  });
+}

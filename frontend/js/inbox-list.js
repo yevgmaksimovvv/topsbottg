@@ -1,3 +1,4 @@
+import { formatTime } from "./utils.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { el, label, status, text } from "./inbox-dom.js";
 
@@ -6,7 +7,7 @@ const time = (value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? ""
-    : new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
+    : formatTime(date);
 };
 
 // A fixed window batches a live burst without waiting for the stream to go quiet.

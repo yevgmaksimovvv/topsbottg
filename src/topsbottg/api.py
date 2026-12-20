@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from topsbottg.access import AccessDenied, require_admin, require_owner, revoke_admin
 from topsbottg.admin_events import (
+    ADMIN_EVENT_DIRECTORY_CHANGED,
     ADMIN_EVENT_PING,
     ADMIN_EVENTS_TOKEN_TTL_SECONDS,
     PostgresAdminEvents,
@@ -58,6 +59,7 @@ from topsbottg.services import (
     issue_admin_events_token,
     list_users,
     log_audit,
+    queue_admin_event,
 )
 from topsbottg.worker import worker_heartbeat_status
 
@@ -181,12 +183,16 @@ async def _admin_events_stream(
                 message = await asyncio.wait_for(queue.get(), timeout=5)
                 if message is None:
                     return
-                frame = _sse_frame(message["event"], message["payload"])
+                message_type = message["event"]
+                frame = _sse_frame(message_type, message["payload"])
             except TimeoutError:
-                frame = _sse_frame(ADMIN_EVENT_PING, {})
+                message_type = ADMIN_EVENT_PING
+                frame = _sse_frame(message_type, {})
             # Перепроверяем роль перед каждым SSE-событием, чтобы отзыв прав закрывал активный поток.
             if not await _sse_permission_valid(telegram_id, settings, session_factory):
                 return
+            if message_type == ADMIN_EVENT_DIRECTORY_CHANGED and telegram_id not in settings.admin_ids_set:
+                continue
             yield frame
     finally:
         broadcaster.unsubscribe(queue)
@@ -418,6 +424,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=403, detail="owner only") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        queue_admin_event(session, ADMIN_EVENT_DIRECTORY_CHANGED)
         await session.commit()
 
     @app.get("/api/admin/admin-candidates")
@@ -490,12 +497,17 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
 
     @app.get("/api/admin/admin-invitations")
     async def admin_list_invitations(
+        pending_only: bool = False,
+        before_id: int | None = Query(default=None, gt=0),
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> list[dict[str, object]]:
         actor_id = await _require_admin(x_telegram_init_data, settings, session)
         try:
-            invitations = await list_invitations(session, actor_id=actor_id, owner_ids=settings.admin_ids_set)
+            invitations = await list_invitations(
+                session, actor_id=actor_id, owner_ids=settings.admin_ids_set,
+                pending_only=pending_only, before_id=before_id,
+            )
         except AccessDenied as exc:
             raise HTTPException(status_code=403, detail="owner only") from exc
         user_ids = {item.target_telegram_id for item in invitations}

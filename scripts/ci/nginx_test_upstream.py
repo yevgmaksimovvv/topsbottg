@@ -100,7 +100,10 @@ class Upstream(BaseHTTPRequestHandler):
             if identity != "test-admin":
                 return self.respond(403 if identity else 401, {"detail": "denied"})
             return self.respond(200, {"telegram_user_id": 123, "role": "owner"})
-        if path in {"/api/admin/payouts", "/api/admin/study-groups"}:
+        if path in {
+            "/api/admin/payouts", "/api/admin/study-groups",
+            "/api/admin/admin-directory", "/api/admin/admin-invitations",
+        }:
             return self.respond(200, [])
         if path == "/api/admin/users":
             return self.respond(200, {"items": [], "offset": 0, "limit": 50, "has_more": False})

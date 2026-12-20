@@ -9,15 +9,17 @@ import { createInboxList } from "./inbox-list.js";
 import { createInboxReadProgress } from "./inbox-read.js";
 import {
   backFromCampaignReview, bindCampaignControls, campaignsActive, leaveCampaignScreens,
-  openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent,
+  openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent, resetCampaignSession,
 } from "./campaigns.js";
 
 const inbox = {
   client: null,
   actorId: null,
   summaryController: null,
+  summaryPending: false,
   summaryRequest: 0,
   historyController: null,
+  previousTextPage: null,
   openController: null,
   openRequest: 0,
   newQuery: "",
@@ -218,8 +220,12 @@ function paintBadge() {
 
 async function loadSummary() {
   if (!inbox.client) return;
+  if (inbox.summaryController && !inbox.summaryController.signal.aborted) {
+    inbox.summaryPending = true;
+    return;
+  }
+  inbox.summaryPending = false;
   const requestId = ++inbox.summaryRequest;
-  inbox.summaryController?.abort();
   const controller = new AbortController();
   inbox.summaryController = controller;
   const client = inbox.client;
@@ -231,7 +237,10 @@ async function loadSummary() {
   } catch (error) {
     if (!isAbort(error) && requestId === inbox.summaryRequest) handleRequestError(error);
   } finally {
-    if (inbox.summaryController === controller) inbox.summaryController = null;
+    if (inbox.summaryController === controller) {
+      inbox.summaryController = null;
+      if (inbox.summaryPending && !controller.signal.aborted) void loadSummary();
+    }
   }
 }
 
@@ -332,6 +341,14 @@ function showNewDialog() {
 
 function showList({ reset = false } = {}) {
   leaveCampaignScreens();
+  // Retain one already viewed text page only while navigating inside this dialog.
+  // Never reuse media, delivery controls or a read cursor from a previous view.
+  if (inbox.current && !inbox.historyError && !inbox.historyLoading) {
+    const page = inbox.messages.slice(-50);
+    inbox.previousTextPage = page.every((item) => item.kind === "text" && !item._sendRequest &&
+      (item.direction === "incoming" || item.delivery_status === "sent"))
+      ? { id: inbox.current.id, page } : null;
+  }
   resetHistory();
   ++inbox.newRequest;
   ++inbox.openRequest;
@@ -348,14 +365,15 @@ function showList({ reset = false } = {}) {
   el("inbox-title").textContent = "Сообщения";
   el("inbox-search")?.focus();
   conversations.resume({ reset });
-  void loadSummary();
 }
+
+const clockFormat = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
 
 function messageClock(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? ""
-    : new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
+    : clockFormat.format(date);
 }
 
 function attachmentTooLarge(id, attachment) {
@@ -686,6 +704,9 @@ function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = 
     }
   }
   const multipleAuthors = inbox.authorLabels.size > 1;
+  const byId = new Map(inbox.messages.map((item) => [Number(item.id), item]));
+  const byTelegram = new Map(inbox.messages.filter((item) => item.telegram_message_id != null)
+    .map((item) => [Number(item.telegram_message_id), item]));
   const rows = [...inbox.messages, ...editor.pendingInHistory()];
   const markup = rows.map((message, index) => {
     const outgoing = message.direction === "outgoing";
@@ -700,9 +721,9 @@ function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = 
       (!previous || previous.direction !== "outgoing" || previous.author_admin_telegram_id !== authorId);
     const replyId = message.reply_to_message_id ?? message._sendRequest?.reply_to_message_id;
     const quoted = replyId != null
-      ? inbox.messages.find((item) => Number(item.id) === Number(replyId))
+      ? byId.get(Number(replyId))
       : message.reply_to_telegram_message_id == null ? null
-        : inbox.messages.find((item) => Number(item.telegram_message_id) === Number(message.reply_to_telegram_message_id));
+        : byTelegram.get(Number(message.reply_to_telegram_message_id));
     const hasReply = replyId != null || message.reply_to_telegram_message_id != null ||
       message.delivery_error_code === "reply_unavailable";
     const quoteText = quoted?.text || quoted?.caption ||
@@ -835,6 +856,7 @@ function visibleIncomingIds() {
 }
 
 function reconcileFocusedHistory() {
+  inbox.previousTextPage = null;
   if (!inbox.current || !canReadHistory()) return;
   if (!inbox.historyLoading) void loadMessages({ refresh: true });
   void loadSummary();
@@ -868,6 +890,8 @@ async function openConversation(conversation, fromKeyboard = false) {
   inbox.openingUser = false;
   resetHistory();
   inbox.current = conversation;
+  if (inbox.previousTextPage?.id === conversation.id) inbox.messages = inbox.previousTextPage.page;
+  inbox.previousTextPage = null;
   el("inbox-list-screen").hidden = true;
   el("inbox-new-screen").hidden = true;
   el("inbox-history-screen").hidden = false;
@@ -878,10 +902,10 @@ async function openConversation(conversation, fromKeyboard = false) {
   const name = el("inbox-conversation-name");
   name.textContent = label(conversation.user);
   name.scrollTop = 0;
-  renderHistory();
+  const loading = loadMessages();
   if (fromKeyboard) name.focus();
   else el("inbox-text").focus();
-  await loadMessages();
+  await loading;
 }
 
 async function openForUser(userId, user, fromKeyboard) {
@@ -923,7 +947,7 @@ function openInbox() {
   back?.onClick?.(inbox.backHandler);
   back?.show?.();
   renderGroups();
-  showList({ reset: true });
+  showList();
 }
 
 function navigateBack() {
@@ -947,6 +971,7 @@ function cleanupClosedInbox({ restoreFocus = true } = {}) {
   const { backHandler, opener } = inbox;
   // A queued close event may run after the dialog has been reopened.
   if (isOpen() || !backHandler) return;
+  inbox.previousTextPage = null;
   inbox.backHandler = null;
   inbox.opener = null;
   resetHistory();
@@ -983,6 +1008,9 @@ export function configureInboxClient(client, { actorId = null } = {}) {
   if (isOpen()) closeInbox();
   else if (inbox.backHandler) cleanupClosedInbox({ restoreFocus: false });
   editor.resetSession();
+  inbox.previousTextPage = null;
+  if (client !== inbox.client) conversations.clear();
+  if (!client || actorId !== inbox.actorId) resetCampaignSession();
   inbox.client = client;
   inbox.actorId = client ? actorId : null;
   inbox.unread = 0;
@@ -990,7 +1018,6 @@ export function configureInboxClient(client, { actorId = null } = {}) {
     leaveCampaignScreens();
     cancelRequests();
     ++inbox.summaryRequest;
-    conversations.clear();
     inbox.newUsers = [];
   }
   paintBadge();
@@ -1114,6 +1141,7 @@ export function bindInbox() {
 
 export function refreshInboxFromEvent(conversationId = null, { reconnect = false } = {}) {
   if (!inbox.client) return;
+  inbox.previousTextPage = null;
   void loadSummary();
   if (!isOpen()) return;
   if (campaignsActive()) {

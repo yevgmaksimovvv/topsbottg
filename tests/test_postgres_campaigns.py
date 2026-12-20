@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from topsbottg.api import create_app
 from topsbottg.chat_outbox import MAX_CHAT_ATTEMPTS, claim_chat_outbox, settle_chat_outbox
+from topsbottg.conversations import get_or_create_conversation, lock_conversation_for_message
 from topsbottg.models import (
     AdminGrant,
     Base,
@@ -222,6 +223,7 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
     assert mixed["sent_count"] == mixed["failed_count"] == 1
     assert mixed["delivery_outcome_uncertain_count"] == 1
     recipients = mixed.pop("recipients")
+    retry_snapshot = {"retry_failed_sha256": mixed.pop("retry_failed_sha256")}
     assert [r["user_id"] for r in recipients] == ids[:2]
     assert recipients[0]["full_name"] == "Recipient 1"
     assert recipients[0]["study_group_name"] == "Группа A"
@@ -236,10 +238,10 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
 
     # Two simultaneous retry requests must never create two jobs.
     retried = await asyncio.wait_for(asyncio.gather(
-        client.post(f"{detail_url}/retry-failed", headers=headers),
-        client.post(f"{detail_url}/retry-failed", headers=headers),
+        client.post(f"{detail_url}/retry-failed", headers=headers, json=retry_snapshot),
+        client.post(f"{detail_url}/retry-failed", headers=headers, json=retry_snapshot),
     ), timeout=15)
-    assert [r.status_code for r in retried] == [200, 200]
+    assert sorted(r.status_code for r in retried) == [200, 409]
     async with factory() as session:
         assert await session.scalar(select(func.count(CampaignRecipient.id))) == 2
         assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 2
@@ -331,17 +333,13 @@ async def test_pg_campaign_failed_creation_rolls_back_every_outbox(
     import topsbottg.campaigns as campaigns
 
     client, factory, ids, a, b = postgres_campaign
-    original = campaigns.create_outgoing_message
-    calls = 0
+    original = campaigns.insert_campaign_messages
 
-    async def fail_halfway(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 4:
-            raise RuntimeError("simulated outbox insert failure")
-        return await original(*args, **kwargs)
+    async def fail_after_writing_outbox(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise RuntimeError("simulated outbox insert failure")
 
-    monkeypatch.setattr(campaigns, "create_outgoing_message", fail_halfway)
+    monkeypatch.setattr(campaigns, "insert_campaign_messages", fail_after_writing_outbox)
     with pytest.raises(RuntimeError, match="simulated outbox"):
         await client.post("/api/admin/message-campaigns", json={
             "user_ids": ids[:10], "study_group_ids": [], "text": "rollback",
@@ -350,7 +348,7 @@ async def test_pg_campaign_failed_creation_rolls_back_every_outbox(
     async with factory() as session:
         for table in (MessageCampaign, CampaignRecipient, ChatMessageOutbox, ChatMessage, Conversation):
             assert await session.scalar(select(func.count()).select_from(table)) == 0
-    monkeypatch.setattr(campaigns, "create_outgoing_message", original)
+    monkeypatch.setattr(campaigns, "insert_campaign_messages", original)
     good = await client.post("/api/admin/message-campaigns", json={
         "user_ids": ids[:10], "study_group_ids": [], "text": "rollback",
         "recipient_set_sha256": _digest(ids[:10]),
@@ -667,3 +665,266 @@ async def test_pg_confirmed_recipient_set_change_rolls_back(
         assert await session.scalar(select(func.count()).select_from(MessageCampaign)) == 1
         for table in (CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
             assert await session.scalar(select(func.count()).select_from(table)) == len(saved_ids)
+
+
+@pytest.mark.postgres
+async def test_pg_all_registered_campaign_validates_snapshot_and_replays(
+    postgres_campaign, admin_init_data, non_admin_init_data,
+):
+    client, factory, ids, a, _ = postgres_campaign
+    preview_url = "/api/admin/message-campaigns/preview"
+    create_url = "/api/admin/message-campaigns"
+    criteria = {"scope": "all_registered"}
+    headers = _headers(admin_init_data, "all-registered")
+
+    async with factory() as session:
+        extra = [
+            User(
+                telegram_id=88100 + index, full_name=f"Recipient {index + 21}",
+                study_group_id=None, registration_completed_at=datetime.now(UTC),
+            )
+            for index in range(34)
+        ]
+        replacement = User(telegram_id=88200, full_name="Incomplete registration")
+        session.add_all([
+            *extra, replacement,
+            User(telegram_id=88201, full_name=" Без ФИО ", registration_completed_at=datetime.now(UTC)),
+            User(telegram_id=88202, full_name=" ", registration_completed_at=datetime.now(UTC)),
+        ])
+        await session.commit()
+        expected = ids + [user.id for user in extra]
+        replacement_id = replacement.id
+
+    assert (await client.post(preview_url, json=criteria,
+                              headers=_headers(non_admin_init_data))).status_code == 403
+    assert (await client.post(preview_url, json={**criteria, "user_ids": ids[:1]},
+                              headers=headers)).status_code == 422
+    assert (await client.post(preview_url, json={**criteria, "study_group_ids": [a]},
+                              headers=headers)).status_code == 422
+    empty = await client.post(preview_url, json={}, headers=headers)
+    assert empty.json()["recipient_count"] == 0
+    preview = await client.post(preview_url, json=criteria, headers=headers)
+    audience = preview.json()
+    assert audience["recipient_count"] == 54
+    assert [row["user_id"] for row in audience["recipients"]] == expected
+    assert audience["recipients"][50]["study_group_name"] is None
+    body = {**criteria, "text": "Расписание", "recipient_set_sha256": audience["recipient_set_sha256"]}
+
+    async with factory() as session:
+        old_user = await session.get(User, ids[0])
+        old_user.registration_completed_at = None
+        new_user = await session.get(User, replacement_id)
+        new_user.registration_completed_at = datetime.now(UTC)
+        await session.commit()
+    assert (await client.post(create_url, headers=headers, json=body)).json() == {
+        "detail": "campaign_recipient_set_changed",
+    }
+    async with factory() as session:
+        assert await session.scalar(select(func.count(MessageCampaign.id))) == 0
+
+    expected = expected[1:] + [replacement_id]
+    body["recipient_set_sha256"] = _digest(expected)
+    results = await asyncio.wait_for(asyncio.gather(*[
+        client.post(create_url, headers=headers, json=body) for _ in range(4)
+    ]), timeout=35)
+    assert all(result.status_code == 202 for result in results)
+    assert len({result.json()["id"] for result in results}) == 1
+    campaign_id = results[0].json()["id"]
+
+    async with factory() as session:
+        assert await session.scalar(select(func.count(MessageCampaign.id))) == 1
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 54
+        assert await session.scalar(
+            select(func.count(ChatMessage.id)).where(ChatMessage.source == "campaign")
+        ) == 54
+        assert await session.scalar(select(func.count(PayoutRecipient.id))) == 0
+        new_user = await session.get(User, replacement_id)
+        new_user.registration_completed_at = None
+        await session.commit()
+    again = await client.post(create_url, headers=headers, json=body)
+    assert again.status_code == 202 and again.json()["id"] == campaign_id
+    manual = {**body, "scope": "manual"}
+    assert (await client.post(create_url, headers=headers, json=manual)).status_code == 409
+    no_digest = {field: value for field, value in body.items() if field != "recipient_set_sha256"}
+    assert (await client.post(create_url, headers=headers, json=no_digest)).status_code == 422
+    detail = await client.get(f"{create_url}/{campaign_id}", headers=headers)
+    assert [row["user_id"] for row in detail.json()["recipients"]] == expected
+
+
+@pytest.mark.postgres
+async def test_pg_large_campaign_notifies_once_and_retry_rejects_stale_failed_set(
+    postgres_campaign, admin_init_data,
+):
+    client, factory, ids, _, _ = postgres_campaign
+    async with factory() as session:
+        extra = [
+            User(
+                telegram_id=190000 + index, full_name=f"Recipient {index + 21}",
+                registration_completed_at=datetime.now(UTC),
+            )
+            for index in range(110)
+        ]
+        session.add_all(extra)
+        await session.commit()
+        ids.extend(user.id for user in extra)
+    assert len(ids) == 130
+    headers = _headers(admin_init_data, "large-campaign")
+    notifications = []
+    statements = []
+    engine = factory.kw["bind"].sync_engine
+
+    def capture_notify(_conn, _cursor, statement, params, _context, _many):
+        statements.append(statement)
+        if "pg_notify(" in statement:
+            notifications.append(params[-1])
+
+    event.listen(engine, "before_cursor_execute", capture_notify)
+    try:
+        created = await client.post("/api/admin/message-campaigns", headers=headers, json={
+            "scope": "all_registered", "text": "Расписание",
+            "recipient_set_sha256": _digest(ids),
+        })
+        assert created.status_code == 202
+        assert created.json()["recipient_count"] == 130
+        assert len(statements) <= 15, statements
+        assert notifications == ['["chat.changed",{}]']
+
+        url = f"/api/admin/message-campaigns/{created.json()['id']}"
+        retry_url = url + "/retry-failed"
+        async with factory() as session:
+            jobs = list((await session.scalars(select(ChatMessageOutbox).order_by(ChatMessageOutbox.id))).all())
+            final_job_id = jobs[-1].id
+            for job in jobs[:-1]:
+                job.status = "failed"
+            await session.commit()
+        stale = (await client.get(url, headers=headers)).json()["retry_failed_sha256"]
+
+        async with factory() as session:
+            final_job = await session.get(ChatMessageOutbox, final_job_id)
+            final_job.status = "failed"
+            final_job.outcome_uncertain = True
+            await session.commit()
+        assert (await client.post(retry_url, headers=headers, json={
+            "retry_failed_sha256": stale,
+        })).status_code == 409
+        assert (await client.post(retry_url, headers=headers)).status_code == 409
+        current = (await client.get(url, headers=headers)).json()
+        assert current["failed_count"] == 130
+        assert notifications == ['["chat.changed",{}]']
+
+        confirmation = {"retry_failed_sha256": current["retry_failed_sha256"]}
+        retried = await client.post(retry_url, headers=headers, json=confirmation)
+        assert retried.status_code == 200 and retried.json()["queued_count"] == 130
+        assert notifications == ['["chat.changed",{}]', '["chat.changed",{}]']
+
+        async with factory() as session:
+            final_job = await session.get(ChatMessageOutbox, final_job_id)
+            final_job.status = "failed"
+            await session.commit()
+        assert (await client.post(retry_url, headers=headers, json=confirmation)).status_code == 409
+        assert len(notifications) == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_notify)
+
+
+@pytest.mark.postgres
+async def test_pg_overlapping_campaigns_wait_for_the_shared_message_lock(
+    postgres_campaign, admin_init_data,
+):
+    client, factory, ids, _, _ = postgres_campaign
+    engine = factory.kw["bind"].sync_engine
+    both_attempted = asyncio.Event()
+    lock_statements = []
+    message_inserts = []
+
+    def observe(_conn, _cursor, statement, _params, _context, _many):
+        if "FOR NO KEY UPDATE" in statement:
+            lock_statements.append(statement)
+            if len(lock_statements) == 2:
+                both_attempted.set()
+        if statement.startswith("INSERT INTO chat_messages"):
+            message_inserts.append(statement)
+
+    async with factory() as session:
+        conversations = [
+            await get_or_create_conversation(session, user_id=user_id)
+            for user_id in ids[:3]
+        ]
+        await session.commit()
+        await lock_conversation_for_message(session, conversation_id=conversations[1].id)
+        body = {"user_ids": ids[:3], "text": "Расписание", "recipient_set_sha256": _digest(ids[:3])}
+        event.listen(engine, "before_cursor_execute", observe)
+        requests = asyncio.gather(*[
+            client.post("/api/admin/message-campaigns", headers=_headers(admin_init_data, key), json=body)
+            for key in ("first-overlap", "second-overlap")
+        ])
+        try:
+            await asyncio.wait_for(both_attempted.wait(), timeout=10)
+            assert not message_inserts
+        finally:
+            await session.rollback()
+            event.remove(engine, "before_cursor_execute", observe)
+            responses = await asyncio.wait_for(requests, timeout=15)
+
+    assert [response.status_code for response in responses] == [202, 202]
+    async with factory() as session:
+        assert await session.scalar(select(func.count(ChatMessage.id))) == 6
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 6
+        assert await session.scalar(select(func.count(CampaignRecipient.id))) == 6
+
+
+@pytest.mark.postgres
+async def test_pg_different_batch_boundaries_provision_before_locking(
+    postgres_campaign, admin_init_data, monkeypatch,
+):
+    import topsbottg.campaigns as campaigns
+
+    client, factory, ids, _, _ = postgres_campaign
+    async with factory() as session:
+        extra = [
+            User(telegram_id=91000 + i, full_name=f"Extra {i}", registration_completed_at=datetime.now(UTC))
+            for i in range(481)
+        ]
+        session.add_all(extra)
+        await get_or_create_conversation(session, user_id=ids[0])
+        await session.commit()
+        everyone = ids + [user.id for user in extra]
+
+    original = campaigns.lock_campaign_conversations
+    provision = campaigns.provision_campaign_conversations
+    locked = asyncio.Event()
+    overlap = asyncio.Event()
+
+    async def lock_first_batch(session, user_ids):
+        rows = await original(session, user_ids)
+        if len(user_ids) == 500:
+            # The other transaction must wait on the new conversation, not hold
+            # its unique key while waiting on our first conversation.
+            assert await session.scalar(select(Conversation.id).where(Conversation.user_id == everyone[-1]))
+            locked.set()
+            await asyncio.wait_for(overlap.wait(), timeout=10)
+        return rows
+
+    async def start_provision(session, user_ids):
+        if len(user_ids) == 2:
+            await asyncio.wait_for(locked.wait(), timeout=10)
+            overlap.set()
+        await provision(session, user_ids)
+
+    monkeypatch.setattr(campaigns, "lock_campaign_conversations", lock_first_batch)
+    monkeypatch.setattr(campaigns, "provision_campaign_conversations", start_provision)
+    pair = [everyone[0], everyone[-1]]
+    responses = await asyncio.wait_for(asyncio.gather(*[
+        client.post("/api/admin/message-campaigns", headers=_headers(admin_init_data, key), json={
+            **criteria, "text": "Расписание", "recipient_set_sha256": _digest(expected),
+        })
+        for key, criteria, expected in (
+            ("large-overlap", {"scope": "all_registered"}, everyone),
+            ("small-overlap", {"user_ids": pair}, pair),
+        )
+    ]), timeout=30)
+    assert [response.status_code for response in responses] == [202, 202]
+    async with factory() as session:
+        assert await session.scalar(select(func.count(Conversation.id))) == 501
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 503
+        assert await session.scalar(select(func.count(CampaignRecipient.id))) == 503

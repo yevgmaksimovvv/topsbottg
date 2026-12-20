@@ -58,6 +58,7 @@ for (const width of [320, 390, 768, 1280]) {
           }
           if (path === "/api/admin/payouts/72") reads++;
           const responses = {
+            "/api/admin/admin-directory": [], "/api/admin/admin-invitations": [],
             "/api/admin/me": { telegram_user_id: 123, role: "owner", is_admin: true },
             "/api/admin/events-token": { expires_in: 300 },
             "/api/admin/study-groups": [],

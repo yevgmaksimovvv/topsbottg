@@ -2,7 +2,7 @@ import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-deta
 import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { bindNotificationPosition, historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
+import { bindNotificationPosition, renderActionState, renderPreview } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -28,25 +28,24 @@ import {
 } from "./store.js";
 import {
   api,
-  isUnconfirmedWrite,
   loadPayouts,
   loadStudyGroups,
   loadUsers,
   markPaid,
   retryRecipient,
   clearPayoutSelection,
-  deleteSelectedPayout,
   refreshSelectedPayout,
   schedulePayoutsRefresh,
   selectPayout,
-  isSelectedPayoutRefreshing,
+  prepareInbox,
+  updateViewport,
+  scheduleSelectedPayoutRefresh,
   startAdminEvents,
   stopAdminEvents,
+  interruptPaymentStream,
 } from "./api.js";
 import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
-import { bindInbox, configureInboxClient, syncInboxViewport } from "./inbox.js";
-import { createInboxApiClient } from "./inbox-client.js";
 import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
 import { plural } from "./utils.js";
@@ -91,11 +90,10 @@ async function copyRecipientPhone(recipientId, payoutId) {
 
   const recipient = state.recipients.find((item) => Number(item.id) === id);
   if (
-    !recipient ||
-    state.loading.recipients ||
-    state.recipientsLoadError ||
-    state.recipientRefreshRequired[id] ||
-    isSelectedPayoutRefreshing()
+    !recipient || recipient.status !== "payment_received" ||
+    !["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status) ||
+    Number(recipient.payment_snapshot_version) <= 0 ||
+    state.paymentStreamInterrupted || state.loading.recipients || state.recipientsLoadError || state.recipientRefreshRequired[id]
   ) {
     setToast("Актуальные реквизиты недоступны. Обновите выплату.", "warning");
   } else {
@@ -121,8 +119,7 @@ async function copyRecipientPhone(recipientId, payoutId) {
         await navigator.clipboard.writeText(result.phone);
         if (state.initData !== initData) return;
         state.lastCopiedRecipientSnapshot = { recipientId: id, version: snapshotVersion };
-        if (state.recipientSnapshotChecks.get(id)?.comparedVersion !== snapshotVersion)
-          state.recipientSnapshotChecks.delete(id);
+        if (isCurrentCard()) state.recipientSnapshotChecks.delete(id);
         if (isCurrentCard()) setToast("Номер телефона скопирован", "success");
       } catch {
         if (isCurrentCard())
@@ -137,24 +134,10 @@ async function copyRecipientPhone(recipientId, payoutId) {
   renderApp();
 }
 
-async function checkRecipientSnapshot(recipientId) {
-  const id = Number(recipientId);
-  const recipient = state.recipients.find((item) => Number(item.id) === id);
-  if (!recipient || state.loading.recipients || recipient.status !== "payment_received") return;
-
-  const selectionRevision = state.payoutSelectionRevision;
-  const initData = state.initData;
-  const version = Number(recipient.payment_snapshot_version || 0);
-  const refreshed = await refreshSelectedPayout({ silent: true });
-  if (state.payoutSelectionRevision !== selectionRevision || state.initData !== initData) return;
-  const current = state.recipients.find((item) => Number(item.id) === id);
-  if (!current || current.status !== "payment_received") return;
-  state.recipientSnapshotChecks.set(id, {
-    checkedVersion: refreshed ? Number(current.payment_snapshot_version || 0) : undefined,
-    comparedVersion: version,
-    failed: !refreshed,
-  });
-  renderRecipients();
+function refreshRecipientDetails(checkId = null) {
+  const payout = state.selectedPayoutDetail?.payout;
+  if (!["sending", "sent", "partially_failed"].includes(payout?.status)) return;
+  void scheduleSelectedPayoutRefresh({ checkId, repeatIfBusy: false });
 }
 
 function bindEvents() {
@@ -171,9 +154,13 @@ function bindEvents() {
     const expander = event.target.closest?.("[data-expand-recipient]");
     if (!expander) return;
     const id = Number(expander.dataset.expandRecipient);
-    state.expandedRecipients.has(id)
-      ? state.expandedRecipients.delete(id)
-      : state.expandedRecipients.add(id);
+    if (state.expandedRecipients.delete(id)) {
+      renderRecipients();
+      return;
+    }
+    state.expandedRecipients.add(id);
+    if (state.recipients.some((recipient) =>
+      Number(recipient.id) === id && recipient.status === "payment_received")) refreshRecipientDetails(id);
     renderRecipients();
   });
   document.addEventListener("input", (event) => {
@@ -222,7 +209,9 @@ function bindEvents() {
     if (historyMenu && !historyMenu.contains(event.target)) historyMenu.open = false;
     const navigation = event.target.closest("[data-mobile-view]");
     if (navigation) {
+      const returning = state.activeMobileView !== "recipients" && navigation.dataset.mobileView === "recipients";
       state.activeMobileView = navigation.dataset.mobileView;
+      if (returning && state.expandedRecipients.size) refreshRecipientDetails();
       renderNavigation();
       return;
     }
@@ -261,58 +250,6 @@ function bindEvents() {
         case "payout-lifecycle":
           confirmPayoutLifecycle(action);
           return;
-        case "delete-payout": {
-          const payout = state.selectedPayoutDetail?.payout;
-          const historyAction = historyPayoutAction(payout?.status);
-          const menu = action.closest("[data-payout-history-menu]");
-          const payoutId = Number(payout?.id);
-          const dialog = document.getElementById("confirm-dialog");
-          if (!historyAction || !menu?.open || Number(menu.dataset.payoutHistoryMenu) !== payoutId ||
-              dialog.open || state.dialogBusy) return;
-          if (state.loading.recipients || state.recipientsLoadError) {
-            setToast(state.loading.recipients
-              ? "Дождитесь обновления статуса выплаты."
-              : "Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
-            renderApp();
-            return;
-          }
-          const expectedStatus = payout.status;
-          const initData = state.initData;
-          menu.open = false;
-          menu.querySelector("summary").focus();
-          showConfirmation({
-            title: `${historyAction.label}?`,
-            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}. ${historyAction.effect}`,
-            warning: "Записи о получателях и выплатах сохранятся. Отправленные сообщения нельзя отозвать. Переводы не отменяются.",
-            confirmLabel: historyAction.label,
-            cancelLabel: historyAction.cancelLabel,
-            pendingMessage: "Скрываем выплату…",
-            focusFallback: `[data-payout-history-menu="${payoutId}"] summary`,
-            onConfirm: async () => {
-              if (state.initData !== initData) return;
-              try {
-                await deleteSelectedPayout(payoutId, expectedStatus);
-              } catch (error) {
-                if (state.initData !== initData) return;
-                const uncertain = isUnconfirmedWrite(error);
-                if (uncertain || error.status === 409 || error.status === 404) {
-                  if (Number(state.selectedPayoutId) === payoutId) {
-                    void refreshSelectedPayout({ silent: true });
-                  }
-                  void schedulePayoutsRefresh();
-                }
-                const message = uncertain
-                  ? "Не удалось подтвердить скрытие. Проверьте историю выплат."
-                  : error.status === 404
-                    ? "Выплата больше недоступна."
-                    : error.message || "Не удалось скрыть выплату.";
-                setToast(message, "error");
-                renderApp();
-              }
-            },
-          });
-          return;
-        }
         case "open-history":
           state.activeMobileView = "payouts";
           renderNavigation();
@@ -499,8 +436,11 @@ function bindEvents() {
           clearNotification();
           renderApp();
           return;
-        case "check-recipient-snapshot":
-          await checkRecipientSnapshot(action.dataset.recipientId);
+        case "reconnect-events":
+          if (state.paymentStreamInterrupted) void startAdminEvents(true);
+          return;
+        case "refresh-recipients":
+          void scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
           return;
         case "retry-recipient": {
           const id = Number(action.dataset.recipientId);
@@ -527,9 +467,10 @@ function bindEvents() {
           const payout = state.selectedPayoutDetail?.payout;
           if (
             !recipient || !payout || state.loading.markPaid || state.loading.recipients ||
-            state.recipientsLoadError ||
+            state.paymentStreamInterrupted || state.recipientsLoadError ||
             state.recipientRefreshRequired[Number(recipient.id)] ||
-            recipient.status !== "payment_received" ||
+            recipient.status !== "payment_received" || Number(recipient.payment_snapshot_version) <= 0 ||
+            !paymentSnapshotText(recipient.payment_profile_snapshot) ||
             ["draft", "completed", "cancelled"].includes(payout.status)
           ) return;
           const confirmedPayoutId = Number(payout.id);
@@ -559,7 +500,6 @@ function bindEvents() {
     const payoutButton = event.target.closest(".payout-row[data-payout-id]");
     if (payoutButton) {
       await selectPayout(Number(payoutButton.dataset.payoutId));
-      renderApp();
       return;
     }
     if (event.target.closest("input[data-user-id]")) return;
@@ -622,7 +562,6 @@ export async function bootstrap() {
     state.composer.messageBefore;
   document.getElementById("message-after").value = state.composer.messageAfter;
   bindMessageEditors();
-  bindInbox();
   bindEvents();
   bindNotificationPosition();
   bindAdminControls();
@@ -633,14 +572,47 @@ export async function bootstrap() {
     usersScreen.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
-  bindTelegramViewportEvents(() => syncInboxViewport(syncViewportVariables));
-  window.addEventListener("pagehide", stopAdminEvents);
+  bindTelegramViewportEvents(() => updateViewport(syncViewportVariables));
+  let returnCheck = null;
+  const leaveWindow = () => { returnCheck = null; };
+  const checkOnReturn = () => {
+    if (document.hidden) return leaveWindow();
+    if (state.activeMobileView !== "recipients" || !state.expandedRecipients.size) return;
+    if (!["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status)) return;
+    // A single activation can fire visibilitychange, focus and Telegram activated.
+    // Only share a read started by this return. A later SSE event still supersedes it.
+    if (returnCheck?.revision === state.payoutSelectionRevision) return;
+    const token = { revision: state.payoutSelectionRevision };
+    returnCheck = token;
+    void scheduleSelectedPayoutRefresh().finally(() => {
+      if (returnCheck === token) returnCheck = null;
+    });
+  };
+  window.addEventListener("blur", leaveWindow);
+  window.addEventListener("focus", checkOnReturn);
+  document.addEventListener("visibilitychange", checkOnReturn);
+  try {
+    telegramWebApp()?.onEvent?.("activated", checkOnReturn);
+    telegramWebApp()?.onEvent?.("deactivated", leaveWindow);
+  } catch { /* Older clients. */ }
+  window.addEventListener("offline", interruptPaymentStream);
+  window.addEventListener("online", () => {
+    if (!state.paymentStreamInterrupted) return;
+    stopAdminEvents();
+    void startAdminEvents(true);
+  });
+  window.addEventListener("pagehide", () => {
+    interruptPaymentStream();
+    stopAdminEvents();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) void startAdminEvents(true);
+  });
   window.addEventListener("beforeunload", stopAdminEvents);
   if (!canUseApi()) return;
   void startAdminEvents();
-  const authTask = initAdminControls().then((actorId) => {
-    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api), { actorId });
-  });
+  const authTask = initAdminControls();
+  void prepareInbox(authTask);
   await Promise.allSettled([
     authTask, loadStudyGroups(), loadUsers({ reset: true }), loadPayouts(),
   ]);
