@@ -16,8 +16,8 @@ export const PAYOUT_WORKFLOW_LABELS = {
 export const RECIPIENT_STATUS_LABELS = {
   pending: "Ожидает отправки",
   sending: "Отправляется",
-  sent: "Ожидает подтверждения данных",
-  payment_required: "Нужны платёжные данные",
+  sent: "Ожидает подтверждения",
+  payment_required: "Ожидает подтверждения",
   payment_received: "\u0413\u043e\u0442\u043e\u0432 \u043a \u043e\u043f\u043b\u0430\u0442\u0435",
   paid: "Выплачено",
   failed: "Ошибка отправки",

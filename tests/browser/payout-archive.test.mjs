@@ -11,16 +11,19 @@ const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbott
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 const payout = { id: 72, status: "sent", workflow_state: "awaiting_confirmation", period_label: "01.03–14.03" };
 
-async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
+async function withHistory({ width = 320, theme = "light", deep = false } = {}, scenario) {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({ viewport: { width, height: 740 } });
     page.setDefaultTimeout(5000);
     const errors = [];
-    const deletes = [];
+    const writes = [];
     let hidden = false;
     const currentPayout = { ...payout };
     const otherPayout = { ...payout, id: 73, period_label: "15.03–31.03" };
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({ ...payout, id: 199 - index }));
+    const historyReads = [];
+    const detailReads = [];
     let holdDetails;
     let respond;
     page.on("pageerror", (error) => errors.push(error.message));
@@ -41,23 +44,29 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
     });
     await page.route("**/api/**", async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
-      if (route.request().method() === "DELETE") {
-        assert.equal(pathname, "/api/admin/payouts/72");
-        deletes.push(searchParams.get("expected_status"));
+      if (route.request().method() === "POST" && pathname.endsWith("/lifecycle/archive")) {
+        assert.equal(pathname, "/api/admin/payouts/72/lifecycle/archive");
+        writes.push(route.request().postDataJSON().status);
         return respond(route);
       }
       if (pathname === "/api/admin/payouts/72") {
+        detailReads.push(pathname);
         if (holdDetails) await holdDetails;
         if (hidden) return route.fulfill({ status: 404, json: { detail: "payout not found" } });
       }
+      if (pathname === "/api/admin/payouts") historyReads.push(searchParams.get("before_id"));
+      const payouts = hidden ? [otherPayout] : [otherPayout, currentPayout];
       const responses = {
+        "/api/admin/admin-directory": [], "/api/admin/admin-invitations": [],
         "/api/admin/me": { telegram_user_id: 123, role: "owner", is_admin: true },
         "/api/admin/events-token": { expires_in: 300 },
         "/api/admin/study-groups": [],
         "/api/admin/users": { items: [], offset: 0, has_more: false },
         "/api/admin/conversations/summary": { unread_count: 0 },
-        "/api/admin/payouts": hidden ? [otherPayout] : [currentPayout, otherPayout],
+        "/api/admin/payouts": deep && !searchParams.has("before_id") ? firstPage : payouts,
         "/api/admin/payouts/72": { payout: currentPayout, recipients: [] },
+        "/api/admin/payouts/73": { payout: otherPayout, recipients: [] },
+        "/api/admin/payouts/72/summary": currentPayout,
       };
       assert.ok(Object.hasOwn(responses, pathname), `Unexpected API route: ${pathname}`);
       return route.fulfill({ json: responses[pathname] });
@@ -66,24 +75,25 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
     await page.goto("http://payout.test/miniapp/");
     await page.locator('[data-mobile-view="payouts"]').click();
     const row = page.locator('button[data-payout-id="72"]');
+    if (deep) await page.getByRole("button", { name: "Загрузить ещё выплаты" }).click();
     await row.click();
     const more = page.locator('[data-payout-history-menu="72"] summary');
     const dialog = page.locator("#confirm-dialog");
     const back = dialog.getByRole("button", { name: "Назад" });
     const close = dialog.getByRole("button", { name: "Закрыть" });
-    const confirm = dialog.getByRole("button", { name: "Отменить и скрыть" });
+    const confirm = dialog.getByRole("button", { name: "В архив" });
     const open = async () => {
       await more.click();
-      await page.getByRole("button", { name: "Отменить и скрыть", exact: true }).click();
+      await page.getByRole("button", { name: "В архив", exact: true }).click();
       await dialog.waitFor();
     };
-    const delayDelete = () => {
+    const delayArchive = () => {
       const entered = Promise.withResolvers();
       respond = (route) => new Promise((done, reject) => {
         entered.resolve(async (status) => {
-          if (status === 204) hidden = true;
+          if (status === 200) markArchived();
           try {
-            if (status === 204) await route.fulfill({ status });
+            if (status === 200) await route.fulfill({ status, json: currentPayout });
             else if (status) await route.fulfill({ status, json: { detail: "payout_status_changed" } });
             else await route.abort();
             done();
@@ -94,8 +104,16 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
       });
       return entered.promise;
     };
+    function markArchived() {
+      if (currentPayout.status !== "cancelled") {
+        currentPayout.status = "completed";
+        currentPayout.workflow_state = "closed";
+      }
+      currentPayout.archived_at = "2026-12-20T13:00:00Z";
+    }
     await scenario({
-      page, row, more, dialog, back, close, confirm, open, delayDelete, deletes, currentPayout, otherPayout,
+      page, row, more, dialog, back, close, confirm, open, delayArchive, writes, currentPayout, otherPayout,
+      markArchived, historyReads, detailReads,
       markHidden: () => { hidden = true; },
       holdPayoutDetails: () => {
         const { promise, resolve } = Promise.withResolvers();
@@ -111,22 +129,22 @@ async function withHistory({ width = 320, theme = "light" } = {}, scenario) {
 
 for (const width of [320, 390, 768, 1280]) {
   for (const theme of ["light", "dark"]) {
-    test(`hiding a payout shows progress and blocks dismissal at ${width}px ${theme}`, async () => {
-      await withHistory({ width, theme }, async ({ page, row, more, dialog, back, close, confirm, open, delayDelete, deletes }) => {
+    test(`archiving a payout shows progress and blocks dismissal at ${width}px ${theme}`, async () => {
+      await withHistory({ width, theme }, async ({ page, row, more, dialog, back, close, confirm, open, delayArchive, writes }) => {
         await open();
         assert.equal(await back.evaluate((button) => button === document.activeElement), true);
         await page.keyboard.press("Escape");
         await dialog.waitFor({ state: "hidden" });
         await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
         assert.equal(await more.isVisible(), true);
-        assert.deepEqual(deletes, []);
+        assert.deepEqual(writes, []);
 
         await open();
-        const started = delayDelete();
+        const started = delayArchive();
         await confirm.click();
         const release = await started;
         try {
-          const progress = dialog.getByText("Скрываем выплату…", { exact: true });
+          const progress = dialog.getByText("Переносим выплату в архив…", { exact: true });
           await progress.waitFor();
           assert.equal(await progress.evaluate((element) => element === document.activeElement), true);
           for (const button of [back, close, confirm]) {
@@ -141,30 +159,32 @@ for (const width of [320, 390, 768, 1280]) {
           await page.keyboard.press("Enter");
           assert.equal(await dialog.isVisible(), true);
           assert.equal(await row.isVisible(), true);
-          assert.deepEqual(deletes, ["sent"]);
+          assert.deepEqual(writes, ["sent"]);
           const box = await dialog.boundingBox();
           assert.ok(box.x >= 0 && box.x + box.width <= width + 1);
           assert.ok(box.y >= 0 && box.y + box.height <= 741);
           await mkdir(evidence, { recursive: true });
-          await page.screenshot({ path: resolve(evidence, `payout-hide-pending-${theme}-${width}.png`) });
+          await page.screenshot({ path: resolve(evidence, `payout-archive-pending-${theme}-${width}.png`) });
         } finally {
-          await release(204);
+          await release(200);
         }
         await dialog.waitFor({ state: "hidden" });
         await row.waitFor({ state: "hidden" });
-        await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
-        assert.deepEqual(deletes, ["sent"]);
+        await page.waitForFunction(() => document.activeElement?.dataset.action === "clear-payout");
+        await page.locator(".payout-archive > summary").click();
+        await row.waitFor();
+        assert.deepEqual(writes, ["sent"]);
       });
     });
   }
 }
 
 for (const failure of [401, 403, 503, "timeout"]) {
-  test(`payout hide recovers after ${failure}`, async () => {
-    await withHistory({}, async ({ page, row, dialog, back, close, confirm, open, delayDelete, deletes }) => {
+  test(`payout archive recovers after ${failure}`, async () => {
+    await withHistory({}, async ({ page, row, dialog, back, close, confirm, open, delayArchive, writes }) => {
       if (failure === "timeout") await page.clock.install();
       await open();
-      const started = delayDelete();
+      const started = delayArchive();
       await confirm.click();
       const release = await started;
       const accessLost = failure === 401 || failure === 403;
@@ -179,7 +199,7 @@ for (const failure of [401, 403, 503, "timeout"]) {
         await release(failure);
       }
       await dialog.waitFor({ state: "hidden" });
-      assert.deepEqual(deletes, ["sent"]);
+      assert.deepEqual(writes, ["sent"]);
       if (accessLost) {
         await row.waitFor({ state: "hidden" });
         const message = failure === 401
@@ -189,24 +209,24 @@ for (const failure of [401, 403, 503, "timeout"]) {
         return;
       }
       await refreshed;
-      await page.getByText("Не удалось подтвердить скрытие. Проверьте историю выплат.", { exact: true }).waitFor();
+      await page.getByText("Действие не подтверждено. Проверьте историю выплат.", { exact: true }).waitFor();
       await open();
       assert.equal(await back.isEnabled(), true);
       assert.equal(await close.isEnabled(), true);
       assert.equal(await confirm.isEnabled(), true);
       await back.click();
       await dialog.waitFor({ state: "hidden" });
-      assert.deepEqual(deletes, ["sent"]);
+      assert.deepEqual(writes, ["sent"]);
     });
   });
 }
 
 test("status conflict unlocks the dialog during SSE refresh and requires a fresh confirmation", async () => {
-  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, currentPayout, holdPayoutDetails }) => {
+  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayArchive, writes, currentPayout, holdPayoutDetails }) => {
     await open();
-    const started = delayDelete();
+    const started = delayArchive();
     await confirm.click();
-    const releaseDelete = await started;
+    const releaseArchive = await started;
     const releaseDetails = holdPayoutDetails();
     const nextDetailRequest = () => page.waitForRequest((request) =>
       new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
@@ -214,7 +234,7 @@ test("status conflict unlocks the dialog during SSE refresh and requires a fresh
       currentPayout.status = "completed";
       currentPayout.workflow_state = "closed";
       const refreshing = nextDetailRequest();
-      await releaseDelete(409);
+      await releaseArchive(409);
       await refreshing;
       const sseRefresh = nextDetailRequest();
       await page.evaluate(() => {
@@ -224,43 +244,43 @@ test("status conflict unlocks the dialog during SSE refresh and requires a fresh
       });
       await sseRefresh;
       await dialog.waitFor({ state: "hidden" });
-      await page.getByText(/Статус выплаты изменился/).waitFor();
+      await page.getByText(/Выплата изменилась/).waitFor();
       await more.click();
-      await page.getByRole("button", { name: "Отменить и скрыть", exact: true }).click();
+      await page.getByRole("button", { name: "В архив", exact: true }).click();
       await page.getByText("Дождитесь обновления статуса выплаты.", { exact: true }).waitFor();
       assert.equal(await dialog.isVisible(), false);
       assert.equal(await row.isVisible(), true);
-      assert.deepEqual(deletes, ["sent"]);
+      assert.deepEqual(writes, ["sent"]);
     } finally {
       releaseDetails();
     }
-    await page.getByRole("button", { name: "Скрыть из истории", exact: true, includeHidden: true }).waitFor({ state: "attached" });
+    await page.locator("#history-current-context").getByText(/Закрыта/).waitFor();
     if (await more.evaluate((element) => !element.parentElement.open)) await more.click();
-    await page.getByRole("button", { name: "Скрыть из истории", exact: true }).click();
+    await page.getByRole("button", { name: "В архив", exact: true }).click();
     await dialog.waitFor();
-    assert.deepEqual(deletes, ["sent"]);
-    const retried = delayDelete();
-    await dialog.getByRole("button", { name: "Скрыть из истории", exact: true }).click();
-    await (await retried)(204);
+    assert.deepEqual(writes, ["sent"]);
+    const retried = delayArchive();
+    await dialog.getByRole("button", { name: "В архив", exact: true }).click();
+    await (await retried)(200);
     await row.waitFor({ state: "hidden" });
-    assert.deepEqual(deletes, ["sent", "completed"]);
+    assert.deepEqual(writes, ["sent", "completed"]);
   });
 });
 
 for (const moveFocus of [false, true]) {
   const target = moveFocus ? "the editor" : "the history tab";
-  test(`late 404 after a lost DELETE response leaves focus on ${target}`, async () => {
-    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails }) => {
+  test(`late 404 after a lost archive response leaves focus on ${target}`, async () => {
+    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayArchive, writes, markHidden, holdPayoutDetails }) => {
       await open();
-      const started = delayDelete();
+      const started = delayArchive();
       await confirm.click();
-      const releaseDelete = await started;
+      const releaseArchive = await started;
       const releaseDetails = holdPayoutDetails();
       const detailRequested = page.waitForRequest((request) =>
         new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
       try {
         markHidden();
-        await releaseDelete();
+        await releaseArchive();
         await detailRequested;
         await dialog.waitFor({ state: "hidden" });
         await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="72"] summary'));
@@ -275,15 +295,15 @@ for (const moveFocus of [false, true]) {
       await row.waitFor({ state: "detached" });
       const expected = moveFocus ? "#message-before" : '[data-mobile-view="payouts"]';
       assert.equal(await page.locator(expected).evaluate((element) => element === document.activeElement), true);
-      assert.deepEqual(deletes, ["sent"]);
+      assert.deepEqual(writes, ["sent"]);
       await mkdir(evidence, { recursive: true });
-      await page.screenshot({ path: resolve(evidence, `payout-hide-late-404-${moveFocus ? "editor" : "history"}.png`) });
+      await page.screenshot({ path: resolve(evidence, `payout-archive-late-404-${moveFocus ? "editor" : "history"}.png`) });
     });
   });
 }
 
 test("clearing the selected payout returns focus to history", async () => {
-  await withHistory({}, async ({ page, row, more, deletes }) => {
+  await withHistory({}, async ({ page, row, more, writes }) => {
     await more.waitFor();
     const clear = page.getByRole("button", { name: "Снять выбор", exact: true });
     await clear.focus();
@@ -291,16 +311,16 @@ test("clearing the selected payout returns focus to history", async () => {
     await more.waitFor({ state: "detached" });
     assert.equal(await page.locator('[data-mobile-view="payouts"]').evaluate((element) => element === document.activeElement), true);
     assert.equal(await row.isVisible(), true);
-    assert.deepEqual(deletes, []);
+    assert.deepEqual(writes, []);
   });
 });
 
 test("Tab focus on a neighboring payout survives background renders and a late 404", async () => {
-  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails, otherPayout }) => {
+  await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayArchive, writes, markHidden, holdPayoutDetails, otherPayout }) => {
     await open();
-    const started = delayDelete();
+    const started = delayArchive();
     await confirm.click();
-    const releaseDelete = await started;
+    const releaseArchive = await started;
     const releaseDetails = holdPayoutDetails();
     const detailRequested = page.waitForRequest((request) =>
       new URL(request.url()).pathname === "/api/admin/payouts/72" && request.method() === "GET");
@@ -318,7 +338,7 @@ test("Tab focus on a neighboring payout survives background renders and a late 4
     };
     try {
       markHidden();
-      await releaseDelete();
+      await releaseArchive();
       await detailRequested;
       await dialog.waitFor({ state: "hidden" });
       await row.waitFor({ state: "detached" });
@@ -332,14 +352,14 @@ test("Tab focus on a neighboring payout survives background renders and a late 4
     await more.waitFor({ state: "detached" });
     await assertNeighborFocused();
     await refreshNeighbor("17.03–31.03");
-    assert.deepEqual(deletes, ["sent"]);
+    assert.deepEqual(writes, ["sent"]);
   });
 });
 
 for (const moveToEditor of [false, true]) {
   const target = moveToEditor ? "the editor" : "the next payout";
   test(`a queued dialog close leaves keyboard focus on ${target}`, async () => {
-    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayDelete, deletes, markHidden, holdPayoutDetails }) => {
+    await withHistory({}, async ({ page, row, more, dialog, confirm, open, delayArchive, writes, markHidden, holdPayoutDetails }) => {
       await dialog.evaluate((node) => {
         // Hold delivery of the native close event while the keyboard moves focus.
         node.addEventListener("close", (event) => {
@@ -348,15 +368,15 @@ for (const moveToEditor of [false, true]) {
         }, { capture: true, once: true });
       });
       await open();
-      const started = delayDelete();
+      const started = delayArchive();
       await confirm.click();
-      const releaseDelete = await started;
+      const releaseArchive = await started;
       const releaseDetails = holdPayoutDetails();
       const neighbor = page.locator('button[data-payout-id="73"]');
       const editor = page.locator("#message-before");
       try {
         markHidden();
-        await releaseDelete();
+        await releaseArchive();
         await dialog.waitFor({ state: "hidden" });
         await page.locator("#confirm-dialog[data-close-held]").waitFor({ state: "attached" });
         await row.waitFor({ state: "detached" });
@@ -378,7 +398,31 @@ for (const moveToEditor of [false, true]) {
       await more.waitFor({ state: "detached" });
       const focused = moveToEditor ? editor : neighbor;
       assert.equal(await focused.evaluate((node) => node === document.activeElement), true);
-      assert.deepEqual(deletes, ["sent"]);
+      assert.deepEqual(writes, ["sent"]);
     });
   });
 }
+
+test("an archive event updates a nonselected item on a deeper history page", async () => {
+  await withHistory({ deep: true }, async ({ page, row, markArchived, historyReads, detailReads }) => {
+    await page.locator('button[data-payout-id="73"]').click();
+    await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+    assert.deepEqual(historyReads, [null, "100"]);
+    assert.equal(detailReads.length, 1);
+    markArchived();
+    await page.evaluate(() => {
+      for (const type of ["payout_changed", "payouts_changed"]) {
+        window.testEvents.dispatchEvent(new MessageEvent(type, {
+          data: JSON.stringify({ payout_id: 72, reason: "archive_payout" }),
+        }));
+      }
+    });
+    const archive = page.locator(".payout-archive");
+    await archive.locator("summary").click();
+    assert.equal(await archive.locator(row).count(), 1);
+    await row.getByText("Закрыта", { exact: true }).waitFor();
+    assert.deepEqual(historyReads, [null, "100"]);
+    assert.equal(detailReads.length, 1);
+    await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+  });
+});

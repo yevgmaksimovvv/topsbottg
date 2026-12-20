@@ -419,6 +419,7 @@ class Payout(Base, TimestampMixin):
     create_idempotency_key: Mapped[str | None] = mapped_column(String(128))
     create_payload_digest: Mapped[str | None] = mapped_column(String(64))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
 

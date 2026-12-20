@@ -16,7 +16,7 @@ from sqlalchemy import and_, delete, event, exists, func, or_, select, text, upd
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from topsbottg import payment_profiles
 from topsbottg.access import require_admin
@@ -288,43 +288,31 @@ class InvalidAdditionalRecipients(ValueError):
 
 def payout_workflow_state(payout: Payout, recipients: list[PayoutRecipient]) -> str:
     """Compute the business lifecycle separately from the delivery status."""
+    return payout_workflow_from_statuses(payout, {recipient.status for recipient in recipients})
+
+
+def payout_workflow_from_statuses(payout: Payout, statuses: set[str]) -> str:
+    active_statuses = statuses - {RecipientStatus.cancelled.value}
     if payout.status == PayoutStatus.cancelled.value:
         return "cancelled"
     if payout.status == PayoutStatus.completed.value:
-        active = [recipient for recipient in recipients if recipient.status != RecipientStatus.cancelled.value]
-        if active and all(recipient.status == RecipientStatus.paid.value for recipient in active):
-            return "paid"
-        return "closed"
+        return "paid" if active_statuses == {RecipientStatus.paid.value} else "closed"
     if payout.status == PayoutStatus.draft.value:
         return "draft"
     if payout.status == PayoutStatus.sending.value:
         return "sending"
-    if not recipients:
+    if not statuses:
         return "no_recipients"
-    cancelled = RecipientStatus.cancelled.value
-    active_recipients = [recipient for recipient in recipients if recipient.status != cancelled]
-    statuses = {recipient.status for recipient in active_recipients}
-    allowed = {
-        RecipientStatus.pending.value,
-        RecipientStatus.sending.value,
-        RecipientStatus.sent.value,
-        RecipientStatus.payment_required.value,
-        RecipientStatus.payment_received.value,
-        RecipientStatus.paid.value,
-    }
-    unknown = statuses - allowed - {RecipientStatus.failed.value}
+    unknown = active_statuses - {status.value for status in RecipientStatus}
     if unknown:
         raise ValueError(f"unsupported recipient status in payout: {sorted(unknown)}")
-    if any(recipient.status == RecipientStatus.failed.value for recipient in active_recipients):
+    if RecipientStatus.failed.value in active_statuses:
         return "delivery_errors"
-    if not active_recipients:
+    if not active_statuses:
         return "no_active_recipients"
-    if all(recipient.status == RecipientStatus.paid.value for recipient in active_recipients):
+    if active_statuses == {RecipientStatus.paid.value}:
         return "paid"
-    if (
-        statuses <= {RecipientStatus.payment_received.value, RecipientStatus.paid.value}
-        and RecipientStatus.payment_received.value in statuses
-    ):
+    if active_statuses <= {RecipientStatus.payment_received.value, RecipientStatus.paid.value}:
         return "ready_for_payment"
     return "awaiting_confirmation"
 
@@ -969,6 +957,43 @@ async def complete_payout(
     return payout
 
 
+async def archive_payout(
+    session: AsyncSession,
+    payout: Payout,
+    *,
+    actor_telegram_id: int,
+    confirmation: PayoutLifecycleConfirmation,
+) -> Payout:
+    # Called under the send lock and payout row lock, which also serializes mark-paid.
+    if payout.archived_at is not None:
+        return payout
+    await _verify_payout_lifecycle_confirmation(session, payout, confirmation)
+    previous = payout.status
+    if previous in {PayoutStatus.sent.value, PayoutStatus.partially_failed.value}:
+        payout.status = PayoutStatus.completed.value
+    elif previous not in {PayoutStatus.completed.value, PayoutStatus.cancelled.value}:
+        detail = "payout_sending" if previous == PayoutStatus.sending.value else "payout_archive_draft"
+        raise PayoutLifecycleConflict(detail)
+    payout.archived_at = utcnow()
+    await session.flush()
+    await log_audit(
+        session,
+        actor_telegram_id=actor_telegram_id,
+        action="archive_payout",
+        entity_type="payout",
+        entity_id=str(payout.id),
+        metadata={"previous_status": previous},
+    )
+    queue_admin_events(
+        session,
+        [
+            (ADMIN_EVENT_PAYOUT_CHANGED, {"payout_id": payout.id, "reason": "archive_payout"}),
+            (ADMIN_EVENT_PAYOUTS_CHANGED, {"payout_id": payout.id, "reason": "archive_payout"}),
+        ],
+    )
+    return payout
+
+
 class PayoutRecipientSetConflict(ValueError):
     def __init__(self, code: str, preview: PayoutSendPreviewOut):
         super().__init__(code)
@@ -1582,7 +1607,7 @@ async def list_payouts(
 async def get_payout_recipients(session: AsyncSession, payout_id: int) -> list[PayoutRecipient]:
     stmt = (
         select(PayoutRecipient)
-        .options(selectinload(PayoutRecipient.user))
+        .options(joinedload(PayoutRecipient.user))
         .where(PayoutRecipient.payout_id == payout_id)
         .order_by(PayoutRecipient.id.asc())
     )
@@ -1590,15 +1615,20 @@ async def get_payout_recipients(session: AsyncSession, payout_id: int) -> list[P
     return list(rows)
 
 
-async def get_payout_recipients_for_payouts(session: AsyncSession, payout_ids: Sequence[int]) -> list[PayoutRecipient]:
+async def count_payout_recipients_by_status(
+    session: AsyncSession, payout_ids: Sequence[int]
+) -> dict[int, dict[str, int]]:
     if not payout_ids:
-        return []
-    rows = await session.scalars(
-        select(PayoutRecipient)
+        return {}
+    rows = await session.execute(
+        select(PayoutRecipient.payout_id, PayoutRecipient.status, func.count())
         .where(PayoutRecipient.payout_id.in_(payout_ids))
-        .order_by(PayoutRecipient.payout_id, PayoutRecipient.id)
+        .group_by(PayoutRecipient.payout_id, PayoutRecipient.status)
     )
-    return list(rows)
+    counts: dict[int, dict[str, int]] = {}
+    for payout_id, status, count in rows:
+        counts.setdefault(payout_id, {})[status] = count
+    return counts
 
 
 async def get_latest_active_recipient(session: AsyncSession, user_id: int) -> PayoutRecipient | None:
@@ -1810,6 +1840,8 @@ async def delete_payout(
     if locked_payout is None or locked_payout.deleted_at is not None:
         raise ValueError("payout not found")
     payout = locked_payout
+    if payout.archived_at is not None:
+        raise PayoutLifecycleConflict("payout_archived")
     if payout.status == PayoutStatus.sending.value:
         raise PayoutLifecycleConflict("payout_sending")
     if payout.status != expected_status:

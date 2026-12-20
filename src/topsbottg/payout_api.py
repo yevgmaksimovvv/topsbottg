@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import Literal, Protocol
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -48,20 +49,21 @@ from topsbottg.services import (
     PayoutSendKeyConflict,
     SnapshotVersionConflict,
     add_recipients,
+    archive_payout,
     cancel_payout,
     cancel_recipient,
     complete_payout,
+    count_payout_recipients_by_status,
     create_payout,
     delete_payout,
     format_payout_period_label,
     get_latest_replies_for_recipients,
     get_payout,
     get_payout_recipients,
-    get_payout_recipients_for_payouts,
     list_payouts,
     mark_paid,
     payout_send_lock,
-    payout_workflow_state,
+    payout_workflow_from_statuses,
     preview_payout_send,
     retry_failed_recipient,
     send_additional_payout,
@@ -70,9 +72,16 @@ from topsbottg.services import (
 )
 
 
-def serialize_payout(payout: Payout, recipients: list[PayoutRecipient] | None = None) -> PayoutOut:
-    recipients = recipients or []
-    active = [recipient for recipient in recipients if recipient.status != "cancelled"]
+def serialize_payout(
+    payout: Payout,
+    recipients: list[PayoutRecipient] | None = None,
+    *,
+    counts: dict[str, int] | None = None,
+) -> PayoutOut:
+    if counts is None:
+        counts = Counter(recipient.status for recipient in recipients or [])
+    total = sum(counts.values())
+    cancelled = counts.get("cancelled", 0)
     return PayoutOut(
         id=payout.id,
         period_start_day=payout.period_start_day,
@@ -89,16 +98,17 @@ def serialize_payout(payout: Payout, recipients: list[PayoutRecipient] | None = 
         message_before_period=payout.message_before_period,
         message_after_period=payout.message_after_period,
         status=payout.status,
-        workflow_state=payout_workflow_state(payout, recipients),
-        paid_recipient_count=sum(recipient.status == "paid" for recipient in recipients),
-        recipient_count=len(recipients),
-        active_recipient_count=len(active),
-        ready_for_payment_count=sum(recipient.status == "payment_received" for recipient in active),
+        archived_at=payout.archived_at,
+        workflow_state=payout_workflow_from_statuses(payout, set(counts)),
+        paid_recipient_count=counts.get("paid", 0),
+        recipient_count=total,
+        active_recipient_count=total - cancelled,
+        ready_for_payment_count=counts.get("payment_received", 0),
         awaiting_confirmation_count=sum(
-            recipient.status in {"pending", "sending", "sent", "payment_required"} for recipient in active
+            counts.get(status, 0) for status in ("pending", "sending", "sent", "payment_required")
         ),
-        delivery_error_count=sum(recipient.status == "failed" for recipient in active),
-        cancelled_recipient_count=len(recipients) - len(active),
+        delivery_error_count=counts.get("failed", 0),
+        cancelled_recipient_count=cancelled,
         created_by_telegram_id=payout.created_by_telegram_id,
         created_at=payout.created_at,
         updated_at=payout.updated_at,
@@ -182,10 +192,8 @@ def register_payout_routes(
             actor_telegram_id=actor_telegram_id,
         )
         payout_rows = await list_payouts(session, limit=limit, offset=offset, before_id=before_id)
-        grouped_recipients: dict[int, list[PayoutRecipient]] = {}
-        for recipient in await get_payout_recipients_for_payouts(session, [payout.id for payout in payout_rows]):
-            grouped_recipients.setdefault(recipient.payout_id, []).append(recipient)
-        payouts = [serialize_payout(payout, grouped_recipients.get(payout.id, [])) for payout in payout_rows]
+        counts = await count_payout_recipients_by_status(session, [payout.id for payout in payout_rows])
+        payouts = [serialize_payout(payout, counts=counts.get(payout.id, {})) for payout in payout_rows]
         log_event(
             logger,
             "INFO",
@@ -282,6 +290,19 @@ def register_payout_routes(
                 serialize_recipient(recipient, latest_reply=replies.get(recipient.id)) for recipient in recipients
             ],
         }
+
+    @app.get("/api/admin/payouts/{payout_id}/summary")
+    async def admin_payout_summary(
+        payout_id: int,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> PayoutOut:
+        await _require_admin(x_telegram_init_data, settings, session)
+        payout = await get_payout(session, payout_id)
+        if payout is None:
+            raise HTTPException(status_code=404, detail="payout not found")
+        counts = await count_payout_recipients_by_status(session, [payout_id])
+        return serialize_payout(payout, counts=counts.get(payout_id, {}))
 
     # Check administration rights before validating lifecycle confirmation data.
     async def require_payout_lifecycle_admin(
@@ -664,6 +685,29 @@ def register_payout_routes(
         telegram_id: int = Depends(require_payout_lifecycle_admin),
     ) -> PayoutOut:
         return await update_payout_lifecycle(payout_id, session, telegram_id, "cancel")
+
+    @app.post("/api/admin/payouts/{payout_id}/lifecycle/archive")
+    async def admin_archive_payout(
+        payout_id: int,
+        confirmation: PayoutLifecycleConfirmation,
+        session: AsyncSession = Depends(get_session),
+        telegram_id: int = Depends(require_payout_lifecycle_admin),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> PayoutOut:
+        async with payout_send_lock(payout_id, session):
+            payout = await get_payout(session, payout_id, for_update=True)
+            await _require_admin(x_telegram_init_data, settings, session, lock_grant=True)
+            if payout is None:
+                raise HTTPException(status_code=404, detail="payout not found")
+            try:
+                payout = await archive_payout(
+                    session, payout, actor_telegram_id=telegram_id, confirmation=confirmation,
+                )
+            except PayoutLifecycleConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await session.refresh(payout)
+        counts = await count_payout_recipients_by_status(session, [payout.id])
+        return serialize_payout(payout, counts=counts.get(payout.id, {}))
 
     @app.post("/api/admin/payouts/{payout_id}/lifecycle/{operation}")
     async def admin_confirm_payout_lifecycle(

@@ -226,7 +226,7 @@ for (const width of [320, 390, 768, 1280]) {
         await selectedPayout(page, true);
         assert.equal(await history.isVisible(), true);
         assert.equal(await history.locator('[data-action="clear-payout"]').count(), 1);
-        assert.equal(await history.locator('[data-action="delete-payout"]').count(), 1);
+        assert.equal(await history.locator('[data-operation="archive"]').count(), 1);
         await page.screenshot({ path: resolve(evidence, `history-selected-${width}-${theme}.png`) });
         await page.locator('[data-mobile-view="recipients"]').click();
         assert.equal(await page.locator("#recipient-summary").isVisible(), true);

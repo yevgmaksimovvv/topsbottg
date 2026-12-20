@@ -192,6 +192,7 @@ class PayoutOut(BaseModel):
     message_before_period: str | None = None
     message_after_period: str | None = None
     status: str
+    archived_at: datetime | None = None
     workflow_state: Literal[
         "draft", "sending", "no_recipients", "delivery_errors", "no_active_recipients",
         "paid", "ready_for_payment", "awaiting_confirmation", "closed", "cancelled",

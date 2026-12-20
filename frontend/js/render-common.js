@@ -16,7 +16,7 @@ export function renderPayoutsInto(id = "payouts-list") {
   const list = [...state.payouts].sort((a, b) => Number(b.id) - Number(a.id));
   $("payouts-state").textContent = !canUseApi()
     ? "Откройте приложение через Telegram, чтобы загрузить историю."
-    : state.loading.payouts
+    : state.loading.payouts && !list.length
       ? "Загрузка выплат…"
       : state.payoutsLoadError
         ? `Не удалось загрузить историю выплат. ${state.payoutsLoadError}`
@@ -25,18 +25,31 @@ export function renderPayoutsInto(id = "payouts-list") {
           : "Выплат пока нет.";
   const active = document.activeElement;
   const focusedButton = root.contains(active) ? active : null;
-  root.innerHTML = list
-    .map(
-      (p) =>
-        `<button type="button" class="payout-row" data-payout-id="${Number(p.id)}"><span class="payout-main"><strong>#${Number(p.id)} · ${escapeHtml(payoutPeriodLabel(p) || "Период не задан")}</strong><span>${escapeHtml(nameFor(PAYOUT_WORKFLOW_LABELS, p.workflow_state))}</span><small>${payoutProgress(p)}</small></span><span class="current-marker">${Number(p.id) === Number(state.selectedPayoutId) ? "Текущая" : "Выбрать"}</span></button>`,
-    )
-    .join("") + (state.payoutsHasMore
-      ? '<button type="button" class="button button-quiet" data-action="load-more-payouts">Загрузить ещё выплаты</button>'
-      : "");
+  const wasArchiveOpen = root.querySelector(".payout-archive")?.open;
+  const activeRows = [];
+  const archivedRows = [];
+  for (const p of list) {
+    const rows = p.archived_at ? archivedRows : activeRows;
+    rows.push(
+      `<button type="button" class="payout-row" data-payout-id="${Number(p.id)}"><span class="payout-main"><strong>#${Number(p.id)} · ${escapeHtml(payoutPeriodLabel(p) || "Период не задан")}</strong><span>${escapeHtml(nameFor(PAYOUT_WORKFLOW_LABELS, p.workflow_state))}</span><small>${payoutProgress(p)}</small></span><span class="current-marker">${Number(p.id) === Number(state.selectedPayoutId) ? "Текущая" : "Выбрать"}</span></button>`,
+    );
+  }
+  const archiveOpen = Boolean(wasArchiveOpen || (focusedButton?.dataset.payoutId &&
+    list.some((p) => p.archived_at && Number(p.id) === Number(focusedButton.dataset.payoutId))));
+  const archive = archivedRows.length
+    ? `<details class="payout-archive"${archiveOpen ? " open" : ""}><summary>Архив</summary>${archivedRows.join("")}</details>`
+    : "";
+  const markup = activeRows.join("") + archive + (state.payoutsHasMore
+    ? '<button type="button" class="button button-quiet" data-action="load-more-payouts">Загрузить ещё выплаты</button>'
+    : "");
+  // Preserve focus and the expanded archive on unrelated updates.
+  if (root.dataset.renderMarkup === markup) return;
+  root.dataset.renderMarkup = markup;
+  root.innerHTML = markup;
   if (focusedButton) {
     const selector = focusedButton.dataset.payoutId
       ? `[data-payout-id="${Number(focusedButton.dataset.payoutId)}"]`
-      : '[data-action="load-more-payouts"]';
+      : focusedButton.matches('summary') ? '.payout-archive > summary' : '[data-action="load-more-payouts"]';
     const target = root.querySelector(selector) || document.querySelector('[data-mobile-view="payouts"]');
     target?.focus({ preventScroll: true });
   }
@@ -45,13 +58,13 @@ export function renderPayouts() {
   renderPayoutsInto();
 }
 export const PAYOUT_LIFECYCLE_ACTIONS = {
-  close: {
-    label: "Закрыть выплату",
-    allowed: ["sent", "partially_failed"],
-    result: "completed",
-    effect: "Дорассылка и отметка оплаты станут недоступны. Статусы оплаты сохранятся.",
-    progress: "Закрываем выплату…",
-    success: "закрыта",
+  archive: {
+    label: "В архив",
+    allowed: ["sent", "partially_failed", "completed", "cancelled"],
+    effect: "Выплата будет закрыта и перенесена в архив. Дорассылка и отметка оплаты станут недоступны.",
+    warning: "Неоплаченные получатели останутся неоплаченными.",
+    progress: "Переносим выплату в архив…",
+    success: "в архиве",
   },
   cancel: {
     label: "Отменить выплату",
@@ -63,31 +76,6 @@ export const PAYOUT_LIFECYCLE_ACTIONS = {
     success: "отменена",
   },
 };
-
-export function historyPayoutAction(status) {
-  switch (status) {
-    case "draft":
-      return {
-        label: "Скрыть черновик",
-        effect: "Черновик будет скрыт из истории. Открыть его снова и продолжить подготовку не получится.",
-      };
-    case "sent":
-    case "partially_failed":
-      return {
-        label: "Отменить и скрыть",
-        cancelLabel: "Назад",
-        effect: "Выплата будет отменена и скрыта из истории. Продолжить её или дорассылать сообщения не получится.",
-      };
-    case "completed":
-    case "cancelled":
-      return {
-        label: "Скрыть из истории",
-        effect: "Выплата будет скрыта из истории. Её статус останется прежним.",
-      };
-    default:
-      return null;
-  }
-}
 
 export function renderCurrentPayout() {
   const p = state.selectedPayoutDetail?.payout;
@@ -102,31 +90,26 @@ export function renderCurrentPayout() {
       if (hadFocus) document.querySelector('[data-mobile-view="payouts"]')?.focus();
     } else {
       history.classList.remove("hidden");
-      const contextKey = `${Number(p.id)}:${p.status}`;
+      const contextKey = `${Number(p.id)}:${p.status}:${Boolean(p.archived_at)}`;
       if (history.dataset.payoutContext !== contextKey) {
         const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);
-        const action = historyPayoutAction(p.status);
         const transitions = Object.entries(PAYOUT_LIFECYCLE_ACTIONS)
-          .filter(([, transition]) => transition.allowed.includes(p.status));
+          .filter(([, transition]) => !p.archived_at && transition.allowed.includes(p.status));
         history.dataset.payoutContext = contextKey;
         history.innerHTML = `
           <span></span>
           <div class="history-payout-actions">
             <button type="button" class="button button-quiet" data-action="clear-payout">Снять выбор</button>
-            <details class="history-payout-menu" data-payout-history-menu="${Number(p.id)}">
+            ${transitions.length ? `<details class="history-payout-menu" data-payout-history-menu="${Number(p.id)}">
               <summary class="button button-quiet" aria-label="Ещё действия">Ещё</summary>
               <div class="history-payout-menu-content">
                 ${transitions.map(([operation, transition]) =>
                   `<button type="button" class="button button-quiet" data-action="payout-lifecycle" data-operation="${operation}">${transition.label}</button>`
                 ).join("")}
-                ${!transitions.length && !action ? "<span>Действий нет.</span>" : ""}
-                ${action
-                  ? `<button type="button" class="button button-quiet" data-action="delete-payout">${action.label}</button>`
-                  : ""}
               </div>
-            </details>
+            </details>` : ""}
           </div>`;
-        if (menuHadFocus) history.querySelector("summary").focus();
+        if (menuHadFocus) (history.querySelector("summary") || history.querySelector('[data-action="clear-payout"]')).focus();
       }
       history.firstElementChild.textContent = label;
     }

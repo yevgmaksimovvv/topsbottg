@@ -736,8 +736,15 @@ textarea::placeholder {
   font-size: 13px;
 }
 .filter-button.active {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--text);
+  border-color: currentColor;
+  background: var(--surface);
+  font-weight: 600;
+}
+.payout-archive > summary {
+  cursor: pointer;
+  padding: 10px 0;
+  font-weight: 600;
 }
 .recipient-row {
   border-bottom: 1px solid var(--border);
@@ -769,8 +776,17 @@ textarea::placeholder {
   text-align: center;
 }
 .badge-ready {
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--border);
+  color: #a9d8ff;
+  background: #193956;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+:root[data-theme="light"] .badge-ready {
+  color: #144f84;
+  background: #e6f3ff;
+}
+.badge-ready::before {
+  content: "◆" / "";
+  margin-inline-end: 4px;
 }
 .recipient-row .badge-success::before {
   content: "✓" / "";

@@ -226,6 +226,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
         (method === "POST" && path === "/api/admin/events-token") ||
         (method === "GET" && path === "/api/admin/users") ||
         (method === "GET" && path === "/api/admin/study-groups") ||
+        (method === "GET" && ["/api/admin/admin-directory", "/api/admin/admin-invitations"].includes(path)) ||
         (method === "GET" && path === "/api/admin/me") ||
         (method === "GET" && path === "/api/admin/conversations/summary") ||
         ((method === "GET" || method === "POST") && path === "/api/admin/payouts") ||
@@ -285,6 +286,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
       let data = {};
       if (path.endsWith("/events-token")) data = { token: "browser-test" };
       else if (path.endsWith("/conversations/summary")) data = { unread_count: 0 };
+      else if (["/api/admin/admin-directory", "/api/admin/admin-invitations"].includes(path)) data = [];
       else if (path.endsWith("/admin/me"))
         data = { telegram_user_id: 123, is_admin: true, role: "owner" };
       else if (path.endsWith("/admin/study-groups"))
@@ -888,8 +890,8 @@ test("Mini App payout selection", async () => {
     await page.locator('input[data-user-id="2"]').check();
     await page.locator('input[data-user-id="3"]').check();
     await assertVisibleSelection([2, 3]);
-    assert.equal(await page.locator('[data-user-row="1"] .user-group').innerText(), "Группа не указана");
-    assert.equal(await page.locator('[data-user-row="2"] .user-group').innerText(), "Группа: М3О-207СВ-25");
+    assert.equal(await page.locator('[data-user-row="1"] .user-group').innerText(), "Без группы");
+    assert.equal(await page.locator('[data-user-row="2"] .user-group').innerText(), "М3О-207СВ-25");
     await page.locator("#users-group-filter").selectOption("1");
     await page.locator('[data-user-row="2"]').waitFor();
     await page.waitForFunction(() => document.querySelectorAll('[data-user-row="3"]').length === 0);
@@ -1108,16 +1110,15 @@ test("Mini App responsive lists and recipient details", async () => {
     assert.equal(await clipboard(), "+79110073893");
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
 
-    const verifySnapshot = page.getByRole("button", { name: "Сверить реквизиты" });
+    const refreshVisible = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     const checkMessage = page.locator("#snapshot-check-501");
-    await verifySnapshot.click();
-    await checkMessage.getByText("Версия совпала на момент сверки.", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Сверить реквизиты" }).count(), 0);
 
     const unavailableSnapshot = delayNextRequest("/api/admin/payouts/38/recipients");
     unavailableSnapshot.release({ status: 503, detail: "Recipient refresh unavailable" });
-    await verifySnapshot.click();
-    await checkMessage.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
-
+    await refreshVisible();
+    await checkMessage.getByText("Не удалось обновить реквизиты.", { exact: false }).waitFor();
+    assert.equal(await copyPhone.isDisabled(), true);
     const replacementDetails = "Банк Пример · +79000000011";
     updateHistoricalRecipients((recipients) => recipients.map((recipient) =>
       recipient.id === 501 ? {
@@ -1126,7 +1127,7 @@ test("Mini App responsive lists and recipient details", async () => {
         payment_profile_snapshot: { raw_payment_details: replacementDetails },
       } : recipient,
     ));
-    await verifySnapshot.click();
+    await checkMessage.getByRole("button", { name: "Повторить" }).click();
     await checkMessage.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
     assert.equal(await cardDetails.textContent(), replacementDetails);
     assert.equal(await clipboard(), "+79110073893");
@@ -1151,10 +1152,9 @@ test("Mini App responsive lists and recipient details", async () => {
     notifySnapshotChange();
     await refreshStarted;
     try {
-      await copyPhone.click();
-      await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
+      assert.equal(await copyPhone.isDisabled(), true);
       assert.equal(await clipboard(), "+79110073893");
-      assert.equal(await cardDetails.textContent(), replacementDetails);
+      assert.equal(await cardDetails.count(), 0);
     } finally {
       pendingSnapshot.release();
     }
@@ -1274,7 +1274,7 @@ test("Mini App responsive lists and recipient details", async () => {
     assert.equal(await page.locator('[data-recipient-row="729"]').count(), 0);
     assert.deepEqual(
       await page.locator("#recipient-summary .stat strong").allTextContents(),
-      ["32", "1", "2", "0"],
+      ["32", "1", "0", "2", "0"],
     );
     assert.ok(
       (await page.locator("[data-recipient-row]").evaluateAll((rows) => rows.map((row) => row.dataset.recipientRow).indexOf("502"))) >
@@ -1426,10 +1426,15 @@ test("Mini App send and payment confirmation", async (t) => {
       });
 
     // A stale failure after a successful selection must not replace current state or toast.
+    await selectPayout(40);
+    await waitForPayoutContext(40);
     const staleFailure = delayNextRequest("/api/admin/payouts/38");
     await selectPayout(38);
     await selectPayout(40);
     await waitForPayoutContext(40);
+    const detailCount = requestLog.filter(({ path }) => path === "/api/admin/payouts/40").length;
+    await page.locator('.payout-row[data-payout-id="40"]').click();
+    assert.equal(requestLog.filter(({ path }) => path === "/api/admin/payouts/40").length, detailCount);
     const toastBeforeStaleFailure = await page.locator("#toast").innerText();
     const staleFailureResponse = page.waitForResponse(
       (response) => new URL(response.url()).pathname === "/api/admin/payouts/38",
@@ -1442,6 +1447,8 @@ test("Mini App send and payment confirmation", async (t) => {
     assert.doesNotMatch(await page.locator("#toast").getAttribute("class"), /toast-error/);
 
     // A stale success must stop before requesting recipients or updating the current payout.
+    await selectPayout(38);
+    await waitForPayoutContext(38);
     const staleSuccess = delayNextRequest("/api/admin/payouts/40");
     const recipients40Before = requestLog.filter(
       ({ path }) => path === "/api/admin/payouts/40/recipients",
@@ -1462,6 +1469,8 @@ test("Mini App send and payment confirmation", async (t) => {
     );
 
     // The previous request finishing while the new request is pending cannot clear its loading state.
+    await selectPayout(40);
+    await waitForPayoutContext(40);
     const oldWhileNewLoading = delayNextRequest("/api/admin/payouts/38");
     await selectPayout(38);
     const newPayoutLoading = delayNextRequest("/api/admin/payouts/40");
@@ -1482,6 +1491,8 @@ test("Mini App send and payment confirmation", async (t) => {
     await waitForPayoutContext(40);
 
     // Errors belonging to the selected payout remain visible.
+    await selectPayout(38);
+    await waitForPayoutContext(38);
     const currentFailure = delayNextRequest("/api/admin/payouts/40");
     await selectPayout(40);
     const currentFailureResponse = page.waitForResponse(
@@ -1533,9 +1544,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.locator('[data-mobile-view="recipients"]').click();
     assert.equal(await copyPhone.count(), 0);
     await page.locator('[data-expand-recipient="940"]').click();
-    await page.locator('[data-copy-recipient="940"]').click();
-    await waitForToast("Номер телефона скопирован");
-    assert.equal(await clipboard(), "+79110000002");
+    assert.equal(await page.locator('[data-copy-recipient="940"]').count(), 0);
 
     // Failed send for #39 is reported when that payout is opened again and leaves #40's selection intact.
     payouts.find((payout) => payout.id === 39).status = "draft";
@@ -1605,7 +1614,7 @@ test("Mini App send and payment confirmation", async (t) => {
     assert.ok(await page.locator("#toast").isHidden());
     assert.match(await page.locator("#recipients-context").innerText(), /Текущая: #40/);
     assert.equal(await page.locator('[data-recipient-row="940"]').count(), 1);
-    assert.deepEqual(await page.locator("#recipient-summary .stat strong").allTextContents(), ["1", "0", "0", "0"]);
+    assert.deepEqual(await page.locator("#recipient-summary .stat strong").allTextContents(), ["1", "0", "0", "0", "0"]);
     assert.deepEqual((await readPayoutState()).selectedUsers, [2, 3]);
     assert.deepEqual((await readPayoutState()).selectedUsersByPayout40, [2, 3]);
     assert.deepEqual((await readPayoutState()).recipientIds, [940]);
@@ -1978,7 +1987,7 @@ test("Mini App send and payment confirmation", async (t) => {
     assert.equal(await page.locator('[data-recipient-row="501"] .badge').innerText(), "Готов к оплате");
     assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Updated details/);
     assert.match(await page.locator('[data-recipient-row="501"] .field-error').innerText(), /Сверьте уже выполненный перевод.*Не переводите повторно/);
-    assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Реквизиты обновлены/);
+    assert.match(await page.locator("[data-recipient-details='501']").innerText(), /Реквизиты изменились/);
     assert.equal(await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded"), "true");
     assert.equal(markPaidCalls(), 5);
     failMarkPaid({ refresh: true });
@@ -2068,68 +2077,6 @@ test("Mini App send and payment confirmation", async (t) => {
     assert.equal(markPaidCalls(), 8);
     t.diagnostic(`Mobile, tablet, and desktop light/dark screenshots saved to ${evidence}`);
   }, { existingDraft: true });
-});
-
-test("Mini App payout hide and status conflict", async () => {
-  await withPayoutFixture(async ({ page, payouts, waitForToast }) => {
-    await page.locator('[data-mobile-view="payouts"]').click();
-    await page.locator('.payout-row[data-payout-id="37"]').click();
-    const payoutToHide = payouts.find((payout) => payout.id === 37);
-    const historyMenu = page.locator('[data-payout-history-menu="37"]');
-    const more = historyMenu.locator("summary");
-    const hide = historyMenu.locator('[data-action="delete-payout"]');
-    const confirmDialog = page.locator("#confirm-dialog");
-    const confirmHide = confirmDialog.locator("#dialog-confirm");
-    const hideRequests = [];
-    await page.route(/\/api\/admin\/payouts\/37\?expected_status=/, async (route) => {
-      if (route.request().method() !== "DELETE") return route.fallback();
-      const expectedStatus = new URL(route.request().url()).searchParams.get("expected_status");
-      hideRequests.push([route.request().method(), expectedStatus]);
-      if (expectedStatus !== payoutToHide.status) {
-        return route.fulfill({ status: 409, json: { detail: "payout_status_changed" } });
-      }
-      payouts.splice(payouts.indexOf(payoutToHide), 1);
-      return route.fulfill({ status: 204 });
-    });
-    await more.waitFor();
-    assert.equal(await hide.isVisible(), false);
-    await more.press("Enter");
-    await hide.waitFor();
-    assert.equal(await hide.innerText(), "Отменить и скрыть");
-    await hide.press("Escape");
-    assert.equal(await more.evaluate((node) => node === document.activeElement), true);
-    assert.equal(await hide.isVisible(), false);
-
-    await more.click();
-    await hide.click();
-    assert.equal(await confirmHide.innerText(), "Отменить и скрыть");
-    assert.match(await confirmDialog.locator("#dialog-content").innerText(), /#37.*25.10.*31.10/);
-    const cancelHide = confirmDialog.getByRole("button", { name: "Назад", exact: true });
-    assert.equal(await cancelHide.evaluate((node) => node === document.activeElement), true);
-    await page.keyboard.press("Enter");
-    await confirmDialog.waitFor({ state: "hidden" });
-    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
-    assert.deepEqual(hideRequests, []);
-
-    await more.click();
-    await hide.click();
-    payoutToHide.status = "completed";
-    payoutToHide.workflow_state = "closed";
-    await confirmHide.click();
-    await confirmDialog.waitFor({ state: "hidden" });
-    await waitForToast("Статус выплаты изменился. Проверьте её в истории и подтвердите действие заново.");
-    await page.waitForFunction(() => document.activeElement?.matches('[data-payout-history-menu="37"] summary'));
-    assert.deepEqual(hideRequests, [["DELETE", "sent"]]);
-    await historyMenu.getByRole("button", { name: "Скрыть из истории", includeHidden: true }).waitFor({ state: "attached" });
-    await more.click();
-    await hide.click();
-    assert.equal(await confirmDialog.getByRole("button", { name: "Отмена", exact: true }).isVisible(), true);
-    await confirmHide.click();
-    await confirmDialog.waitFor({ state: "hidden" });
-    await page.locator('.payout-row[data-payout-id="37"]').waitFor({ state: "hidden" });
-    await page.waitForFunction(() => document.activeElement?.dataset.mobileView === "payouts");
-    assert.deepEqual(hideRequests, [["DELETE", "sent"], ["DELETE", "completed"]]);
-  });
 });
 
 test("A late payment success does not replace access denial", async () => {

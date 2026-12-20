@@ -352,8 +352,11 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
   }
   try {
     const cursor = Number.isInteger(beforeId) && beforeId > 0 ? `&before_id=${beforeId}` : "";
-    const payouts = await api(`/admin/payouts?limit=${limit}${cursor}`);
+    let payouts = await api(`/admin/payouts?limit=${limit}${cursor}`);
     if (!isCurrentRequest()) return;
+    // A GET that began before an archive event cannot turn an archived row active.
+    const archived = new Map(state.payouts.filter((item) => item.archived_at).map((item) => [Number(item.id), item]));
+    payouts = payouts.map((item) => (!item.archived_at && archived.get(Number(item.id))) || item);
     state.payoutsLoadError = null;
     if (loadMore) {
       const byId = new Map(state.payouts.map((item) => [Number(item.id), item]));
@@ -390,6 +393,7 @@ export function upsertPayoutInList(payout) {
   const payoutId = Number(payout.id);
   const index = state.payouts.findIndex((item) => Number(item.id) === payoutId);
   if (index >= 0) {
+    if (state.payouts[index].archived_at && !payout.archived_at) return;
     state.payouts[index] = payout;
   } else {
     state.payouts.unshift(payout);
@@ -424,19 +428,27 @@ export function prunePayoutSelection(id, memberIds) {
 export function applySelectedPayoutSnapshot(detail, recipients) {
   const payout = detail.payout;
   const id = Number(payout.id);
+  if (!payout.archived_at && state.payouts.some((item) => Number(item.id) === id && item.archived_at)) return;
   state.selectedPayoutDetail = detail;
   state.recipientsLoadError = null;
+  const previous = new Map(state.recipients.map((recipient) => [Number(recipient.id), recipient]));
   state.recipients = recipients;
   if (payout.status !== "draft") prunePayoutSelection(id, payoutMemberIds(recipients));
   for (const recipient of recipients) {
     const recipientId = Number(recipient.id);
+    const old = previous.get(recipientId);
+    if (old && old.payment_snapshot_version !== recipient.payment_snapshot_version &&
+        recipient.status === "payment_received" && state.expandedRecipients.has(recipientId)) {
+      state.recipientSnapshotChecks.set(recipientId, recipient.payment_snapshot_version);
+    }
+    if (recipient.status !== "payment_received") state.recipientSnapshotChecks.delete(recipientId);
     delete state.recipientRefreshRequired[recipientId];
     if (recipient.status === "paid") state.unconfirmedPaymentMarks.delete(recipientId);
   }
   upsertPayoutInList(payout);
 }
 
-async function refreshSelectedPayout({ silent = false, clearMissing = true } = {}) {
+async function refreshSelectedPayout({ silent = false, clearMissing = true, isSuperseded = () => false } = {}) {
   const payoutId = Number(state.selectedPayoutId);
   const initData = state.initData;
   if (!payoutId || !initData) return false;
@@ -449,7 +461,7 @@ async function refreshSelectedPayout({ silent = false, clearMissing = true } = {
   setLoadingAndRender("recipients", true);
   try {
     const snapshot = await readPayoutSnapshot(payoutId, isCurrentRequest);
-    if (!snapshot || !isCurrentRequest()) return false;
+    if (!snapshot || !isCurrentRequest() || isSuperseded()) return false;
     applySelectedPayoutSnapshot(snapshot.detail, snapshot.recipients);
     return true;
   } catch (error) {
@@ -464,7 +476,7 @@ async function refreshSelectedPayout({ silent = false, clearMissing = true } = {
       setErrorAndRender(error.message || "Не удалось обновить выплату");
     return false;
   } finally {
-    if (isCurrentRequest()) setLoadingAndRender("recipients", false);
+    if (isCurrentRequest() && !isSuperseded()) setLoadingAndRender("recipients", false);
   }
 }
 
@@ -528,21 +540,6 @@ function clearAdminAccess(message) {
   }
 }
 
-export async function deleteSelectedPayout(payoutId, expectedStatus) {
-  const id = Number(payoutId);
-  if (!canUseApi() || !Number.isInteger(id) || id < 1) return false;
-  const initData = state.initData;
-  await api(`/admin/payouts/${id}?${new URLSearchParams({ expected_status: expectedStatus })}`, {
-    method: "DELETE",
-  });
-  if (state.initData !== initData) return false;
-  removePayoutFromHistory(id);
-  setToast(`Выплата #${id} скрыта из истории.`, "success");
-  renderApp();
-  void schedulePayoutsRefresh({ silent: true });
-  return true;
-}
-
 function removePayoutFromHistory(id) {
   state.pendingPayoutSends.delete(id);
   state.deferredPayoutNotices.delete(id);
@@ -571,12 +568,7 @@ export function clearPayoutSelection() {
   renderApp();
 }
 
-export function isSelectedPayoutRefreshing() {
-  const entry = selectedRefreshPromises.get(Number(state.selectedPayoutId));
-  return entry?.requestId === state.selectedPayoutRequestId;
-}
-
-export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
+export function scheduleSelectedPayoutRefresh({ silent = true, repeatIfBusy = true } = {}) {
   if (!state.initData || !state.selectedPayoutId) return Promise.resolve();
   const payoutId = Number(state.selectedPayoutId);
   const existing = selectedRefreshPromises.get(payoutId);
@@ -584,7 +576,7 @@ export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
     existing &&
     existing.requestId === state.selectedPayoutRequestId
   ) {
-    existing.repeatRequested = true;
+    existing.repeatRequested ||= repeatIfBusy;
     return existing.promise;
   }
 
@@ -593,10 +585,10 @@ export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
     repeatRequested: false,
     promise: null,
   };
-  const request = refreshSelectedPayout({ silent });
+  const request = refreshSelectedPayout({ silent, isSuperseded: () => entry.repeatRequested });
   entry.requestId = state.selectedPayoutRequestId;
   entry.promise = request
-    .then(() => {
+    .then((loaded) => {
       if (
         entry.repeatRequested &&
         entry.requestId === state.selectedPayoutRequestId &&
@@ -606,7 +598,7 @@ export function scheduleSelectedPayoutRefresh({ silent = true } = {}) {
           selectedRefreshPromises.delete(payoutId);
         return scheduleSelectedPayoutRefresh({ silent });
       }
-      return undefined;
+      return loaded;
     })
     .finally(() => {
       if (selectedRefreshPromises.get(payoutId) === entry)
@@ -698,6 +690,23 @@ function scheduleAdminEventsRetry() {
   }, delay);
 }
 
+async function refreshArchivedHistoryRow(payoutId) {
+  const initData = state.initData;
+  try {
+    const payout = await api(`/admin/payouts/${payoutId}/summary`);
+    if (initData === state.initData && Number(payout?.id) === payoutId && payout.archived_at &&
+        state.payouts.some((item) => Number(item.id) === payoutId)) {
+      upsertPayoutInList(payout);
+      renderPayouts();
+    }
+  } catch (error) {
+    if (initData !== state.initData) return;
+    if (error?.status === 404) removePayoutFromHistory(payoutId);
+    else state.payoutsLoadError = "Не удалось обновить архив.";
+    renderPayouts();
+  }
+}
+
 export function handleAdminEvent(type, payload = {}) {
   if (type === "ping" || !state.initData) return;
   if (type === "directory_changed") {
@@ -711,6 +720,13 @@ export function handleAdminEvent(type, payload = {}) {
   if (type === "users_changed") {
     void loadUsers({ reset: true, silent: true });
     void loadStudyGroups();
+    return;
+  }
+  if (payload.reason === "archive_payout" && payload.payout_id) {
+    const id = Number(payload.payout_id);
+    if (type !== "payout_changed") return;
+    if (id === Number(state.selectedPayoutId)) void scheduleSelectedPayoutRefresh();
+    else if (state.payouts.some((item) => Number(item.id) === id)) void refreshArchivedHistoryRow(id);
     return;
   }
   if (payload.reason === "delete_payout" && payload.payout_id) {
@@ -853,6 +869,8 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
       }
     : null;
   const changed = Number(state.selectedPayoutId) !== nextId;
+  if (!changed && Number(state.selectedPayoutDetail?.payout?.id) === nextId &&
+      !state.loading.recipients && !state.recipientsLoadError) return true;
   if (changed) {
     clearError();
     ++state.payoutSelectionRevision;
@@ -870,10 +888,9 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
-  const refresh = refreshSelectedPayout({
-    silent: requireSuccessfulLoad,
-    clearMissing: !requireSuccessfulLoad,
-  });
+  const refresh = changed || requireSuccessfulLoad
+    ? refreshSelectedPayout({ silent: requireSuccessfulLoad, clearMissing: !requireSuccessfulLoad })
+    : scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
   const requestId = state.selectedPayoutRequestId;
   const loaded = await refresh;
   const loadedForTarget =

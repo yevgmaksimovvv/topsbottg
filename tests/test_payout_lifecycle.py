@@ -75,3 +75,43 @@ async def test_lifecycle_rejects_stale_confirmation_and_keeps_admin_permissions(
     assert (await client.post(path, headers=headers, json=confirmation)).status_code == 409
     async with session_factory() as session:
         assert len((await session.scalars(select(AuditLog.id).where(AuditLog.action == action))).all()) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "result"),
+    [
+        ("draft", 409, "draft"),
+        ("sending", 409, "sending"),
+        ("sent", 200, "completed"),
+        ("partially_failed", 200, "completed"),
+        ("completed", 200, "completed"),
+        ("cancelled", 200, "cancelled"),
+    ],
+)
+async def test_archive_payout_preserves_payments_and_history(
+    client, session_factory, admin_init_data, status, code, result,
+):
+    payout, _, _ = await make_payout(session_factory, status)
+    headers = {"X-Telegram-Init-Data": admin_init_data}
+    path = f"/api/admin/payouts/{payout.id}"
+    before = (await client.get(path, headers=headers)).json()
+    confirmation = {"status": status, "period_label": before["payout"]["period_label"], "unfinished_recipient_count": 2}
+    response = await client.post(f"{path}/lifecycle/archive", headers=headers, json=confirmation)
+    assert response.status_code == code, response.text
+    after = (await client.get(path, headers=headers)).json()
+    assert after["payout"]["status"] == result
+    assert after["recipients"] == before["recipients"]
+    assert bool(after["payout"]["archived_at"]) == (code == 200)
+    history = (await client.get("/api/admin/payouts?limit=1", headers=headers)).json()
+    assert history == [after["payout"]]
+    assert (await client.get(f"{path}/summary", headers=headers)).json() == after["payout"]
+    if code == 200:
+        assert response.json() == after["payout"]
+        replay = await client.post(f"{path}/lifecycle/archive", headers=headers, json=confirmation)
+        assert replay.status_code == 200
+        assert replay.json() == response.json()
+        attempt = await client.delete(f"{path}?expected_status={result}", headers=headers)
+        assert attempt.status_code == 409 and attempt.json()["detail"] == "payout_archived"
+    async with session_factory() as session:
+        actions = await session.scalars(select(AuditLog.id).where(AuditLog.action == "archive_payout"))
+        assert len(actions.all()) == int(code == 200)

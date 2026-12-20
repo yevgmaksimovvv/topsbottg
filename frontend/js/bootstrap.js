@@ -2,7 +2,7 @@ import { extractPaymentSnapshotPhone, paymentSnapshotText } from "./payment-deta
 import { showConfirmation } from "./confirmation-dialog.js";
 import { SEARCH_DEBOUNCE_MS } from "./constants.js";
 import { renderApp, renderNavigation } from "./render-app.js";
-import { bindNotificationPosition, historyPayoutAction, renderActionState, renderPreview } from "./render-common.js";
+import { bindNotificationPosition, renderActionState, renderPreview } from "./render-common.js";
 import { bindAdminControls, initAdminControls } from "./admins.js";
 import {
   bindTelegramViewportEvents,
@@ -28,20 +28,18 @@ import {
 } from "./store.js";
 import {
   api,
-  isUnconfirmedWrite,
   loadPayouts,
   loadStudyGroups,
   loadUsers,
   markPaid,
   retryRecipient,
   clearPayoutSelection,
-  deleteSelectedPayout,
   refreshSelectedPayout,
   schedulePayoutsRefresh,
   selectPayout,
-  isSelectedPayoutRefreshing,
   prepareInbox,
   updateViewport,
+  scheduleSelectedPayoutRefresh,
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
@@ -91,11 +89,10 @@ async function copyRecipientPhone(recipientId, payoutId) {
 
   const recipient = state.recipients.find((item) => Number(item.id) === id);
   if (
-    !recipient ||
-    state.loading.recipients ||
-    state.recipientsLoadError ||
-    state.recipientRefreshRequired[id] ||
-    isSelectedPayoutRefreshing()
+    !recipient || recipient.status !== "payment_received" ||
+    !["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status) ||
+    Number(recipient.payment_snapshot_version) <= 0 ||
+    state.loading.recipients || state.recipientsLoadError || state.recipientRefreshRequired[id]
   ) {
     setToast("Актуальные реквизиты недоступны. Обновите выплату.", "warning");
   } else {
@@ -121,8 +118,7 @@ async function copyRecipientPhone(recipientId, payoutId) {
         await navigator.clipboard.writeText(result.phone);
         if (state.initData !== initData) return;
         state.lastCopiedRecipientSnapshot = { recipientId: id, version: snapshotVersion };
-        if (state.recipientSnapshotChecks.get(id)?.comparedVersion !== snapshotVersion)
-          state.recipientSnapshotChecks.delete(id);
+        if (isCurrentCard()) state.recipientSnapshotChecks.delete(id);
         if (isCurrentCard()) setToast("Номер телефона скопирован", "success");
       } catch {
         if (isCurrentCard())
@@ -137,24 +133,10 @@ async function copyRecipientPhone(recipientId, payoutId) {
   renderApp();
 }
 
-async function checkRecipientSnapshot(recipientId) {
-  const id = Number(recipientId);
-  const recipient = state.recipients.find((item) => Number(item.id) === id);
-  if (!recipient || state.loading.recipients || recipient.status !== "payment_received") return;
-
-  const selectionRevision = state.payoutSelectionRevision;
-  const initData = state.initData;
-  const version = Number(recipient.payment_snapshot_version || 0);
-  const refreshed = await refreshSelectedPayout({ silent: true });
-  if (state.payoutSelectionRevision !== selectionRevision || state.initData !== initData) return;
-  const current = state.recipients.find((item) => Number(item.id) === id);
-  if (!current || current.status !== "payment_received") return;
-  state.recipientSnapshotChecks.set(id, {
-    checkedVersion: refreshed ? Number(current.payment_snapshot_version || 0) : undefined,
-    comparedVersion: version,
-    failed: !refreshed,
-  });
-  renderRecipients();
+function refreshRecipientDetails() {
+  const payout = state.selectedPayoutDetail?.payout;
+  if (!["sending", "sent", "partially_failed"].includes(payout?.status)) return;
+  void scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
 }
 
 function bindEvents() {
@@ -171,9 +153,13 @@ function bindEvents() {
     const expander = event.target.closest?.("[data-expand-recipient]");
     if (!expander) return;
     const id = Number(expander.dataset.expandRecipient);
-    state.expandedRecipients.has(id)
-      ? state.expandedRecipients.delete(id)
-      : state.expandedRecipients.add(id);
+    if (state.expandedRecipients.delete(id)) {
+      renderRecipients();
+      return;
+    }
+    state.expandedRecipients.add(id);
+    if (state.recipients.some((recipient) =>
+      Number(recipient.id) === id && recipient.status === "payment_received")) refreshRecipientDetails();
     renderRecipients();
   });
   document.addEventListener("input", (event) => {
@@ -261,58 +247,6 @@ function bindEvents() {
         case "payout-lifecycle":
           confirmPayoutLifecycle(action);
           return;
-        case "delete-payout": {
-          const payout = state.selectedPayoutDetail?.payout;
-          const historyAction = historyPayoutAction(payout?.status);
-          const menu = action.closest("[data-payout-history-menu]");
-          const payoutId = Number(payout?.id);
-          const dialog = document.getElementById("confirm-dialog");
-          if (!historyAction || !menu?.open || Number(menu.dataset.payoutHistoryMenu) !== payoutId ||
-              dialog.open || state.dialogBusy) return;
-          if (state.loading.recipients || state.recipientsLoadError) {
-            setToast(state.loading.recipients
-              ? "Дождитесь обновления статуса выплаты."
-              : "Не удалось сверить статус. Выберите выплату в истории заново.", "warning");
-            renderApp();
-            return;
-          }
-          const expectedStatus = payout.status;
-          const initData = state.initData;
-          menu.open = false;
-          menu.querySelector("summary").focus();
-          showConfirmation({
-            title: `${historyAction.label}?`,
-            content: `Выплата #${payoutId} · ${payoutPeriodLabel(payout)}. ${historyAction.effect}`,
-            warning: "Записи о получателях и выплатах сохранятся. Отправленные сообщения нельзя отозвать. Переводы не отменяются.",
-            confirmLabel: historyAction.label,
-            cancelLabel: historyAction.cancelLabel,
-            pendingMessage: "Скрываем выплату…",
-            focusFallback: `[data-payout-history-menu="${payoutId}"] summary`,
-            onConfirm: async () => {
-              if (state.initData !== initData) return;
-              try {
-                await deleteSelectedPayout(payoutId, expectedStatus);
-              } catch (error) {
-                if (state.initData !== initData) return;
-                const uncertain = isUnconfirmedWrite(error);
-                if (uncertain || error.status === 409 || error.status === 404) {
-                  if (Number(state.selectedPayoutId) === payoutId) {
-                    void refreshSelectedPayout({ silent: true });
-                  }
-                  void schedulePayoutsRefresh();
-                }
-                const message = uncertain
-                  ? "Не удалось подтвердить скрытие. Проверьте историю выплат."
-                  : error.status === 404
-                    ? "Выплата больше недоступна."
-                    : error.message || "Не удалось скрыть выплату.";
-                setToast(message, "error");
-                renderApp();
-              }
-            },
-          });
-          return;
-        }
         case "open-history":
           state.activeMobileView = "payouts";
           renderNavigation();
@@ -499,8 +433,8 @@ function bindEvents() {
           clearNotification();
           renderApp();
           return;
-        case "check-recipient-snapshot":
-          await checkRecipientSnapshot(action.dataset.recipientId);
+        case "refresh-recipients":
+          void scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
           return;
         case "retry-recipient": {
           const id = Number(action.dataset.recipientId);
@@ -529,7 +463,8 @@ function bindEvents() {
             !recipient || !payout || state.loading.markPaid || state.loading.recipients ||
             state.recipientsLoadError ||
             state.recipientRefreshRequired[Number(recipient.id)] ||
-            recipient.status !== "payment_received" ||
+            recipient.status !== "payment_received" || Number(recipient.payment_snapshot_version) <= 0 ||
+            !paymentSnapshotText(recipient.payment_profile_snapshot) ||
             ["draft", "completed", "cancelled"].includes(payout.status)
           ) return;
           const confirmedPayoutId = Number(payout.id);
@@ -632,6 +567,10 @@ export async function bootstrap() {
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
   bindTelegramViewportEvents(() => updateViewport(syncViewportVariables));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.activeMobileView === "recipients" && state.expandedRecipients.size)
+      refreshRecipientDetails();
+  });
   window.addEventListener("pagehide", stopAdminEvents);
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) void startAdminEvents(true);

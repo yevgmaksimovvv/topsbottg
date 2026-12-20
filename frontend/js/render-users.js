@@ -2,7 +2,7 @@
 import { escapeHtml, plural } from "./utils.js";
 import { renderActionState } from "./render-common.js";
 function userGroupLabel(user) {
-  return user.study_group?.code ? `Группа: ${user.study_group.code}` : "Группа не указана";
+  return user.study_group?.code || "Без группы";
 }
 
 function userMarkup(user, locked) {

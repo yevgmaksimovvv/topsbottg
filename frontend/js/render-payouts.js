@@ -334,7 +334,7 @@ export function confirmPayoutLifecycle(button) {
   const payout = state.selectedPayoutDetail?.payout;
   const id = Number(payout?.id);
   if (!menu?.open || Number(menu.dataset.payoutHistoryMenu) !== id ||
-      !transition?.allowed?.includes(payout?.status) || $("confirm-dialog").open || state.dialogBusy || !canUseApi()) return;
+      payout?.archived_at || !transition?.allowed?.includes(payout?.status) || $("confirm-dialog").open || state.dialogBusy || !canUseApi()) return;
   if (state.loading.recipients || state.recipientsLoadError) {
     setToast(state.loading.recipients
       ? "Дождитесь обновления статуса выплаты."
@@ -356,7 +356,7 @@ export function confirmPayoutLifecycle(button) {
     cancelLabel: "Назад",
     pendingMessage: transition.progress,
     focusOrigin: summary,
-    focusFallback: `[data-payout-history-menu="${id}"] summary`,
+    focusFallback: '#history-current-context [data-action="clear-payout"]',
     onConfirm: async () => {
       if (state.initData !== initData) return;
       const current = state.selectedPayoutDetail?.payout;
@@ -377,7 +377,10 @@ export function confirmPayoutLifecycle(button) {
           body,
         });
         if (state.initData !== initData) return;
-        if (Number(updated?.id) !== id || updated?.status !== transition.result) {
+        const resultConfirmed = operation === "archive"
+          ? Boolean(updated?.archived_at) && ["completed", "cancelled"].includes(updated?.status)
+          : updated?.status === transition.result;
+        if (Number(updated?.id) !== id || !resultConfirmed) {
           throw new Error("Сервер не подтвердил результат.");
         }
         if (Number(state.selectedPayoutId) === id && state.selectedPayoutRequestId === requestId) {

@@ -513,6 +513,7 @@ for (const theme of ["light", "dark"]) {
       await response.entered;
       assert.deepEqual(sent, [{ id: 71, ids: [2, 5] }]);
       const current = fixtures.get(71);
+      snapshotPhone(current.recipients.find((row) => row.id === 103), "+79000000101", 3);
       current.recipients.find((row) => row.user_id === 2).status = "failed";
       const refreshed = page.waitForResponse((response) =>
         response.request().method() === "GET" && new URL(response.url()).pathname === "/api/admin/payouts/71",
@@ -1063,7 +1064,7 @@ test("phone copying serializes clipboard writes and reports only the current car
   });
 });
 
-test("a background refresh exposes changed copied details after a failed manual check", async () => {
+test("a background refresh exposes changed copied details after a failed automatic check", async () => {
   await withApp("light", async ({ page, choose, tab, emit, fixtures, detailOverride }) => {
     const phoneA = "+79000000101";
     const phoneB = "+79000000102";
@@ -1078,9 +1079,9 @@ test("a background refresh exposes changed copied details after a failed manual 
     await page.locator('[data-copy-recipient="103"]').click();
     await page.locator("#toast").getByText("Номер телефона скопирован", { exact: true }).waitFor();
     detailOverride((route) => route.abort("internetdisconnected"));
-    await page.getByRole("button", { name: "Сверить реквизиты" }).click();
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     const message = page.locator("#snapshot-check-103");
-    await message.getByText("Актуальность не подтверждена.", { exact: false }).waitFor();
+    await message.getByText("Не удалось обновить реквизиты.", { exact: false }).waitFor();
 
     snapshotPhone(row, phoneB, 4);
     await emit(71);
@@ -1167,7 +1168,6 @@ test("snapshot check compares the last copy after clearing selection and switchi
       const button = page.locator(`[data-expand-recipient="${id}"]`);
       if (await button.getAttribute("aria-expanded") !== "true") await button.click();
     };
-    const check = () => page.getByRole("button", { name: "Сверить реквизиты" });
     const message = page.locator("#snapshot-check-103");
     await expand(71, 103);
     await page.locator('[data-copy-recipient="103"]').click();
@@ -1180,7 +1180,6 @@ test("snapshot check compares the last copy after clearing selection and switchi
     await page.evaluate(() => { window.holdCopy = false; window.completeCopy(); });
     await page.locator('[data-copy-recipient="105"][aria-disabled="false"]').waitFor();
     await expand(71, 103);
-    await check().click();
     await message.getByText("Реквизиты изменились после копирования.", { exact: false }).waitFor();
     assert.equal(await page.evaluate(() => window.clipboardValue), phoneA);
     assert.doesNotMatch(await message.innerText(), /Версия совпала/);
@@ -1189,8 +1188,8 @@ test("snapshot check compares the last copy after clearing selection and switchi
     await page.locator('[data-copy-recipient="105"]').click();
     await page.waitForFunction((number) => window.clipboardValue === number, phoneOther);
     await expand(71, 103);
-    await check().click();
-    await message.getByText("Версия совпала на момент сверки.", { exact: false }).waitFor();
+    await page.locator('[data-copy-recipient="103"]').waitFor();
+    assert.equal(await message.count(), 0);
   });
 });
 
