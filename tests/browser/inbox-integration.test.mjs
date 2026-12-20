@@ -3090,6 +3090,38 @@ test("A queued close preserves the reopened inbox campaign and releases its Back
   });
 });
 
+test("A queued inbox close preserves external focus and restores the opener when focus is lost", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage();
+    const opener = page.locator("#inbox-open");
+    const row = page.locator('[data-inbox-conversation="11"]');
+    for (const moveFocus of [true, false]) {
+      await opener.press("Enter");
+      await row.press("Enter");
+      await page.locator('[data-inbox-message="202"]').waitFor();
+
+      const closed = await page.evaluate((moveFocus) => new Promise((resolve) => {
+        const dialog = document.getElementById("inbox-dialog");
+        const opener = document.getElementById("inbox-open");
+        const next = document.querySelector('[data-mobile-view="users"]');
+        dialog.close();
+        if (moveFocus) next.focus();
+        else document.activeElement.blur();
+        const focusBeforeCloseEvent = document.activeElement;
+        dialog.addEventListener("close", () => resolve({
+          focusMoved: focusBeforeCloseEvent === (moveFocus ? next : document.body),
+          focusPreserved: document.activeElement === (moveFocus ? next : opener),
+          open: dialog.open,
+          backListeners: window.Telegram.WebApp.BackButton.listenerCount,
+        }), { once: true });
+      }), moveFocus);
+
+      assert.deepEqual(closed, { focusMoved: true, focusPreserved: true, open: false, backListeners: 0 });
+    }
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("Telegram themeChanged keeps attachment text and action fills readable for custom colors", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.messages.push({

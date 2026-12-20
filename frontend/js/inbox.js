@@ -1462,8 +1462,11 @@ function cleanupClosedInbox({ restoreFocus = true } = {}) {
   back?.offClick?.(backHandler);
   back?.hide?.();
   clearMedia();
-  if (restoreFocus && opener?.isConnected && !opener.closest(".hidden, [hidden]"))
-    opener.focus();
+  if (!restoreFocus) return;
+  const active = document.activeElement;
+  // Native close can restore focus before this handler runs. A later Tab takes precedence.
+  if (active && active !== document.body && active !== document.documentElement && !dialog()?.contains(active)) return;
+  if (opener?.isConnected && !opener.closest(".hidden, [hidden]")) opener.focus();
 }
 
 export function syncInboxViewport(updateViewport) {
