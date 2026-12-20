@@ -54,11 +54,14 @@ def _dialect_insert(session: AsyncSession):
 
 
 def _fingerprint(payload: CampaignCreateIn) -> str:
-    canonical = {
+    canonical: dict[str, object] = {
         "user_ids": sorted(set(payload.user_ids)),
         "study_group_ids": sorted(set(payload.study_group_ids)),
         "text": payload.text,
     }
+    # Preserve the stored fingerprint and legacy replay for manual campaigns.
+    if payload.scope == "all_registered":
+        canonical["scope"] = payload.scope
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -66,22 +69,24 @@ def _fingerprint(payload: CampaignCreateIn) -> str:
 async def resolve_campaign_recipients(
     session: AsyncSession, payload: CampaignRecipientsIn,
 ) -> list[CampaignPreviewRecipientOut]:
-    """Resolve the current union; explicit users need not belong to a group."""
-    user_ids = sorted(set(payload.user_ids))
-    group_ids = sorted(set(payload.study_group_ids))
-    if not user_ids and not group_ids:
-        return []
-    rows = (await session.execute(
+    """Resolve the selected scope using the same eligibility rules for preview and creation."""
+    query = (
         select(User.id, User.full_name, StudyGroup.display_code)
         .outerjoin(StudyGroup, StudyGroup.id == User.study_group_id)
         .where(
-            or_(User.id.in_(user_ids), User.study_group_id.in_(group_ids)),
             User.registration_completed_at.is_not(None),
             func.trim(User.full_name) != "",
             func.trim(User.full_name) != "Без ФИО",
         )
         .order_by(User.id)
-    )).all()
+    )
+    if payload.scope == "manual":
+        user_ids = sorted(set(payload.user_ids))
+        group_ids = sorted(set(payload.study_group_ids))
+        if not user_ids and not group_ids:
+            return []
+        query = query.where(or_(User.id.in_(user_ids), User.study_group_id.in_(group_ids)))
+    rows = (await session.execute(query)).all()
     return [
         CampaignPreviewRecipientOut(
             user_id=user_id, full_name=name, study_group_name=group_name,
@@ -136,6 +141,8 @@ async def create_campaign(
             raise RuntimeError("campaign conflict did not yield an existing row")
         if existing.payload_fingerprint != digest:
             raise IdempotencyConflict("idempotency key belongs to another campaign")
+        if payload.scope == "all_registered" and payload.recipient_set_sha256 is None:
+            raise ValueError("recipient_set_sha256 is required")
         if payload.recipient_set_sha256 is not None:
             saved_ids = await session.scalars(
                 select(CampaignRecipient.user_id).where(CampaignRecipient.campaign_id == existing.id)
@@ -166,10 +173,10 @@ async def create_campaign(
             admin_telegram_id=actor_id,
             idempotency_key=f"\x1fcampaign:{campaign.id}:{recipient.user_id}",
             text=payload.text,
+            source="campaign",
         )
         if not created or message.outbox is None:
             raise RuntimeError("campaign outbox key collision")
-        message.source = "campaign"
         session.add(CampaignRecipient(
             campaign_id=campaign.id,
             user_id=recipient.user_id,

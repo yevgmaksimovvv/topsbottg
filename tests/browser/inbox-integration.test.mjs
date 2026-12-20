@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 import { installResponseCheckpoints, waitForResponseCheckpoint } from "./response-checkpoint.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)), "frontend");
@@ -27,7 +27,7 @@ const draftPayout = (id) => ({
   period_end_day: 7, period_end_month: 11, recipient_count: 0,
 });
 
-async function withBackend(run, { release = null } = {}) {
+async function withBackend(run, { release = null, engine = chromium } = {}) {
   const assets = release ? "/miniapp/releases/" + release + "/" : "/miniapp/";
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
@@ -44,7 +44,7 @@ async function withBackend(run, { release = null } = {}) {
     } catch { res.writeHead(404).end("Not found"); }
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  const browser = await chromium.launch({ headless: true });
+  const browser = await engine.launch({ headless: true });
   const db = {
     messages: [incoming(201), incoming(202)],
     payouts: [],
@@ -84,6 +84,7 @@ async function withBackend(run, { release = null } = {}) {
     retryWaitCampaignId: null,
     releaseRetry: null,
     detailFailureIds: new Set(),
+    campaignHistoryFailure: false,
   };
 
   const json = (route, payload, status = 200, headers) => route.fulfill({
@@ -107,9 +108,9 @@ async function withBackend(run, { release = null } = {}) {
     };
   };
 
-  const resolveRecipients = ({ user_ids = [], study_group_ids = [] }) =>
+  const resolveRecipients = ({ scope, user_ids = [], study_group_ids = [] }) =>
     db.users.filter((user) => user.registered !== false &&
-      (user_ids.includes(user.id) ||
+      (scope === "all_registered" || user_ids.includes(user.id) ||
         (user.study_group && study_group_ids.includes(user.study_group.id))))
       .map((user) => ({
         user_id: user.id, full_name: user.full_name,
@@ -155,6 +156,7 @@ async function withBackend(run, { release = null } = {}) {
           offClick(handler) { backHandlers.delete(handler); },
           get listenerCount() { return backHandlers.size; },
           show() {}, hide() {},
+          click() { for (const handler of backHandlers) handler(); },
         },
       } };
       window.__sse = [];
@@ -192,7 +194,7 @@ async function withBackend(run, { release = null } = {}) {
       db.requests.push({ method, path, query: url.search, actor,
         contentType: req.headers()["content-type"] || "",
         key: req.headers()["idempotency-key"] || null,
-        body: method === "POST" && path === "/api/admin/message-campaigns" ? req.postData() : null });
+        body: method === "POST" && path.startsWith("/api/admin/message-campaigns") ? req.postData() : null });
       if (path === "/api/admin/events") return json(route, { detail: "SSE mocked separately" }, 501);
       if (!db.granted.has(actor) && path !== "/api/admin/me") return json(route, { detail: "admin only" }, 403);
       if (path === "/api/admin/me") {
@@ -295,6 +297,8 @@ async function withBackend(run, { release = null } = {}) {
         return json(route, campaignSummary(item), 202);
       }
       if (path === "/api/admin/message-campaigns" && method === "GET") {
+        if (db.campaignHistoryFailure)
+          return json(route, { detail: "campaign history temporarily unavailable" }, 503);
         const cursor = url.searchParams.get("cursor");
         const offset = cursor ? Number(cursor.slice("offset:".length)) : 0;
         const limit = Number(url.searchParams.get("limit") || 50);
@@ -1966,6 +1970,16 @@ test("Multipart upload preserves caption, file and key across 202 loss, rejects 
 });
 
 
+const campaignDialog = (page) => page.locator("#confirm-dialog");
+const campaignConfirm = (page) => campaignDialog(page).locator("#dialog-confirm");
+const cancelCampaign = (page) => campaignDialog(page).getByRole("button", { name: "Отмена" });
+const chooseManual = (page) => page.getByRole("radio", { name: "Выбрать вручную" }).check();
+
+async function openCampaignGroups(page) {
+  const groups = page.locator("#campaign-groups");
+  if (await groups.getAttribute("open") === null) await groups.locator("summary").click();
+}
+
 test("Campaign preview uses the server union, invalidates on selection changes and preserves payouts", async () => {
   await withBackend(async ({ db, createPage }) => {
     db.users.push({ id: 4, full_name: "Ольга Сидорова", study_group: { id: 10, code: "Г-10" } });
@@ -1980,8 +1994,9 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     const posts = () => db.requests.filter((entry) =>
       entry.method === "POST" && entry.path.startsWith("/api/admin/message-campaigns"));
     await page.getByRole("button", { name: "Создать рассылку" }).click();
-    assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
-    await page.locator('[data-campaign-group="9"]').waitFor();
+    assert.equal(await campaignConfirm(page).isVisible(), false);
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-user="1"]').check();
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-user-search").fill("Иван");
@@ -1996,44 +2011,50 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     await page.locator('[data-campaign-user="2"]').check();
     await page.locator("#campaign-text").fill("Расписание встреч обновлено");
     await page.locator("#campaign-preview-button").press("Enter");
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
-    assert.match(await page.locator("#campaign-preview-count").innerText(), /2$/);
+    await campaignDialog(page).waitFor({ state: "visible" });
+    await page.locator("#campaign-preview-count").getByText("2 получателя").waitFor();
+    assert.equal(await cancelCampaign(page).evaluate((node) => node === document.activeElement), true);
+    await campaignDialog(page).getByText("Состав рассылки").click();
+    await page.locator(".campaign-preview-user").first().waitFor();
     assert.equal(await page.locator(".campaign-preview-user").count(), 2);
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Иван Иванов/);
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Анна Петрова/);
 
-    assert.equal(await page.locator("#campaign-preview-button").isVisible(), false);
+    assert.equal(await page.locator("#campaign-preview-button").isVisible(), true);
     assert.equal(posts().length, 1);
     assert.equal(posts()[0].path, "/api/admin/message-campaigns/preview");
-    assert.equal(await page.evaluate(() => document.activeElement.id), "campaign-review-title");
-    await page.keyboard.press("Enter");
     assert.equal(posts().length, 1);
     await page.keyboard.press("Escape");
+    await campaignDialog(page).waitFor({ state: "hidden" });
+    assert.equal(await page.locator("#campaign-preview-button").evaluate((node) => node === document.activeElement), true);
     assert.equal(await page.locator("#campaign-editor").isVisible(), true);
     assert.equal(await page.locator("#campaign-user-search").inputValue(), "Иван");
     assert.equal(await page.locator("#campaign-hidden-users").innerText(), "Анна Петрова");
     assert.equal(await page.locator("#campaign-text").inputValue(), "Расписание встреч обновлено");
     await page.locator('[data-campaign-group="10"]').check();
-    assert.equal(await page.locator("#campaign-preview").isVisible(), false,
+    assert.equal(await campaignDialog(page).isVisible(), false,
       "Criteria changes after preview require a new server preview");
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
-    assert.match(await page.locator("#campaign-preview-count").innerText(), /3$/);
+    await campaignDialog(page).waitFor({ state: "visible" });
+    await page.locator("#campaign-preview-count").getByText("3 получателя").waitFor();
+    await campaignDialog(page).getByText("Состав рассылки").click();
+    await page.locator(".campaign-preview-user").first().waitFor();
     assert.match(await page.locator("#campaign-preview-users").innerText(), /Ольга Сидорова/);
-    await page.getByRole("button", { name: "Назад к редактированию рассылки" }).click();
+    await page.evaluate(() => window.Telegram.WebApp.BackButton.click());
     await page.locator("#campaign-text").fill("Расписание встреч уточнено");
-    assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
+    assert.equal(await campaignConfirm(page).isVisible(), false);
     await page.locator("#campaign-preview-button").click();
+    await page.locator("#campaign-preview-count").getByText("3 получателя").waitFor();
     await page.locator("#campaign-preview-text").getByText("Расписание встреч уточнено").waitFor();
     const reached = new Promise((done) => { db.createWaitReached = done; });
     db.createWait = true;
     await page.evaluate(() => {
-      const button = document.getElementById("campaign-confirm-button");
+      const button = document.getElementById("dialog-confirm");
       button.click();
       button.click();
     });
     await reached;
-    assert.equal(await page.locator("#campaign-confirm-button").isDisabled(), true);
+    assert.equal(await campaignConfirm(page).isDisabled(), true);
     assert.equal(await page.locator('[data-campaign-group="9"]').isDisabled(), true,
       "Cannot change a campaign's source criteria while confirmation is in flight");
     assert.equal(await page.locator("#campaign-text").isDisabled(), true);
@@ -2062,7 +2083,7 @@ test("Campaign preview uses the server union, invalidates on selection changes a
     item.recipients[1].status = "failed";
     item.recipients[1].error_code = "bot_blocked";
     await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
-    await page.locator('[data-campaign-id="1"]').getByText(/Ошибок: 1/).waitFor();
+    await page.locator('[data-campaign-id="1"]').getByText(/Ошибок · 1/).waitFor();
     await page.locator('[data-campaign-id="1"]').click();
     await page.locator("#campaign-detail-recipients").getByText("bot_blocked").waitFor();
     assert.equal(await page.locator("#campaign-retry-button").isVisible(), true);
@@ -2085,6 +2106,8 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     const { page, errors } = await createPage(555, 390);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-campaign-new").click();
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-text").fill("Важная информация");
     db.previewFailure = true;
@@ -2093,15 +2116,16 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.previewFailure = false;
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
+    await campaignDialog(page).waitFor({ state: "visible" });
 
     db.createFailureAfterCommit = true;
-    await page.locator("#campaign-confirm-button").click();
+    await campaignConfirm(page).click();
     await page.locator("#campaign-compose-error").getByText(/Результат действия неизвестен.*Проверьте рассылку в истории/).waitFor();
-    assert.equal(await page.locator("#campaign-preview").isVisible(), true);
+    await campaignDialog(page).waitFor({ state: "hidden" });
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     db.users[2].study_group = { id: 9, code: "Г-9" };
-    await page.locator("#campaign-confirm-button").click();
+    await page.getByRole("button", { name: "Повторить отправку" }).click();
+    await campaignConfirm(page).click();
     await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
     const posts = db.requests.filter((request) => request.method === "POST" &&
       request.path === "/api/admin/message-campaigns");
@@ -2113,12 +2137,14 @@ test("Campaign network loss reuses idempotency key; error and revocation preserv
 
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-campaign-new").click();
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-text").fill("Проверка прав доступа");
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
+    await campaignDialog(page).waitFor({ state: "visible" });
     db.granted.delete(555);
-    await page.locator("#campaign-confirm-button").click();
+    await campaignConfirm(page).click();
     await page.locator("#inbox-dialog").waitFor({ state: "hidden" });
     assert.equal(await page.locator("#inbox-open").isVisible(), false);
     assert.deepEqual(errors, []);
@@ -2131,6 +2157,8 @@ test("Campaign composition, preview and history have mobile and desktop screensh
     const { page, errors } = await createPage(123, 390);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-campaign-new").click();
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator('[data-campaign-group="10"]').check();
     await page.locator("#campaign-user-search").fill("Иван");
@@ -2150,22 +2178,21 @@ test("Campaign composition, preview and history have mobile and desktop screensh
         });
         assert.equal(await page.evaluate(() =>
           document.documentElement.scrollWidth <= window.innerWidth + 1), true);
-        assert.equal(await page.locator("#campaign-confirm-button").isVisible(), false);
+        assert.equal(await campaignConfirm(page).isVisible(), false);
         await page.screenshot({ path: resolve(screenshots,
           "campaign-selection-" + theme + "-" + width + ".png") });
         await page.locator("#campaign-preview-button").click();
-        await page.locator("#campaign-confirm-button").waitFor();
-        await page.locator("#campaign-preview").scrollIntoViewIfNeeded();
+        await page.locator("#campaign-preview-count").getByText("3 получателя").waitFor();
         await page.screenshot({ path: resolve(screenshots,
           "campaign-preview-" + theme + "-" + width + ".png") });
-        await page.locator("#campaign-edit-button").click();
+        await cancelCampaign(page).click();
         await page.evaluate(() => {
           document.querySelector("#inbox-campaign-compose-screen .campaign-content").scrollTop = 0;
         });
       }
     }
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-confirm-button").click();
+    await campaignConfirm(page).click();
     await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
     await page.locator('[data-campaign-id="1"]').click();
     await page.locator("#campaign-detail-recipients .campaign-recipient").first().waitFor();
@@ -2182,6 +2209,149 @@ test("Campaign composition, preview and history have mobile and desktop screensh
   });
 });
 
+
+
+for (const [browserName, engine] of [["Chromium", chromium], ["WebKit", webkit]]) {
+  test("Campaign all scope and inline history work in " + browserName, async () => {
+    await withBackend(async ({ db, createPage }) => {
+      for (let id = 4; id <= 55; id++) {
+        db.users.push({ id, full_name: "Пользователь " + id, study_group: null, registered: id < 55 });
+      }
+      db.nextCampaignId = 54;
+      db.groups.push(...Array.from({ length: 10 }, (_, index) =>
+        ({ id: index + 11, code: "Группа " + (index + 11) })));
+      const { page, errors } = await createPage(123, 390);
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-campaign-new").click();
+      const button = page.getByRole("button", { name: "Разослать" });
+      assert.equal(await button.isDisabled(), true);
+      assert.equal(db.requests.some((request) => request.path === "/api/admin/users" &&
+        request.query.includes("registered_only=true")), false);
+      await page.locator("#campaign-text").fill("Сообщение для всех");
+      const all = page.getByRole("radio", { name: /Все зарегистрированные/ });
+      await all.check();
+      await page.getByRole("button", { name: "Снять выбор" }).click();
+      assert.equal(await all.isChecked(), false);
+      assert.equal(await button.isDisabled(), true);
+      await chooseManual(page);
+      await page.locator('[data-campaign-user="1"]').waitFor();
+      assert.equal(await page.locator("#campaign-groups").getAttribute("open"), null);
+      await openCampaignGroups(page);
+      for (const theme of ["light", "dark", "custom"]) {
+        await page.evaluate((theme) => {
+          const webApp = window.Telegram.WebApp;
+          webApp.colorScheme = theme === "dark" ? "dark" : "light";
+          webApp.themeParams = theme === "custom" ? {
+            bg_color: "#f4f6f8", secondary_bg_color: "#f4f6f8",
+            button_color: "#f4f6f8", button_text_color: "#f4f6f8",
+          } : {};
+          for (const callback of webApp.__callbacks.themeChanged || []) callback();
+        }, theme);
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          const groups = await page.locator(".campaign-group-options .campaign-group")
+            .evaluateAll((nodes) => nodes.map((node) => {
+              const { width, left } = node.getBoundingClientRect();
+              return [Math.round(width), Math.round(left)];
+            }));
+          assert.equal(new Set(groups.map(([w]) => w)).size, 1, "Group columns have equal widths");
+          const search = await page.locator("#campaign-user-search").boundingBox();
+          const group = await page.locator("#campaign-user-filter").boundingBox();
+          assert.deepEqual([search.height, group.height], [44, 44], browserName + " " + theme + " " + width);
+          const action = await button.boundingBox();
+          assert.ok(action.y >= 0 && action.y + action.height <= 844);
+          assert.equal(await page.locator(".campaign-content").first().evaluate(
+            (node) => node.scrollWidth <= node.clientWidth,
+          ), true);
+        }
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      await all.check();
+      let releasePreview;
+      await page.route("**/api/admin/message-campaigns/preview", async (route) => {
+        await new Promise((resolve) => { releasePreview = resolve; });
+        await route.fallback();
+      }, { times: 1 });
+      const previewRequested = page.waitForRequest((request) =>
+        request.url().endsWith("/api/admin/message-campaigns/preview"));
+      await button.click();
+      await previewRequested;
+      await campaignDialog(page).getByText("Уточняем состав получателей…").waitFor();
+      assert.equal(await campaignConfirm(page).isDisabled(), true);
+      releasePreview();
+      await page.getByText("Всем зарегистрированным · 54 получателя").waitFor();
+      assert.equal(await page.locator("#campaign-preview-users").isVisible(), false);
+      await campaignDialog(page).getByText("Состав рассылки").click();
+      await page.locator("#campaign-preview-users").getByText("Пользователь 54", { exact: true }).waitFor();
+      assert.equal(await page.locator("#campaign-preview-users").getByText("Пользователь 55").count(), 0);
+      assert.equal((await campaignConfirm(page).innerText()), "Отправить 54 получателям");
+      const border = await campaignConfirm(page).evaluate((node) => {
+        const { backgroundColor, borderTopColor } = getComputedStyle(node);
+        return [backgroundColor, borderTopColor];
+      });
+      assert.deepEqual(border, ["rgb(244, 246, 248)", "rgb(0, 0, 0)"]);
+      assert.equal(db.requests.filter((request) =>
+        request.method === "POST" && request.path === "/api/admin/message-campaigns",
+      ).length, 0);
+      await campaignConfirm(page).click();
+      await page.locator('[data-campaign-id="54"]').waitFor();
+      for (const post of db.requests.filter((request) =>
+        request.method === "POST" && request.path.startsWith("/api/admin/message-campaigns"),
+      )) assert.equal(JSON.parse(post.body).scope, "all_registered");
+      const campaign = db.campaigns[0];
+      assert.equal(campaign.recipients.length, 54);
+      assert.equal(campaign.recipients.at(-1).user_id, 54);
+      assert.equal(campaign.recipients.at(-1).study_group_name, null);
+
+      const longText = "Длинное объявление\n" + "Обновление расписания. ".repeat(20);
+      db.campaigns = Array.from({ length: 53 }, (_, index) => {
+        const id = 53 - index;
+        const count = ({ 53: 1, 52: 2, 51: 5, 2: 21 })[id] || 1;
+        return { ...campaign, id, text: id === 2 ? longText : "Объявление " + id,
+          recipients: campaign.recipients.slice(0, count).map((recipient) =>
+            ({ ...recipient, status: "sent" })) };
+      });
+      const reopenHistory = async () => {
+        await page.locator("#inbox-back").click();
+        await page.locator("#inbox-campaign-history").click();
+      };
+      await reopenHistory();
+      for (const [id, count] of [[53, 1], [52, 2], [51, 5]]) {
+        const row = page.locator('[data-campaign-id="' + id + '"]');
+        await row.getByText("Отправлено " + count + " из " + count).waitFor();
+        assert.equal(await row.getAttribute("aria-expanded"), "false");
+      }
+      await page.locator("#campaign-history-more").click();
+      const older = page.locator('[data-campaign-id="2"]');
+      await older.click();
+      await page.locator("#campaign-detail-text").getByText(/Длинное объявление/).waitFor();
+      assert.equal(await page.locator("#campaign-detail-text").textContent(), longText);
+      assert.equal(await page.locator('[data-history-id="2"] #campaign-detail').count(), 1);
+      await older.getByText("Отправлено 21 из 21").waitFor();
+      await older.focus();
+      const scroll = page.locator("#inbox-campaign-history-screen .campaign-content");
+      const previous = await scroll.evaluate((node) => node.scrollTop);
+      assert.ok(previous > 1000);
+      const anchorBefore = (await older.boundingBox()).y;
+
+      db.campaignHistoryFailure = true;
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      await page.locator("#campaign-history-refresh").waitFor();
+      assert.equal(await older.getAttribute("aria-expanded"), "true");
+      assert.equal(await older.evaluate((node) => node === document.activeElement), true);
+      assert.ok(Math.abs((await older.boundingBox()).y - anchorBefore) <= 1);
+      db.campaignHistoryFailure = false;
+      db.campaigns.find((row) => row.id === 2).recipients[0].status = "failed";
+      await page.locator("#campaign-history-refresh").click();
+      await older.getByText(/Отправлено 20 из 21.*Ошибок · 1/).waitFor();
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      await page.locator("#campaign-retry-button").waitFor();
+      assert.equal(await page.locator('[data-history-id="2"] #campaign-detail').count(), 1);
+      assert.equal(await page.locator("#campaign-detail-recipients .campaign-recipient").count(), 21);
+      assert.deepEqual(errors, []);
+    }, { engine });
+  });
+}
 
 test("Late retry of campaign A must not override selected campaign B or expose stale retry", async () => {
   await withBackend(async ({ db, createPage }) => {
@@ -2221,7 +2391,7 @@ test("Late retry of campaign A must not override selected campaign B or expose s
       "A's retry button must never apply to selected B after B load fails");
 
     db.detailFailureIds.delete(2);
-    await page.locator('[data-campaign-id="2"]').click();
+    await page.locator("#campaign-detail-refresh").click();
     await page.locator("#campaign-detail-recipients").getByText("Иван Иванов").waitFor();
     assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2");
     assert.equal(await page.locator("#campaign-retry-button").isVisible(), false);
@@ -2232,7 +2402,7 @@ test("Late retry of campaign A must not override selected campaign B or expose s
       response.url().endsWith("/api/admin/message-campaigns/1/retry-failed"));
     db.releaseRetry();
     await retryResponse;
-    await page.locator('[data-campaign-id="1"]').getByText(/Ошибок: 0/).waitFor();
+    await page.locator('[data-campaign-id="1"]').getByText(/В работе · 1/).waitFor();
     assert.equal(await page.locator("#campaign-detail-id").innerText(), "#2",
       "Late retry A must not switch away from B");
     assert.match(await page.locator("#campaign-detail-recipients").innerText(), /Иван Иванов/);
@@ -2254,18 +2424,19 @@ test("An empty draft and an empty resolved group cannot send a campaign", async 
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-campaign-new").click();
     await page.locator("#campaign-text").fill("Группа без участников");
-    await page.locator("#campaign-preview-button").click();
-    await page.getByRole("alert").getByText("Выберите пользователя или группу.").waitFor();
+    assert.equal(await page.locator("#campaign-preview-button").isDisabled(), true);
+    await chooseManual(page);
+    await openCampaignGroups(page);
     assert.equal(db.requests.some((request) => request.path.includes("/message-campaigns")), false);
 
     await page.locator('[data-campaign-group="10"]').check();
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview-count").getByText("Уникальных получателей: 0").waitFor();
-    assert.equal(await page.locator("#campaign-confirm-button").isDisabled(), true);
-    await page.locator("#campaign-edit-button").click();
+    await page.locator("#campaign-preview-count").getByText("По выбранным критериям нет зарегистрированных получателей.").waitFor();
+    assert.equal(await campaignConfirm(page).isDisabled(), true);
+    await cancelCampaign(page).click();
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-campaign-new").click();
-    assert.equal(await page.locator("#campaign-preview").isVisible(), false);
+    assert.equal(await campaignDialog(page).isVisible(), false);
     assert.equal(await page.locator('[data-campaign-group="10"]').isChecked(), true);
     assert.equal(await page.locator("#campaign-text").inputValue(), "Группа без участников");
     assert.equal(db.campaigns.length, 0);
@@ -2278,22 +2449,24 @@ test("Changed campaign recipients require a new explicit confirmation", async ()
     const { page, errors } = await createPage(123, 390);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-campaign-new").click();
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-text").fill("Confirmed text");
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview-users").getByText("Анна Петрова").waitFor();
+    await campaignDialog(page).getByText("Анна Петрова · Г-9").waitFor();
     db.users[0].study_group = null;
     db.users[1].study_group = { id: 9, code: "Г-9" };
-    await page.locator("#campaign-confirm-button").click();
-    await page.locator("#campaign-preview-users").getByText("Иван Иванов").waitFor();
-    assert.match(await page.locator("#campaign-compose-error").innerText(), /Состав получателей изменился/);
+    await campaignConfirm(page).click();
+    await campaignDialog(page).getByText("Иван Иванов · Г-9").waitFor();
+    await campaignDialog(page).getByText(/Состав получателей изменился.*Добавлены · Иван Иванов.*Исключены · Анна Петрова/).waitFor();
     assert.equal(await page.locator("#campaign-text").inputValue(), "Confirmed text");
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), true);
     assert.equal(db.campaigns.length, 0);
     const posts = () => db.requests.filter((r) =>
       r.method === "POST" && r.path === "/api/admin/message-campaigns");
     assert.equal(posts().length, 1);
-    await page.locator("#campaign-confirm-button").click();
+    await campaignConfirm(page).click();
     await page.locator("#inbox-campaign-history-screen").waitFor({ state: "visible" });
     assert.equal(posts().length, 2);
     assert.notEqual(posts()[0].key, posts()[1].key);
@@ -2309,28 +2482,35 @@ test("A late campaign creation response cannot navigate away from the new inbox 
     const { page, errors } = await createPage(123, 390);
     await page.locator("#inbox-open").click();
     await page.locator("#inbox-campaign-new").click();
+    await chooseManual(page);
+    await openCampaignGroups(page);
     await page.locator('[data-campaign-group="9"]').check();
     await page.locator("#campaign-text").fill("Confirmed before navigation");
     await page.locator("#campaign-preview-button").click();
-    await page.locator("#campaign-preview").waitFor({ state: "visible" });
+    await campaignDialog(page).waitFor({ state: "visible" });
 
     db.createWait = true;
     const committed = new Promise((done) => { db.createWaitReached = done; });
-    await page.locator("#campaign-confirm-button").click();
+    await campaignConfirm(page).click();
     await committed;
-    await page.locator("#inbox-back").click();
+    await page.keyboard.press("Escape");
+    assert.equal(await campaignDialog(page).isVisible(), true);
+    await page.evaluate(() => {
+      document.getElementById("inbox-dialog").close();
+      document.getElementById("inbox-open").click();
+    });
     await page.locator("#inbox-new").click();
     await page.locator("#inbox-new-screen").waitFor({ state: "visible" });
 
     db.releaseCreate();
-    await page.waitForFunction(() => !document.getElementById("campaign-preview-button").disabled);
+    await page.waitForFunction(() => document.getElementById("campaign-text").value === "");
     assert.equal(await page.locator("#inbox-new-screen").isVisible(), true);
     assert.equal(await page.locator("#inbox-campaign-history-screen").isVisible(), false);
     await page.locator("#inbox-back").click();
     await page.locator("#inbox-campaign-new").click();
     assert.equal(await page.locator("#campaign-text").inputValue(), "");
     assert.equal(await page.locator('[data-campaign-group="9"]').isChecked(), false);
-    assert.equal(await page.locator("#campaign-preview").isVisible(), false);
+    assert.equal(await campaignDialog(page).isVisible(), false);
     assert.equal(db.campaigns.length, 1);
     assert.deepEqual(errors, []);
   });
@@ -2887,7 +3067,7 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     assert.ok(chatWarningId);
     assert.equal(chatDescription, chatWarningId);
     assert.equal(cleanChatDescription, null);
-    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход: 2/);
+    assert.match(await page.locator('[data-campaign-id="1"]').innerText(), /Неизвестный исход · 2/);
     assert.equal(await campaignWarning.innerText(), campaignRetryWarning);
     assert.equal(await campaignRetry.getAttribute("aria-describedby"), "campaign-retry-warning");
     assert.ok(retryLayouts.every(Boolean));
@@ -2901,8 +3081,7 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     await page.locator('[data-campaign-id="1"]').click();
     await campaignWarning.waitFor();
     await campaignRetry.click();
-    await page.waitForFunction(() => document.getElementById("campaign-detail-summary")
-      .textContent.includes("В очереди: 2"));
+    await page.locator('[data-campaign-id="1"]').getByText(/В работе · 2/).waitFor();
     assert.equal(await campaignWarning.isVisible(), false);
     assert.equal(await page.locator("#campaign-retry-button").getAttribute("aria-describedby"), null);
     assert.deepEqual(db.campaigns[0].recipients.map((recipient) => recipient.status), ["sent", "queued", "queued"]);
@@ -3812,6 +3991,7 @@ test("Named inbox areas are reachable by keyboard and the last message stays vis
     assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
     await opener.press("Enter");
     await page.locator("#inbox-campaign-new").press("Enter");
+    await chooseManual(page);
     const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
     await choices.getByRole("checkbox").first().waitFor();
     await page.locator("#campaign-user-filter").focus();
@@ -3898,6 +4078,7 @@ test("A queued close preserves the reopened inbox campaign and releases its Back
     }));
 
     assert.deepEqual(reopened, { open: true, active: "inbox-title", backListeners: 1 });
+    await chooseManual(page);
     const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
     const first = choices.getByRole("checkbox").first();
     await first.waitFor();

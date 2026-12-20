@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
 from topsbottg.models import PayoutDeliveryFailure, PayoutStatus
@@ -212,6 +212,7 @@ class PayoutOut(BaseModel):
 class CampaignRecipientsIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    scope: Literal["manual", "all_registered"] = "manual"
     user_ids: list[int] = Field(default_factory=list, max_length=5000)
     study_group_ids: list[int] = Field(default_factory=list, max_length=5000)
 
@@ -223,6 +224,12 @@ class CampaignRecipientsIn(BaseModel):
         ):
             raise ValueError("IDs must be positive integers")
         return values
+
+    @model_validator(mode="after")
+    def _all_registered_has_no_explicit_ids(self):
+        if self.scope == "all_registered" and (self.user_ids or self.study_group_ids):
+            raise ValueError("all_registered cannot be combined with explicit IDs")
+        return self
 
 
 class CampaignCreateIn(CampaignRecipientsIn):

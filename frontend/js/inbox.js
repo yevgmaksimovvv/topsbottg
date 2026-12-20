@@ -9,7 +9,7 @@ import { createInboxList } from "./inbox-list.js";
 import { createInboxReadProgress } from "./inbox-read.js";
 import {
   backFromCampaignReview, bindCampaignControls, campaignsActive, leaveCampaignScreens,
-  openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent,
+  openCampaignCompose, openCampaignHistory, refreshCampaignsFromEvent, resetCampaignSession,
 } from "./campaigns.js";
 
 const inbox = {
@@ -1010,6 +1010,7 @@ export function configureInboxClient(client, { actorId = null } = {}) {
   editor.resetSession();
   inbox.previousTextPage = null;
   if (client !== inbox.client) conversations.clear();
+  if (!client || actorId !== inbox.actorId) resetCampaignSession();
   inbox.client = client;
   inbox.actorId = client ? actorId : null;
   inbox.unread = 0;

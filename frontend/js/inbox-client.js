@@ -61,18 +61,18 @@ export function createInboxApiClient(request) {
         method: "POST", redirect: "error", cache: "no-store", signal,
       });
     },
-    campaignPreview({ user_ids = [], study_group_ids = [] }, { signal } = {}) {
+    campaignPreview({ scope, user_ids = [], study_group_ids = [] }, { signal } = {}) {
       return request("/admin/message-campaigns/preview", {
         method: "POST",
         signal,
-        body: JSON.stringify({ user_ids, study_group_ids }),
+        body: JSON.stringify({ scope, user_ids, study_group_ids }),
       });
     },
-    campaignCreate({ user_ids, study_group_ids, text, recipient_set_sha256, idempotency_key }) {
+    campaignCreate({ scope, user_ids, study_group_ids, text, recipient_set_sha256, idempotency_key }) {
       return request("/admin/message-campaigns", {
         method: "POST",
         headers: { "Idempotency-Key": idempotency_key },
-        body: JSON.stringify({ user_ids, study_group_ids, text, recipient_set_sha256 }),
+        body: JSON.stringify({ scope, user_ids, study_group_ids, text, recipient_set_sha256 }),
       });
     },
     campaignList({ cursor = null, limit = 50, signal } = {}) {

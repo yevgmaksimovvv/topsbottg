@@ -667,3 +667,87 @@ async def test_pg_confirmed_recipient_set_change_rolls_back(
         assert await session.scalar(select(func.count()).select_from(MessageCampaign)) == 1
         for table in (CampaignRecipient, ChatMessage, ChatMessageOutbox, Conversation):
             assert await session.scalar(select(func.count()).select_from(table)) == len(saved_ids)
+
+
+@pytest.mark.postgres
+async def test_pg_all_registered_campaign_validates_snapshot_and_replays(
+    postgres_campaign, admin_init_data, non_admin_init_data,
+):
+    client, factory, ids, a, _ = postgres_campaign
+    preview_url = "/api/admin/message-campaigns/preview"
+    create_url = "/api/admin/message-campaigns"
+    criteria = {"scope": "all_registered"}
+    headers = _headers(admin_init_data, "all-registered")
+
+    async with factory() as session:
+        extra = [
+            User(
+                telegram_id=88100 + index, full_name=f"Recipient {index + 21}",
+                study_group_id=None, registration_completed_at=datetime.now(UTC),
+            )
+            for index in range(34)
+        ]
+        replacement = User(telegram_id=88200, full_name="Incomplete registration")
+        session.add_all([
+            *extra, replacement,
+            User(telegram_id=88201, full_name=" Без ФИО ", registration_completed_at=datetime.now(UTC)),
+            User(telegram_id=88202, full_name=" ", registration_completed_at=datetime.now(UTC)),
+        ])
+        await session.commit()
+        expected = ids + [user.id for user in extra]
+        replacement_id = replacement.id
+
+    assert (await client.post(preview_url, json=criteria,
+                              headers=_headers(non_admin_init_data))).status_code == 403
+    assert (await client.post(preview_url, json={**criteria, "user_ids": ids[:1]},
+                              headers=headers)).status_code == 422
+    assert (await client.post(preview_url, json={**criteria, "study_group_ids": [a]},
+                              headers=headers)).status_code == 422
+    empty = await client.post(preview_url, json={}, headers=headers)
+    assert empty.json()["recipient_count"] == 0
+    preview = await client.post(preview_url, json=criteria, headers=headers)
+    audience = preview.json()
+    assert audience["recipient_count"] == 54
+    assert [row["user_id"] for row in audience["recipients"]] == expected
+    assert audience["recipients"][50]["study_group_name"] is None
+    body = {**criteria, "text": "Расписание", "recipient_set_sha256": audience["recipient_set_sha256"]}
+
+    async with factory() as session:
+        old_user = await session.get(User, ids[0])
+        old_user.registration_completed_at = None
+        new_user = await session.get(User, replacement_id)
+        new_user.registration_completed_at = datetime.now(UTC)
+        await session.commit()
+    assert (await client.post(create_url, headers=headers, json=body)).json() == {
+        "detail": "campaign_recipient_set_changed",
+    }
+    async with factory() as session:
+        assert await session.scalar(select(func.count(MessageCampaign.id))) == 0
+
+    expected = expected[1:] + [replacement_id]
+    body["recipient_set_sha256"] = _digest(expected)
+    results = await asyncio.wait_for(asyncio.gather(*[
+        client.post(create_url, headers=headers, json=body) for _ in range(4)
+    ]), timeout=35)
+    assert all(result.status_code == 202 for result in results)
+    assert len({result.json()["id"] for result in results}) == 1
+    campaign_id = results[0].json()["id"]
+
+    async with factory() as session:
+        assert await session.scalar(select(func.count(MessageCampaign.id))) == 1
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 54
+        assert await session.scalar(
+            select(func.count(ChatMessage.id)).where(ChatMessage.source == "campaign")
+        ) == 54
+        assert await session.scalar(select(func.count(PayoutRecipient.id))) == 0
+        new_user = await session.get(User, replacement_id)
+        new_user.registration_completed_at = None
+        await session.commit()
+    again = await client.post(create_url, headers=headers, json=body)
+    assert again.status_code == 202 and again.json()["id"] == campaign_id
+    manual = {**body, "scope": "manual"}
+    assert (await client.post(create_url, headers=headers, json=manual)).status_code == 409
+    no_digest = {field: value for field, value in body.items() if field != "recipient_set_sha256"}
+    assert (await client.post(create_url, headers=headers, json=no_digest)).status_code == 422
+    detail = await client.get(f"{create_url}/{campaign_id}", headers=headers)
+    assert [row["user_id"] for row in detail.json()["recipients"]] == expected

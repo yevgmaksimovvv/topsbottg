@@ -7,6 +7,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,6 +62,7 @@ async def create_outgoing_message(
     idempotency_key: str,
     text: str,
     reply_to_message_id: int | None = None,
+    source: Literal["admin", "campaign"] = "admin",
 ) -> tuple[ChatMessage, bool]:
     """Atomically add a chat message and its delivery job. Commit belongs to the caller."""
     if not conversation_id > 0 or not admin_telegram_id > 0 or not idempotency_key:
@@ -103,7 +105,7 @@ async def create_outgoing_message(
         kind="text",
         text=text,
         author_admin_telegram_id=admin_telegram_id,
-        source="admin",
+        source=source,
     )
     outbox = ChatMessageOutbox(
         message=message,
