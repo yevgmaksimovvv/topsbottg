@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from topsbottg import services
 from topsbottg.models import (
+    AuditLog,
     Base,
     PaymentProfile,
     PayoutReadyNotification,
@@ -198,12 +199,43 @@ async def test_crossed_save_and_payment_serialize(snapshot_sessions, payment_fir
         assert active.payment_snapshot_version == 1
         if payment_first:
             assert payable.status == RecipientStatus.paid.value
+            assert payable.paid_by_admin_id == 102
             assert payable.payment_profile_snapshot == OLD
             assert payable.payment_snapshot_version == 1
         else:
             assert payable.status == RecipientStatus.payment_received.value
+            assert payable.paid_at is None
+            assert payable.paid_by_admin_id is None
             assert payable.payment_profile_snapshot == active.payment_profile_snapshot
             assert payable.payment_snapshot_version == 2
+        paid_at = payable.paid_at
+        snapshot_at = payable.payment_snapshot_updated_at
+
+    async with snapshot_sessions.begin() as session:
+        payable = await session.get(PayoutRecipient, payable_id)
+        if payment_first:
+            with pytest.raises(ValueError, match="recipient can only be marked paid"):
+                await services.mark_paid(session, payable, actor_telegram_id=103, expected_snapshot_version=1)
+        else:
+            await services.mark_paid(session, payable, actor_telegram_id=103, expected_snapshot_version=2)
+
+    async with snapshot_sessions() as session:
+        payable = await session.get(PayoutRecipient, payable_id)
+        assert payable.status == RecipientStatus.paid.value
+        assert payable.payment_snapshot_version == (1 if payment_first else 2)
+        assert payable.payment_profile_snapshot == (OLD if payment_first else {"raw_payment_details": CHANGED[0]})
+        assert payable.payment_snapshot_updated_at == snapshot_at
+        assert payable.paid_at is not None
+        if payment_first:
+            assert payable.paid_at == paid_at
+        winning_admin = 102 if payment_first else 103
+        assert payable.paid_by_admin_id == winning_admin
+        assert list(await session.scalars(
+            select(AuditLog.actor_telegram_id).where(
+                AuditLog.action == "recipient_marked_paid",
+                AuditLog.entity_id == str(payable_id),
+            )
+        )) == [winning_admin]
 
 
 @pytest.mark.asyncio

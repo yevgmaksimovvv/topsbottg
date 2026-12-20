@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import uuid4
 
@@ -63,6 +63,22 @@ class RecipientStatus(StrEnum):
     payment_received = "payment_received"
     paid = "paid"
     cancelled = "cancelled"
+
+
+class PayoutDeliveryFailure(StrEnum):
+    local_error = "local_error"
+    rejected = "rejected"
+    rate_limited = "rate_limited"
+    outcome_unknown = "outcome_unknown"
+
+    @property
+    def message(self) -> str:
+        return {
+            self.local_error: "Не удалось подготовить сообщение к отправке.",
+            self.rejected: "Telegram отклонил сообщение.",
+            self.rate_limited: "Telegram временно ограничил отправку.",
+            self.outcome_unknown: "Исход отправки неизвестен. Проверьте Telegram.",
+        }[self]
 
 
 class PayoutStatus(StrEnum):
@@ -223,6 +239,9 @@ class ChatMessageOutbox(Base, TimestampMixin):
     )
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="queued", server_default="queued")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    outcome_uncertain: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -380,6 +399,11 @@ class Payout(Base, TimestampMixin):
         CheckConstraint("period_start_month BETWEEN 1 AND 12", name="ck_payouts_period_start_month"),
         CheckConstraint("period_end_day BETWEEN 1 AND 31", name="ck_payouts_period_end_day"),
         CheckConstraint("period_end_month BETWEEN 1 AND 12", name="ck_payouts_period_end_month"),
+        UniqueConstraint("created_by_telegram_id", "create_idempotency_key", name="uq_payouts_creator_create_key"),
+        CheckConstraint(
+            "(create_idempotency_key IS NULL) = (create_payload_digest IS NULL)",
+            name="ck_payouts_create_idempotency_pair",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -392,9 +416,24 @@ class Payout(Base, TimestampMixin):
     message_after_period: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=PayoutStatus.draft.value)
     created_by_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    create_idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    create_payload_digest: Mapped[str | None] = mapped_column(String(64))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
+
+
+class PayoutSendReceipt(Base):
+    __tablename__ = "payout_send_receipts"
+    __table_args__ = (
+        CheckConstraint("recipient_count > 0", name="ck_payout_send_receipts_count"),
+    )
+
+    payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), primary_key=True)
+    actor_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    key_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    recipient_count: Mapped[int] = mapped_column(nullable=False)
 
 
 class PayoutRecipient(Base, TimestampMixin):
@@ -408,6 +447,9 @@ class PayoutRecipient(Base, TimestampMixin):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivery_retry_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid_by_admin_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -419,6 +461,27 @@ class PayoutRecipient(Base, TimestampMixin):
     payout: Mapped[Payout] = relationship(back_populates="recipients")
     user: Mapped[User] = relationship(back_populates="payout_recipients")
     payment_replies: Mapped[list[PaymentReply]] = relationship(back_populates="recipient")
+
+    @property
+    def delivery_failure(self) -> PayoutDeliveryFailure | None:
+        if self.status != RecipientStatus.failed.value:
+            return None
+        try:
+            failure = PayoutDeliveryFailure(self.failure_code)
+        except ValueError:
+            return PayoutDeliveryFailure.outcome_unknown
+        if failure is PayoutDeliveryFailure.rate_limited and self.retry_not_before is None:
+            return PayoutDeliveryFailure.outcome_unknown
+        return failure
+
+    @property
+    def delivery_retry_not_before(self) -> datetime | None:
+        if self.retry_not_before is None:
+            return None
+        # SQLite test databases return naive values for timezone-aware columns.
+        return self.retry_not_before.astimezone(UTC) if self.retry_not_before.tzinfo else (
+            self.retry_not_before.replace(tzinfo=UTC)
+        )
 
 
 class PaymentReply(Base, TimestampMixin):

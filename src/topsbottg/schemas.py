@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from topsbottg.constants import MAX_PAYOUT_MESSAGE_LENGTH
+from topsbottg.models import PayoutDeliveryFailure, PayoutStatus
 
 
 class AdminInvitationCreateIn(BaseModel):
@@ -58,6 +59,8 @@ class PaymentProfileRevealOut(BaseModel):
 class PayoutCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    require_idempotency: bool = Field(default=False, strict=True)
+
     period_start_day: int
     period_start_month: int
     period_end_day: int
@@ -92,6 +95,12 @@ class PayoutSendSelectedIn(PayoutSendPreviewIn):
     confirmed_user_ids: list[PayoutUserId] | None = None
 
 
+class PayoutSendReceiptOut(BaseModel):
+    payout_id: int
+    status: Literal["queued"] = "queued"
+    recipient_count: int
+
+
 class PayoutSendPreviewRecipientOut(BaseModel):
     user_id: int
     full_name: str | None
@@ -124,6 +133,10 @@ class AdminEventsTokenOut(BaseModel):
     expires_in: int
 
 
+class RetryRecipientIn(BaseModel):
+    expected_retry_count: int = Field(ge=0, strict=True)
+
+
 class MarkPaidIn(BaseModel):
     expected_snapshot_version: int = Field(ge=1, strict=True)
     paid_at: datetime | None = None
@@ -147,6 +160,9 @@ class RecipientOut(BaseModel):
     sent_at: datetime | None = None
     failed_at: datetime | None = None
     failure_reason: str | None = None
+    failure_code: PayoutDeliveryFailure | None = None
+    delivery_retry_count: int = 0
+    retry_not_before: datetime | None = None
     replied_at: datetime | None = None
     paid_at: datetime | None = None
     paid_by_admin_id: int | None = None
@@ -155,6 +171,14 @@ class RecipientOut(BaseModel):
     payment_snapshot_version: int = 0
     payment_snapshot_updated_at: datetime | None = None
     reply: ReplyOut | None = None
+
+
+class PayoutLifecycleConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: PayoutStatus
+    period_label: str = Field(min_length=1, max_length=32)
+    unfinished_recipient_count: int = Field(ge=0, strict=True)
 
 
 class PayoutOut(BaseModel):
@@ -241,6 +265,7 @@ class CampaignOut(BaseModel):
     sending_count: int
     sent_count: int
     failed_count: int
+    delivery_outcome_uncertain_count: int
     text: str | None = None
 
 
@@ -253,6 +278,7 @@ class CampaignRecipientOut(BaseModel):
     status: str
     error_code: str | None
     retry_count: int
+    delivery_outcome_uncertain: bool
 
 
 class CampaignDetailOut(CampaignOut):
@@ -293,8 +319,11 @@ class ChatMessageOut(BaseModel):
     author_admin_telegram_id: int | None = None
     telegram_message_id: int | None = None
     reply_to_telegram_message_id: int | None = None
+    reply_to_message_id: int | None = None
+    own_request_key: str | None = None
     delivery_status: Literal["queued", "sending", "sent", "failed"] | None = None
     delivery_error_code: str | None = None
+    delivery_outcome_uncertain: bool = False
     attachment: dict | None = None
 
 

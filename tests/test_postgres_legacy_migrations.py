@@ -16,6 +16,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from topsbottg.invitations import create_invitation, find_candidate
@@ -90,6 +91,18 @@ async def test_postgres_legacy_payout_survives_upgrade_to_head():
                 VALUES (1, 'synthetic A')
             """))
 
+        upgrade("0027_bot_payment_message_floor")
+        async with db_engine.begin() as connection:
+            await connection.execute(text("""
+                INSERT INTO payout_recipients (id, payout_id, user_id, status, failure_reason, failed_at)
+                VALUES (2, 1, 2, 'failed', 'SYNTHETIC_OLD_ERROR', CURRENT_TIMESTAMP)
+            """))
+
+            await connection.execute(text("""
+                INSERT INTO audit_log (actor_telegram_id, action, entity_type, entity_id)
+                VALUES (123, 'retry_failed_recipient', 'payout_recipient', '1')
+            """))
+
         await db_engine.dispose()
         db_engine = None
         upgrade("head")
@@ -162,6 +175,9 @@ async def test_postgres_legacy_payout_survives_upgrade_to_head():
             migration_head = ScriptDirectory.from_config(Config(str(repository / "alembic.ini"))).get_current_head()
             assert revision == migration_head
 
+        async with db_engine.begin() as connection:
+            await verify_legacy_delivery_sql(connection)
+
         async with AsyncSession(db_engine) as session:
             legacy = await find_candidate(session, telegram_id=987654321)
             assert legacy is not None and legacy.telegram_id == 987654321
@@ -178,3 +194,61 @@ async def test_postgres_legacy_payout_survives_upgrade_to_head():
                 await connection.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
         finally:
             await admin_engine.dispose()
+
+
+
+async def verify_legacy_delivery_sql(connection):
+    existing = (await connection.execute(text("""
+        SELECT status, failed_at, failure_code, failure_reason, retry_not_before
+        FROM payout_recipients WHERE id = 2
+    """))).one()
+    assert existing.status == "failed"
+    assert existing.failed_at is not None
+    assert existing.failure_code is None
+    assert existing.retry_not_before is None
+    assert existing.failure_reason == "SYNTHETIC_OLD_ERROR"
+    assert await connection.scalar(text("SELECT delivery_retry_count FROM payout_recipients WHERE id = 1")) == 1
+
+    old_worker = (await connection.execute(text("""
+        UPDATE payout_recipients
+        SET status = 'failed', failed_at = clock_timestamp(), failure_reason = 'SYNTHETIC_OLD_ERROR'
+        WHERE id = 1
+        RETURNING failure_code, failure_reason, retry_not_before
+    """))).one()
+    assert old_worker.failure_code == "outcome_unknown"
+    assert "SYNTHETIC_OLD_ERROR" not in old_worker.failure_reason
+    assert old_worker.retry_not_before is None
+    await connection.execute(text("UPDATE payouts SET status = 'partially_failed' WHERE id = 1"))
+
+    async def old_api_retry():
+        await connection.execute(text("UPDATE payouts SET status = 'sending' WHERE id = 1"))
+        return (await connection.execute(text("""
+            UPDATE payout_recipients
+            SET status = 'pending', failed_at = NULL, failure_reason = NULL
+            WHERE id = 1
+            RETURNING status, failure_code, retry_not_before, failed_at, failure_reason
+        """))).one()
+
+    with pytest.raises(IntegrityError, match="payout delivery retry is unavailable"):
+        async with connection.begin_nested():
+            await old_api_retry()
+    assert await connection.scalar(text("SELECT status FROM payouts WHERE id = 1")) == "partially_failed"
+    assert await connection.scalar(text("SELECT status FROM payout_recipients WHERE id = 1")) == "failed"
+
+    await connection.execute(text("""
+        UPDATE payout_recipients
+        SET failure_code = 'rate_limited', retry_not_before = clock_timestamp() + INTERVAL '1 hour'
+        WHERE id = 1
+    """))
+    with pytest.raises(IntegrityError, match="payout delivery retry is unavailable"):
+        async with connection.begin_nested():
+            await old_api_retry()
+    assert await connection.scalar(text("SELECT status FROM payouts WHERE id = 1")) == "partially_failed"
+    assert await connection.scalar(text("SELECT status FROM payout_recipients WHERE id = 1")) == "failed"
+
+    await connection.execute(text("""
+        UPDATE payout_recipients SET retry_not_before = clock_timestamp() - INTERVAL '1 hour'
+        WHERE id = 1
+    """))
+    assert await old_api_retry() == ("pending", None, None, None, None)
+    assert await connection.scalar(text("SELECT delivery_retry_count FROM payout_recipients WHERE id = 1")) == 2

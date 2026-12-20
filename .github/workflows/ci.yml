@@ -30,6 +30,7 @@ jobs:
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.browser == 'true' }}
       migrations: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.migrations == 'true' }}
       package: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.package == 'true' }}
+      docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.docs == 'true' }}
       deployment_filter: ${{ steps.filter.outputs.deployment }}
       deployment: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.deployment == 'true' }}
     steps:
@@ -370,11 +371,25 @@ jobs:
           TOPSBOT_BLUEGREEN_TEST: "1"
         run: uv run --locked python -m pytest -qs tests/test_bluegreen_deploy.py
 
+  docs:
+    name: Validate documentation and skills
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check repository Markdown and skill metadata
+        run: node scripts/ci/check-docs.mjs
+
   checks:
     name: checks
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, lint, python, postgres, browser, migrations, package]
+    needs: [changes, lint, python, postgres, browser, migrations, package, docs]
     steps:
       - name: Check out verification script
         uses: actions/checkout@v4
@@ -397,6 +412,8 @@ jobs:
           RESULT_MIGRATIONS: ${{ needs.migrations.result }}
           RUN_PACKAGE: ${{ needs.changes.outputs.package }}
           RESULT_PACKAGE: ${{ needs.package.result }}
+          RUN_DOCS: ${{ needs.changes.outputs.docs }}
+          RESULT_DOCS: ${{ needs.docs.result }}
           EVENT_NAME: ${{ github.event_name }}
           DEPLOYMENT_FILTER: ${{ needs.changes.outputs.deployment_filter }}
           DEPLOYMENT_OUTPUT: ${{ needs.changes.outputs.deployment }}
@@ -417,7 +434,7 @@ jobs:
       }}
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 15
+    timeout-minutes: 95
     concurrency:
       group: production-deploy
       cancel-in-progress: false
@@ -457,3 +474,68 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
         shell: bash
         run: bash scripts/ci-deploy.sh "$GITHUB_SHA"
+
+  delivery:
+    name: Verify production deployment skip
+    needs: [checks, changes]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.checks.result == 'success' &&
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        needs.changes.outputs.deployment == 'false'
+      }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - name: Check out the candidate and its history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Identify the last confirmed production deployment
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/delivery-baseline.mjs
+
+      - name: Apply deployment rules to the complete range
+        if: steps.baseline.outputs.state == 'compare'
+        id: range
+        uses: dorny/paths-filter@v4
+        with:
+          base: ${{ steps.baseline.outputs.sha }}
+          ref: ${{ github.sha }}
+          filters: .github/ci-paths.yml
+          predicate-quantifier: some-with-excludes
+          token: ''
+
+      - name: Report the deployment skip result
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ steps.baseline.outputs.sha }}
+          BASELINE_STATE: ${{ steps.baseline.outputs.state }}
+          REASON: ${{ steps.baseline.outputs.reason }}
+          RANGE_RESULT: ${{ steps.range.outcome }}
+          DEPLOYMENT_DIFF: ${{ steps.range.outputs.deployment }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASELINE_STATE" == same || ( "$BASELINE_STATE" == compare && "$RANGE_RESULT" == success && "$DEPLOYMENT_DIFF" == false ) ]]; then
+            echo "Production skip confirmed. Delivered: $BASE_SHA. Candidate: $GITHUB_SHA."
+          elif [[ "$BASELINE_STATE" == compare && "$RANGE_RESULT" == success && "$DEPLOYMENT_DIFF" == true ]]; then
+            echo "::error title=Production delivery gap::Delivered: $BASE_SHA. Candidate: $GITHUB_SHA. Verify the current main and arrange a full CI release of that revision."
+            exit 1
+          else
+            echo "::error title=Production delivery state unknown::Delivered: ${BASE_SHA:-unknown}. Candidate: $GITHUB_SHA. Reason: ${REASON:-missing_range_result}. Verify production and the last confirmed release before arranging delivery."
+            exit 1
+          fi

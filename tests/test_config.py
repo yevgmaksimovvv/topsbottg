@@ -183,6 +183,15 @@ def test_empty_broadcast_rate_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     _assert_invalid(monkeypatch, "BROADCAST_RATE_PER_SECOND")
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "0.099", "100.001", "nan", "inf", "-inf", "invalid"])
+def test_invalid_broadcast_rate_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_valid_env(monkeypatch)
+    monkeypatch.setenv("BROADCAST_RATE_PER_SECOND", value)
+    with pytest.raises(ValidationError, match="broadcast_rate_per_second"):
+        Settings()
+
+
 def test_chat_entrypoint_defaults_off_and_accepts_explicit_boolean(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

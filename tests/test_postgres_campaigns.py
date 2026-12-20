@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import Session
 
 from topsbottg.api import create_app
-from topsbottg.chat_outbox import claim_chat_outbox, settle_chat_outbox
+from topsbottg.chat_outbox import MAX_CHAT_ATTEMPTS, claim_chat_outbox, settle_chat_outbox
 from topsbottg.models import (
     AdminGrant,
     Base,
@@ -169,7 +169,23 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
         assert statuses == ["sending", "sending"]
 
     async with factory() as session:
-        assert await settle_chat_outbox(session, claim, telegram_message_id=901)
+        assert await settle_chat_outbox(
+            session, claim, error_code="timeout", outcome_uncertain=True,
+        )
+        job = await session.get(ChatMessageOutbox, claim.id)
+        retry_at = job.retry_at
+        await session.commit()
+    async with factory() as session:
+        recipient = await session.scalar(
+            select(CampaignRecipient).where(CampaignRecipient.outbox_id == claim.id)
+        )
+        assert (recipient.status, recipient.error_code) == ("queued", "timeout")
+        [retry] = await claim_chat_outbox(session, now=retry_at)
+        assert retry.id == claim.id
+        assert retry.attempts == 2
+        await session.commit()
+    async with factory() as session:
+        assert await settle_chat_outbox(session, retry, telegram_message_id=901)
         await session.commit()
     async with factory() as session:
         detail = await session.scalar(
@@ -181,15 +197,47 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
             session, second_claim, error_code="blocked", permanent=True
         )
         await session.commit()
-    mixed = (await client.get(f"/api/admin/message-campaigns/{cid}", headers=headers)).json()
+
+    # Simulate previously stored mirror values disagreeing with the durable jobs.
+    async with factory() as session:
+        sent_recipient, failed_recipient = [await session.scalar(
+            select(CampaignRecipient).where(CampaignRecipient.outbox_id == job_id)
+        ) for job_id in (claim.id, second_claim.id)]
+        sent_recipient.status = "queued"
+        sent_recipient.error_code = "mirror_only_error"
+        failed_recipient.status = "sent"
+        failed_recipient.error_code = None
+        user = await session.get(User, sent_recipient.user_id)
+        user.full_name = "Updated after campaign creation"
+        user.study_group_id = b
+        await session.commit()
+
+    detail_url = f"/api/admin/message-campaigns/{cid}"
+    detail_response = await client.get(detail_url, headers=headers)
+    assert detail_response.status_code == 200
+    mixed = detail_response.json()
     assert mixed["status"] == "partially_failed"
+    assert mixed["recipient_count"] == 2
+    assert mixed["queued_count"] == mixed["sending_count"] == 0
     assert mixed["sent_count"] == mixed["failed_count"] == 1
-    assert {r["status"] for r in mixed["recipients"]} == {"sent", "failed"}
+    assert mixed["delivery_outcome_uncertain_count"] == 1
+    recipients = mixed.pop("recipients")
+    assert [r["user_id"] for r in recipients] == ids[:2]
+    assert recipients[0]["full_name"] == "Recipient 1"
+    assert recipients[0]["study_group_name"] == "Группа A"
+    assert {
+        r["user_id"]: (r["status"], r["error_code"], r["delivery_outcome_uncertain"]) for r in recipients
+    } == {
+        sent_recipient.user_id: ("sent", None, True), failed_recipient.user_id: ("failed", "blocked", False),
+    }
+    history = await client.get("/api/admin/message-campaigns", headers=headers)
+    assert history.status_code == 200
+    assert history.json()["items"] == [mixed]
 
     # Two simultaneous retry requests must never create two jobs.
     retried = await asyncio.wait_for(asyncio.gather(
-        client.post(f"/api/admin/message-campaigns/{cid}/retry-failed", headers=headers),
-        client.post(f"/api/admin/message-campaigns/{cid}/retry-failed", headers=headers),
+        client.post(f"{detail_url}/retry-failed", headers=headers),
+        client.post(f"{detail_url}/retry-failed", headers=headers),
     ), timeout=15)
     assert [r.status_code for r in retried] == [200, 200]
     async with factory() as session:
@@ -200,11 +248,80 @@ async def test_pg_claims_are_exclusive_and_statuses_come_from_outbox(
             select(CampaignRecipient).where(CampaignRecipient.outbox_id == second_claim.id)
         )
         assert recipient.retry_count == 1
-        assert recipient.status == "queued"
+        assert recipient.status == "queued" and recipient.error_code is None
         sent = await session.get(ChatMessageOutbox, claim.id)
         assert sent.status == "sent" and sent.telegram_message_id == 901
-    after = (await client.get(f"/api/admin/message-campaigns/{cid}", headers=headers)).json()
+    after = (await client.get(detail_url, headers=headers)).json()
     assert after["queued_count"] == 1 and after["sent_count"] == 1
+
+    async with factory() as stopped_worker:
+        [abandoned] = await claim_chat_outbox(stopped_worker)
+        assert abandoned.id == second_claim.id and abandoned.attempts == 1
+        job = await stopped_worker.get(ChatMessageOutbox, abandoned.id)
+        lease_end = job.claimed_until
+        await stopped_worker.commit()
+    async with factory() as restarted_worker:
+        [recovered] = await claim_chat_outbox(restarted_worker, now=lease_end)
+        assert recovered.id == abandoned.id and recovered.attempts == 2
+        assert recovered.claim_token != abandoned.claim_token
+        await restarted_worker.commit()
+    async with factory() as session:
+        assert not await settle_chat_outbox(session, abandoned, telegram_message_id=902)
+        assert await settle_chat_outbox(session, recovered, telegram_message_id=903)
+        await session.commit()
+
+    recovered_detail = (await client.get(detail_url, headers=headers)).json()
+    assert recovered_detail["status"] == "sent"
+    assert recovered_detail["recipient_count"] == recovered_detail["sent_count"] == 2
+    assert recovered_detail["delivery_outcome_uncertain_count"] == 2
+    assert [r["user_id"] for r in recovered_detail["recipients"]] == ids[:2]
+    assert all(r["status"] == "sent" and r["error_code"] is None for r in recovered_detail["recipients"])
+
+
+@pytest.mark.postgres
+async def test_pg_expired_last_campaign_claim_updates_mirror_atomically(postgres_campaign, admin_init_data):
+    client, factory, ids, _, _ = postgres_campaign
+    headers = _headers(admin_init_data, key="expired-last-claim")
+    response = await client.post("/api/admin/message-campaigns", json={
+        "user_ids": ids[:1], "study_group_ids": [], "text": "Отправка",
+        "recipient_set_sha256": _digest(ids[:1]),
+    }, headers=headers)
+    assert response.status_code == 202
+    campaign_id = response.json()["id"]
+
+    async with factory() as session:
+        job = await session.scalar(select(ChatMessageOutbox))
+        job.attempts = MAX_CHAT_ATTEMPTS - 1
+        [claim] = await claim_chat_outbox(session)
+        assert claim.attempts == MAX_CHAT_ATTEMPTS
+        lease_end = job.claimed_until
+        await session.commit()
+
+    async with factory() as worker, factory() as observer:
+        assert await claim_chat_outbox(worker, now=lease_end) == []
+        assert await observer.scalar(select(ChatMessageOutbox.status)) == "sending"
+        assert await observer.scalar(select(CampaignRecipient.status)) == "sending"
+        await worker.rollback()
+
+    async with factory() as worker:
+        assert await claim_chat_outbox(worker, now=lease_end) == []
+        await worker.commit()
+    async with factory() as observer:
+        job = await observer.get(ChatMessageOutbox, claim.id)
+        recipient = await observer.scalar(select(CampaignRecipient))
+        assert (job.status, job.error_code) == (recipient.status, recipient.error_code) == (
+            "failed", "attempts_exhausted",
+        )
+        assert job.outcome_uncertain is True
+        assert job.claim_token is None and job.claimed_until is None
+        assert recipient.retry_count == 0
+
+    response = await client.get(f"/api/admin/message-campaigns/{campaign_id}", headers=headers)
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["status"] == "failed"
+    assert detail["recipient_count"] == detail["failed_count"] == detail["delivery_outcome_uncertain_count"] == 1
+    assert detail["recipients"][0]["error_code"] == "attempts_exhausted"
 
 
 @pytest.mark.postgres
