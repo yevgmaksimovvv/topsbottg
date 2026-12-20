@@ -14,7 +14,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from topsbottg.api import create_app
-from topsbottg.chat_outbox import claim_chat_outbox, settle_chat_outbox
+from topsbottg.attachment_staging import StagedUpload
+from topsbottg.chat_outbox import claim_chat_outbox, create_outgoing_attachment, settle_chat_outbox
 from topsbottg.models import Base, ChatMessage, ChatMessageOutbox, Conversation, User
 from topsbottg.worker import deliver_chat_outbox
 
@@ -173,10 +174,72 @@ async def test_pg_crash_after_send_before_commit_may_duplicate_telegram(
         job = await session.get(ChatMessageOutbox, claim.id)
         message = await session.get(ChatMessage, message_id)
         assert job.status == "sent" and job.attempts == 2
+        assert job.outcome_uncertain is True
         assert job.telegram_message_id == 502 == message.telegram_message_id
         assert await session.scalar(select(func.count(ChatMessage.id))) == 1
         assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 1
     assert telegram_deliveries == [501, 502]
+    history = await client.get(path, headers=headers)
+    [public] = history.json()["items"]
+    assert public["delivery_status"] == "sent"
+    assert public["delivery_outcome_uncertain"] is True
+    assert public["delivery_error_code"] is None
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("staged_file_exists", [True, False])
+async def test_pg_attachment_outcome_after_lost_reply_or_missing_file(
+    postgres_outbox, admin_init_data, tmp_path, staged_file_exists,
+):
+    client, factory, cid = postgres_outbox
+    staged = StagedUpload(
+        key="a" * 48, size=6, digest="b" * 64, kind="document",
+        mime_type="application/pdf", filename="Расписание.pdf",
+    )
+    if staged_file_exists:
+        (tmp_path / staged.key).write_bytes(b"%PDF-1")
+    async with factory() as session:
+        await create_outgoing_attachment(
+            session, conversation_id=cid, admin_telegram_id=123, idempotency_key="document",
+            staged=staged, caption="Расписание", reply_to_message_id=None,
+        )
+        await session.commit()
+
+    deliveries = []
+
+    class Bot:
+        async def send_document(self, *args, **kwargs):
+            deliveries.append(100 + len(deliveries))
+            if len(deliveries) == 1:
+                raise TimeoutError("synthetic private timeout text")
+            return SimpleNamespace(
+                message_id=deliveries[-1],
+                document=SimpleNamespace(file_id="synthetic-file-id", file_unique_id="synthetic-unique-id"),
+            )
+
+    await deliver_chat_outbox(Bot(), factory, str(tmp_path))
+    async with factory() as session:
+        job = await session.scalar(select(ChatMessageOutbox))
+        assert job.outcome_uncertain is staged_file_exists
+        if staged_file_exists:
+            assert job.status == "queued" and job.error_code == "timeout"
+            job.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+        else:
+            assert job.status == "failed" and job.error_code == "staging_file_missing"
+
+    await deliver_chat_outbox(Bot(), factory, str(tmp_path))
+    response = await client.get(
+        f"/api/admin/conversations/{cid}/messages", headers={"X-Telegram-Init-Data": admin_init_data},
+    )
+    assert response.status_code == 200
+    [message] = response.json()["items"]
+    assert message["delivery_outcome_uncertain"] is staged_file_exists
+    assert message["delivery_status"] == ("sent" if staged_file_exists else "failed")
+    assert message["attachment"]["available"] is staged_file_exists
+    assert "synthetic private timeout text" not in response.text
+    assert "synthetic-file-id" not in response.text
+    assert deliveries == ([100, 101] if staged_file_exists else [])
 
 
 @pytest.mark.postgres

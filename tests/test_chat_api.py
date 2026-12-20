@@ -149,10 +149,11 @@ async def test_history_message_contract_and_backwards_cursor(
     assert set(msg) == {
         "id", "conversation_id", "direction", "kind", "text", "caption", "created_at",
         "author_admin_telegram_id", "telegram_message_id", "reply_to_telegram_message_id",
-        "delivery_status", "delivery_error_code", "attachment",
+        "delivery_status", "delivery_error_code", "delivery_outcome_uncertain", "attachment",
     }
     assert msg["attachment"] is None
     assert msg["delivery_status"] is None
+    assert msg["delivery_outcome_uncertain"] is False
     assert msg["direction"] == "incoming"
     assert msg["created_at"].endswith(("Z", "+00:00"))
     assert (await client.get(url, headers=admin, params={"limit": 2})).json() == newest.json()

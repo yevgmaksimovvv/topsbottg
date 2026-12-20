@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import urllib.request
+from typing import Literal
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -41,6 +42,7 @@ from topsbottg.models import (
     Payout,
     PayoutDeliveryFailure,
     PayoutRecipient,
+    PayoutSendReceipt,
     PayoutStatus,
     StudyGroup,
     User,
@@ -52,9 +54,11 @@ from topsbottg.schemas import (
     MarkPaidIn,
     PaymentProfileRevealOut,
     PayoutCreate,
+    PayoutLifecycleConfirmation,
     PayoutOut,
     PayoutSendPreviewIn,
     PayoutSendPreviewOut,
+    PayoutSendReceiptOut,
     PayoutSendSelectedIn,
     PayoutUpdate,
     RecipientOut,
@@ -72,8 +76,10 @@ from topsbottg.services import (
     PayoutClosedConflict,
     PayoutCreateConflict,
     PayoutDeliveryRetryConflict,
-    PayoutHideConflict,
+    PayoutLifecycleConflict,
+    PayoutNoticesTooLong,
     PayoutRecipientSetConflict,
+    PayoutSendKeyConflict,
     SnapshotVersionConflict,
     add_recipients,
     cancel_payout,
@@ -999,8 +1005,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             ],
         }
 
-    # Resolve authorization before validating the destructive operation's expected status.
-    async def require_payout_hide_admin(
+    # Check administration rights before validating lifecycle confirmation data.
+    async def require_payout_lifecycle_admin(
         session: AsyncSession = Depends(get_session),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> int:
@@ -1010,7 +1016,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
     async def admin_delete_payout(
         payout_id: int,
         expected_status: PayoutStatus = Query(description="Payout status shown at confirmation."),
-        actor_id: int = Depends(require_payout_hide_admin),
+        actor_id: int = Depends(require_payout_lifecycle_admin),
         session: AsyncSession = Depends(get_session),
     ) -> None:
         async with payout_send_lock(payout_id, session):
@@ -1019,7 +1025,7 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
                 raise HTTPException(status_code=404, detail="payout not found")
             try:
                 await delete_payout(session, payout, actor_telegram_id=actor_id, expected_status=expected_status)
-            except PayoutHideConflict as exc:
+            except PayoutLifecycleConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1188,15 +1194,25 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=409, detail="payout can only be sent from draft")
         return await preview_payout_send(session, payout_id, payload.user_ids)
 
-    @app.post("/api/admin/payouts/{payout_id}/send-selected")
-    async def admin_send_selected_payout(
+    async def perform_selected_payout_send(
         payout_id: int,
         payload: PayoutSendSelectedIn,
-        session: AsyncSession = Depends(get_session),
-        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ) -> dict[str, object]:
+        session: AsyncSession,
+        x_telegram_init_data: str | None,
+        idempotency_key: str | None,
+        *,
+        versioned: bool,
+    ) -> PayoutSendReceiptOut | dict[str, object]:
         telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        if versioned and idempotency_key is None:
+            raise HTTPException(status_code=400, detail="payout_send_key_required")
+        if idempotency_key is not None and (
+            not 1 <= len(idempotency_key) <= 128
+            or any(not 33 <= ord(char) <= 126 for char in idempotency_key)
+        ):
+            raise HTTPException(status_code=400, detail="invalid_payout_send_key")
+        if versioned and payload.confirmed_user_ids is None:
+            raise HTTPException(status_code=422, detail="payout_send_confirmation_required")
         log_event(
             logger,
             "INFO",
@@ -1206,17 +1222,22 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             payout_id=payout_id,
             recipients_count=len(payload.user_ids),
         )
-        # Idempotency-Key сейчас не дедуплицирует повторные запросы отправки.
         if not 1 <= payout_id <= 2**31 - 1:
             raise HTTPException(status_code=404, detail="payout not found")
         try:
-            payout = await send_selected_payout(
+            result = await send_selected_payout(
                 session,
                 payout_id,
                 actor_telegram_id=telegram_id,
                 user_ids=payload.user_ids,
                 confirmed_user_ids=payload.confirmed_user_ids,
+                owner_ids=settings.admin_ids_set,
+                idempotency_key=idempotency_key,
             )
+        except AccessDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except PayoutSendKeyConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="payout not found") from exc
         except PayoutRecipientSetConflict as exc:
@@ -1226,6 +1247,9 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.commit()
+        if isinstance(result, PayoutSendReceipt):
+            return PayoutSendReceiptOut(payout_id=payout_id, recipient_count=result.recipient_count)
+        payout = result
         await session.refresh(payout)
         recipients = await get_payout_recipients(session, payout_id)
         log_event(
@@ -1240,6 +1264,30 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         )
         replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
         return serialize_payout_snapshot(payout, recipients, replies)
+
+    @app.post("/api/admin/payouts/{payout_id}/send-selected")
+    async def admin_send_selected_payout(
+        payout_id: int,
+        payload: PayoutSendSelectedIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> PayoutSendReceiptOut | dict[str, object]:
+        return await perform_selected_payout_send(
+            payout_id, payload, session, x_telegram_init_data, idempotency_key, versioned=False
+        )
+
+    @app.post("/api/admin/payouts/{payout_id}/send-selected-v2", response_model=PayoutSendReceiptOut)
+    async def admin_send_selected_payout_v2(
+        payout_id: int,
+        payload: PayoutSendSelectedIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> PayoutSendReceiptOut | dict[str, object]:
+        return await perform_selected_payout_send(
+            payout_id, payload, session, x_telegram_init_data, idempotency_key, versioned=True
+        )
 
     @app.post("/api/admin/payouts/{payout_id}/send-additional")
     async def admin_send_additional_payout(
@@ -1259,6 +1307,8 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except InvalidAdditionalRecipients as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except PayoutNoticesTooLong as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.refresh(payout)
         recipients = await get_payout_recipients(session, payout_id)
         replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
@@ -1269,75 +1319,88 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             "already_present_user_ids": already_present,
         }
 
-    @app.post("/api/admin/payouts/{payout_id}/close")
-    async def admin_close_payout(
+    async def update_payout_lifecycle(
         payout_id: int,
-        session: AsyncSession = Depends(get_session),
-        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        session: AsyncSession,
+        telegram_id: int,
+        operation: Literal["close", "cancel"],
+        *,
+        confirmation: PayoutLifecycleConfirmation | None = None,
+        init_data: str | None = None,
     ) -> PayoutOut:
-        telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        closing = operation == "close"
         log_event(
             logger,
             "INFO",
-            "payout_close_requested",
-            "Админ запросил закрытие выплаты",
+            f"payout_{operation}_requested",
+            "Админ запросил закрытие выплаты" if closing else "Админ запросил отмену выплаты",
             actor_telegram_id=telegram_id,
             payout_id=payout_id,
         )
-        payout = await get_payout(session, payout_id)
-        if payout is None:
-            raise HTTPException(status_code=404, detail="payout not found")
-        try:
-            payout = await complete_payout(session, payout, actor_telegram_id=telegram_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await session.commit()
+
+        async def change() -> Payout:
+            payout = await get_payout(session, payout_id, for_update=confirmation is not None)
+            if confirmation is not None:
+                # Wait for the payout first, then hold the grant through the commit.
+                await _require_admin(init_data, settings, session, lock_grant=True)
+            if payout is None:
+                raise HTTPException(status_code=404, detail="payout not found")
+            transition = complete_payout if closing else cancel_payout
+            try:
+                return await transition(session, payout, actor_telegram_id=telegram_id, confirmation=confirmation)
+            except PayoutLifecycleConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not closing or confirmation is not None:
+            async with payout_send_lock(payout_id, session):
+                payout = await change()
+        else:
+            payout = await change()
+            await session.commit()
         await session.refresh(payout)
         log_event(
             logger,
             "INFO",
-            "payout_close_completed",
-            "Выплата закрыта",
+            f"payout_{operation}_completed",
+            "Выплата закрыта" if closing else "Выплата отменена",
             actor_telegram_id=telegram_id,
             payout_id=payout.id,
             result_status=payout.status,
         )
         return serialize_payout(payout, await get_payout_recipients(session, payout_id))
 
+    @app.post("/api/admin/payouts/{payout_id}/close")
+    async def admin_close_payout(
+        payout_id: int,
+        session: AsyncSession = Depends(get_session),
+        telegram_id: int = Depends(require_payout_lifecycle_admin),
+    ) -> PayoutOut:
+        return await update_payout_lifecycle(payout_id, session, telegram_id, "close")
+
     @app.post("/api/admin/payouts/{payout_id}/cancel")
     async def admin_cancel_payout(
         payout_id: int,
         session: AsyncSession = Depends(get_session),
+        telegram_id: int = Depends(require_payout_lifecycle_admin),
+    ) -> PayoutOut:
+        return await update_payout_lifecycle(payout_id, session, telegram_id, "cancel")
+
+    @app.post("/api/admin/payouts/{payout_id}/lifecycle/{operation}")
+    async def admin_confirm_payout_lifecycle(
+        payout_id: int,
+        operation: Literal["close", "cancel"],
+        confirmation: PayoutLifecycleConfirmation,
+        session: AsyncSession = Depends(get_session),
+        telegram_id: int = Depends(require_payout_lifecycle_admin),
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
     ) -> PayoutOut:
-        telegram_id = await _require_admin(x_telegram_init_data, settings, session)
-        log_event(
-            logger,
-            "INFO",
-            "payout_cancel_requested",
-            "Админ запросил отмену выплаты",
-            actor_telegram_id=telegram_id,
-            payout_id=payout_id,
+        # An older API rejects this route instead of accepting an unguarded transition.
+        return await update_payout_lifecycle(
+            payout_id, session, telegram_id, operation,
+            confirmation=confirmation, init_data=x_telegram_init_data,
         )
-        async with payout_send_lock(payout_id, session):
-            payout = await get_payout(session, payout_id)
-            if payout is None:
-                raise HTTPException(status_code=404, detail="payout not found")
-            try:
-                payout = await cancel_payout(session, payout, actor_telegram_id=telegram_id)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            log_event(
-                logger,
-                "INFO",
-                "payout_cancel_completed",
-                "Выплата отменена",
-                actor_telegram_id=telegram_id,
-                payout_id=payout.id,
-                result_status=payout.status,
-            )
-        await session.refresh(payout)
-        return serialize_payout(payout, await get_payout_recipients(session, payout_id))
 
     async def queue_recipient_retry(
         payout_id: int,

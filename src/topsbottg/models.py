@@ -239,6 +239,9 @@ class ChatMessageOutbox(Base, TimestampMixin):
     )
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="queued", server_default="queued")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    outcome_uncertain: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -418,6 +421,19 @@ class Payout(Base, TimestampMixin):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
+
+
+class PayoutSendReceipt(Base):
+    __tablename__ = "payout_send_receipts"
+    __table_args__ = (
+        CheckConstraint("recipient_count > 0", name="ck_payout_send_receipts_count"),
+    )
+
+    payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), primary_key=True)
+    actor_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    key_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    recipient_count: Mapped[int] = mapped_column(nullable=False)
 
 
 class PayoutRecipient(Base, TimestampMixin):

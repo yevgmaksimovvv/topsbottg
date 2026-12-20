@@ -44,12 +44,12 @@ for (const width of [320, 390, 768, 1280]) {
         const release = Promise.withResolvers();
         const posts = [];
         let reads = 0;
-        let oldApi = false;
+        let retryError = null;
         await page.route("**/api/**", async (route) => {
           const path = new URL(route.request().url()).pathname;
           if (path.endsWith("/retry-delivery")) {
             posts.push({ path, data: route.request().postDataJSON() });
-            if (oldApi) return route.fulfill({ status: 404, json: { detail: "Not Found" } });
+            if (retryError) return route.fulfill(retryError);
             started.resolve();
             await release.promise;
             // The server accepted the repeat, and the next attempt has already failed.
@@ -157,7 +157,18 @@ for (const width of [320, 390, 768, 1280]) {
             assert.equal(await retryAfterPause.count(), 0);
             await page.clock.fastForward(61_000);
             await retryAfterPause.waitFor();
-            oldApi = true;
+            for (const [detail, message] of [
+              ["Telegram временно ограничил отправку. Повтор пока недоступен.", /Telegram временно ограничил отправку/],
+              ["synthetic internal details", /Данные выплаты изменились/],
+            ]) {
+              retryError = { status: 409, json: { detail } };
+              await retryAfterPause.click();
+              await confirm.click();
+              await dialog.waitFor({ state: "hidden" });
+              await page.locator("#toast").getByText(message).waitFor();
+              assert.doesNotMatch(await page.locator("#toast").innerText(), /synthetic internal details/);
+            }
+            retryError = { status: 404, json: { detail: "Not Found" } };
             const readsBeforeRollback = reads;
             await retryAfterPause.click();
             await confirm.click();
@@ -166,7 +177,7 @@ for (const width of [320, 390, 768, 1280]) {
               path: "/api/admin/payouts/72/recipients/503/retry-delivery",
               data: { expected_retry_count: 0 },
             });
-            assert.equal(posts.length, 2);
+            assert.equal(posts.length, 4);
             assert.ok(reads > readsBeforeRollback);
             assert.match(await waitingRow.innerText(), /Повторов доставки: 0/);
             await page.getByText("Повтор доставки недоступен. Проверьте выплату.", { exact: true }).waitFor();

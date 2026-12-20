@@ -247,6 +247,9 @@ async def claim_chat_outbox(
 
     claims: list[ChatOutboxClaim] = []
     for row in rows:
+        # An expired sending claim cannot tell us whether Telegram accepted it.
+        if row.status == "sending":
+            row.outcome_uncertain = True
         if row.attempts >= MAX_CHAT_ATTEMPTS:
             row.status = "failed"
             row.error_code = "attempts_exhausted"
@@ -347,6 +350,7 @@ async def settle_chat_outbox(
     error_code: str | None = None,
     retry_after: float | None = None,
     permanent: bool = False,
+    outcome_uncertain: bool = False,
     now: datetime | None = None,
 ) -> bool:
     """Compare claim tokens so a late response cannot overwrite a newer delivery attempt."""
@@ -380,6 +384,8 @@ async def settle_chat_outbox(
             attachment.telegram_file_unique_id = telegram_file_unique_id
             attachment.available = True
     else:
+        if outcome_uncertain or error_code is None:
+            row.outcome_uncertain = True
         row.error_code = (error_code or "delivery_unknown")[:64]
         if permanent or row.attempts >= MAX_CHAT_ATTEMPTS:
             row.status = "failed"

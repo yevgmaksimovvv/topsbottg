@@ -1,4 +1,4 @@
-import { $, state } from "./store.js";
+import { $, PAYMENT_MARK_UNCONFIRMED, state } from "./store.js";
 import { RECIPIENT_STATUS_LABELS } from "./constants.js";
 import { paymentSnapshotText } from "./payment-details.js";
 import { escapeHtml, formatTime } from "./utils.js";
@@ -100,6 +100,11 @@ function deliveryDetails(recipient, payoutIsFinal) {
   return "";
 }
 
+function recipientOperationMessage(id) {
+  return state.unconfirmedPaymentMarks.has(Number(id))
+    ? PAYMENT_MARK_UNCONFIRMED : state.recipientOperationError[id] || "";
+}
+
 function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
@@ -108,7 +113,7 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
     recipient.status === "payment_received" &&
     !["draft", "completed", "cancelled"].includes(payoutStatus) &&
     !state.recipientRefreshRequired[id];
-  const operationError = state.recipientOperationError[id];
+  const operationError = recipientOperationMessage(id);
   const payoutIsFinal = ["completed", "cancelled"].includes(payoutStatus);
   const canCheckSnapshot = recipient.status === "payment_received" &&
     !["draft", "completed", "cancelled"].includes(payoutStatus);
@@ -140,7 +145,8 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
       </div>
       ${canCheckSnapshot ? `<p id="snapshot-check-${id}" role="status">${state.loading.recipients ? "Загрузка реквизитов…" : escapeHtml(checkMessage)}</p>` : ""}
-      ${canMarkPaid ? `<div class="recipient-mark-paid"><button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${state.loading.markPaid && state.loadingRecipientId === id ? "disabled" : ""}>Отметить выплаченным</button></div>` : ""}
+      ${canMarkPaid ? `<div class="recipient-mark-paid"><button type="button" class="button button-quiet" data-action="mark-paid" data-recipient-id="${id}" ${(state.loading.markPaid && state.loadingRecipientId === id) || state.loading.recipients ||
+        state.recipientsLoadError ? "disabled" : ""}>Отметить выплаченным</button></div>` : ""}
     </div>
   </article>`;
 }
@@ -229,7 +235,7 @@ export function renderRecipientsInto() {
       recipient,
       payoutStatus,
       expanded,
-      operationError: state.recipientOperationError[id] || "",
+      operationError: recipientOperationMessage(id),
       refreshRequired: state.recipientRefreshRequired[id],
       snapshotCheck: expanded && state.recipientSnapshotChecks.get(Number(id)),
       copiedVersion: expanded && copiedVersion,
