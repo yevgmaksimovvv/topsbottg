@@ -43,8 +43,6 @@ async function withBackend(run, { release = null, engine = chromium } = {}) {
       ) : source);
     } catch { res.writeHead(404).end("Not found"); }
   });
-  await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  const browser = await engine.launch({ headless: true });
   const db = {
     messages: [incoming(201), incoming(202)],
     payouts: [],
@@ -464,7 +462,9 @@ async function withBackend(run, { release = null, engine = chromium } = {}) {
     return { page, errors, admin };
   }
 
+  const browser = await engine.launch({ headless: true });
   try {
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
     await run({ db, createPage, browser, unreadFor });
   } finally {
     await browser.close();
