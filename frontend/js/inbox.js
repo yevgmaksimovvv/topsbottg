@@ -61,6 +61,7 @@ const inbox = {
   replacedRetries: new Set(),
   sentFiles: new Map(),
   retryReview: null,
+  sendFeedbackOwners: new Map(),
   draftEdit: 0,
   openingUser: false,
   draftFile: null,
@@ -889,7 +890,7 @@ function reconcileHistory(list, markup, focusFrom, retryFocus) {
     }
     prepared.push(node);
   }
-  if (!focusTo && retryFocus?.from === active) {
+  if (retryFocus?.from === active) {
     focusFrom = active;
     focusTo = prepared.find((node) => node.dataset.inboxMessage === String(retryFocus.to)) ??
       el("inbox-history");
@@ -1217,8 +1218,14 @@ function leaveHistory() {
   ++inbox.sendScope;
   el("inbox-retry-dialog")?.close();
   clearRetryReview();
-  status("inbox-compose-status", "");
-  status("inbox-retry-status", "");
+  sendFeedback("inbox-compose-status", "");
+  sendFeedback("inbox-retry-status", "");
+}
+
+function sendFeedback(node, message, pending = null) {
+  status(node, message);
+  if (pending) inbox.sendFeedbackOwners.set(node, pending);
+  else inbox.sendFeedbackOwners.delete(node);
 }
 
 function retryTaken(message) {
@@ -1235,6 +1242,9 @@ function replacementFocus(from, to) {
 function acceptPending(pending, message) {
   inbox.pendingSends.delete(pending._sendRequest.idempotency_key);
   pending._accepted = true;
+  for (const [node, owner] of inbox.sendFeedbackOwners) {
+    if (owner === pending) sendFeedback(node, "");
+  }
   if (pending._retryOf != null) inbox.replacedRetries.add(pending._retryOf);
   // Keep a small window of local uploads available if Telegram later rejects one.
   if (pending._sendRequest.file && message.delivery_status !== "sent") {
@@ -1264,7 +1274,6 @@ async function deliverPending(pending, { draftEdit = null, retry = false, retryF
   const isCurrent = () => client === inbox.client && inbox.sendScope === scope && isOpen();
   const request = pending._sendRequest;
   const feedback = retry ? "inbox-retry-status" : "inbox-compose-status";
-  status(feedback, "");
   inbox.sending.set(id, pending);
   pending.delivery_status = "sending";
   renderHistory({ retryFocus: retryFrom == null ? null : replacementFocus(retryFrom, pending.id) });
@@ -1280,7 +1289,6 @@ async function deliverPending(pending, { draftEdit = null, retry = false, retryF
       if (!snapshot) inbox.messages.push(message);
       inbox.messages.sort((a, b) => a.id - b.id);
       if (draftEdit != null) clearSubmittedFile(pending, draftEdit);
-      status(feedback, "");
     } else {
       acceptPending(pending, message);
     }
@@ -1294,10 +1302,11 @@ async function deliverPending(pending, { draftEdit = null, retry = false, retryF
       retryFocus = acceptPending(pending, snapshot);
       accepted = true;
     } else if (isCurrent()) {
-      status(feedback, pending._replyUnavailable
+      const message = pending._replyUnavailable
         ? "Исходная цитата недоступна. Выберите действие у сообщения."
         : error?.status && error.status < 500 ? error.message
-          : "Результат запроса неизвестен. Повтор у сообщения использует исходные данные.");
+          : "Результат запроса неизвестен. Повтор у сообщения использует исходные данные.";
+      sendFeedback(feedback, message, pending);
     }
   } finally {
     if (inbox.sending.get(id) === pending) inbox.sending.delete(id);
@@ -1386,7 +1395,7 @@ function sendAttachment(caption, replyTo) {
   if (old && old._sendRequest.file === file && old._sendRequest.caption === caption &&
       old._sendRequest.reply_to_message_id === replyTo) {
     if (old._accepted) {
-      status("inbox-compose-status", "Это вложение уже принято к отправке. Проверьте его в истории.");
+      sendFeedback("inbox-compose-status", "Это вложение уже принято к отправке. Проверьте его в истории.");
     } else if (old._replyUnavailable) {
       reviewRetry(old);
     } else {
@@ -1411,7 +1420,20 @@ function sendMessage(textValue, replyTo) {
 
 function clearRetryReview() {
   inbox.retryReview = null;
-  if (el("inbox-retry-file")) el("inbox-retry-file").value = "";
+  for (const id of ["recipient", "body", "quote", "original-file", "file-status"]) {
+    status("inbox-retry-" + id, "");
+  }
+  const file = el("inbox-retry-file");
+  file.value = "";
+  file.removeAttribute("accept");
+  el("inbox-retry-file-label").hidden = true;
+  el("inbox-retry-file-status").hidden = true;
+  el("inbox-retry-uncertain").hidden = true;
+  const confirm = el("inbox-retry-confirm");
+  confirm.textContent = "Отправить заново";
+  confirm.disabled = true;
+  confirm.removeAttribute("aria-describedby");
+  el("inbox-retry-dialog").removeAttribute("aria-describedby");
 }
 
 function closeRetryReview() {
@@ -1438,7 +1460,10 @@ function sendReviewedRetry(review) {
   if (previous) inbox.pendingSends.delete(previous.idempotency_key);
   const pending = pendingSend(retryPayload(review), previous ? message._retryOf : message.id);
   if (inbox.draftPending === message) inbox.draftPending = pending;
-  void deliverPending(pending, { retry: true, retryFrom: previous ? message.id : null });
+  for (const [node, owner] of inbox.sendFeedbackOwners) {
+    if (owner === message) inbox.sendFeedbackOwners.set(node, pending);
+  }
+  void deliverPending(pending, { retry: true, retryFrom: message.id });
 }
 
 function reviewRetry(message) {
@@ -1759,7 +1784,7 @@ export function bindInbox() {
       : latest?.delivery_status === "failed" && !retryTaken(source);
     closeRetryReview();
     if (stillFailed) sendReviewedRetry(review);
-    else status("inbox-retry-status", "Состояние сообщения изменилось. Проверьте историю.");
+    else sendFeedback("inbox-retry-status", "Состояние сообщения изменилось. Проверьте историю.");
   });
   el("inbox-photo-close")?.addEventListener("click", () => el("inbox-photo-viewer")?.close());
   el("inbox-photo-viewer")?.addEventListener("close", (event) => {
@@ -1783,7 +1808,7 @@ export function bindInbox() {
   el("inbox-composer")?.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!inbox.client || !inbox.current || inbox.sending.has(inbox.current.id)) return;
-    status("inbox-compose-status", "");
+    sendFeedback("inbox-compose-status", "");
     if (inbox.draftFile) sendAttachment(el("inbox-text").value, inbox.replyTo);
     else void sendMessage(el("inbox-text").value, inbox.replyTo);
   });
