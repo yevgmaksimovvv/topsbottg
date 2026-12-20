@@ -1907,6 +1907,23 @@ textarea::placeholder {
   cursor: pointer;
 }
 .inbox-attach-button:focus-within { outline: 2px solid var(--accent); }
+.inbox-retry-dialog {
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--surface);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.inbox-retry-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.inbox-retry-dialog h2 { margin: 0 0 12px; font-size: 18px; }
+.inbox-retry-dialog p { margin: 0 0 10px; white-space: pre-wrap; }
+.inbox-retry-dialog input { display: block; max-width: 100%; margin: 8px 0; font: inherit; }
+.inbox-retry-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.inbox-retry-actions button { min-height: 44px; }
 .inbox-photo-viewer {
   position: fixed;
   inset: 0;
