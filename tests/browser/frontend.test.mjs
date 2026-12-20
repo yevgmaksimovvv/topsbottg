@@ -231,7 +231,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
         ((method === "GET" || method === "POST") && path === "/api/admin/payouts") ||
         (method === "GET" && new RegExp("^/api/admin/payouts/[0-9]+$").test(path)) ||
         (method === "GET" && new RegExp("^/api/admin/payouts/[0-9]+/recipients$").test(path)) ||
-        (method === "POST" && new RegExp("^/api/admin/payouts/[0-9]+/send-selected$").test(path)) ||
+        (method === "POST" && new RegExp("^/api/admin/payouts/[0-9]+/send-selected-v2$").test(path)) ||
         (method === "POST" && new RegExp("^/api/admin/payouts/[0-9]+/recipients/[0-9]+/mark-paid$").test(path));
       if (!supported) {
         unhandledApiRequests.push(`${method} ${path}`);
@@ -249,7 +249,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
         studyGroupId: url.searchParams.get("study_group_id") || "",
         body: method === "POST" ? req.postDataJSON() : null,
       });
-      if (method === "POST" && path.endsWith("/send-selected")) {
+      if (method === "POST" && path.endsWith("/send-selected-v2")) {
         sendCalls += 1;
         sentUserIds.push(req.postDataJSON().user_ids);
       }
@@ -358,7 +358,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
           return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ detail: "Recipient refresh unavailable" }) });
         }
         data = { 38: historicalRecipients, 39: sentRecipients, 40: payout40Recipients }[payoutId] ?? [];
-      } else if (path.endsWith("/send-selected")) {
+      } else if (path.endsWith("/send-selected-v2")) {
         const payout = payouts.find(
           (item) => item.id === Number(path.split("/").at(-2)),
         );
@@ -373,7 +373,7 @@ async function withPayoutFixture(run, { existingDraft = false } = {}) {
         }));
         payout.workflow_state = "awaiting_confirmation";
         payout.recipient_count = sentRecipients.length;
-        data = { payout, recipients: sentRecipients };
+        data = { payout_id: payout.id, status: "queued", recipient_count: sentRecipients.length };
       } else if (path.endsWith("/mark-paid")) {
         const id = Number(path.split("/").at(-2));
         historicalRecipients = historicalRecipients.map((recipient) =>
@@ -1341,11 +1341,11 @@ test("Mini App send and payment confirmation", async (t) => {
       true,
     );
     await sendButton.click();
-    const pendingSend = delayNextRequest("/api/admin/payouts/39/send-selected");
+    const pendingSend = delayNextRequest("/api/admin/payouts/39/send-selected-v2");
     try {
       await Promise.all([
         page.waitForRequest((request) =>
-          new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected"),
+          new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected-v2"),
         page.locator("#dialog-confirm").dblclick(),
       ]);
     } finally {
@@ -1544,11 +1544,11 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.locator('[data-mobile-view="users"]').click();
     await page.locator('input[data-user-id="1"]').check();
     await page.locator('input[data-user-id="2"]').check();
-    const failedSend = delayNextRequest("/api/admin/payouts/39/send-selected");
+    const failedSend = delayNextRequest("/api/admin/payouts/39/send-selected-v2");
     const failedSendStarted = page.waitForRequest(
       (request) =>
         request.method() === "POST" &&
-        new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected",
+        new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected-v2",
     );
     await page.locator('[data-action="send-payout"]').click();
     await page.locator("#dialog-confirm").click();
@@ -1561,7 +1561,7 @@ test("Mini App send and payment confirmation", async (t) => {
     const failedSendResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
-        new URL(response.url()).pathname === "/api/admin/payouts/39/send-selected",
+        new URL(response.url()).pathname === "/api/admin/payouts/39/send-selected-v2",
     );
     failedSend.release({ status: 503, detail: "send failed" });
     await failedSendResponse;
@@ -1580,15 +1580,14 @@ test("Mini App send and payment confirmation", async (t) => {
     await selectPayout(39);
     await page.locator('[data-mobile-view="users"]').click();
     await assertVisibleSelection([1, 2]);
-    await page.locator("#toast").getByText(/Не удалось запустить рассылку для выплаты #39/).waitFor();
-    const successfulSend = delayNextRequest("/api/admin/payouts/39/send-selected");
+    await page.locator("#toast").getByText(/Сервер не подтвердил запуск рассылки для выплаты #39/).waitFor();
+    const successfulSend = delayNextRequest("/api/admin/payouts/39/send-selected-v2");
     const successfulSendStarted = page.waitForRequest(
       (request) =>
         request.method() === "POST" &&
-        new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected",
+        new URL(request.url()).pathname === "/api/admin/payouts/39/send-selected-v2",
     );
-    await page.locator('[data-action="send-payout"]').click();
-    await page.locator("#dialog-confirm").click();
+    await page.getByRole("button", { name: "Повторить запрос", exact: true }).click();
     await successfulSendStarted;
     await page.keyboard.press("Escape");
     await selectPayout(40);
@@ -1598,7 +1597,7 @@ test("Mini App send and payment confirmation", async (t) => {
     const successfulSendResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
-        new URL(response.url()).pathname === "/api/admin/payouts/39/send-selected",
+        new URL(response.url()).pathname === "/api/admin/payouts/39/send-selected-v2",
     );
     successfulSend.release();
     await successfulSendResponse;

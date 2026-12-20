@@ -1,18 +1,19 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_payout_additional import FakeTelegram, make_payout
 
 import topsbottg.services as services
 from topsbottg.access import grant_admin
 from topsbottg.api import create_app
-from topsbottg.models import AuditLog, Base, Payout, PayoutReadyNotification, User
+from topsbottg.models import AuditLog, Base, Payout, PayoutReadyNotification, PayoutSendReceipt, User
 from topsbottg.services import (
     add_recipients,
     claim_pending_recipients,
@@ -466,3 +467,129 @@ async def test_lifecycle_holds_grant_until_commit(
             release.set()
         assert closing.result().status_code == 200
         assert revocation.result().status_code == 204
+
+
+async def test_keyed_first_send_replays_across_routes_and_worker(pg_payouts, settings, admin_headers, monkeypatch):
+    first, second, wait_locked = pg_payouts
+    payout, users, old = await make_payout(first, "draft", ("pending",))
+    a, b, c = [user.id for user in users[:3]]
+    path = f"/api/admin/payouts/{payout.id}/send-selected"
+    headers = {"Idempotency-Key": "first-send"}
+    request = {"user_ids": [b], "confirmed_user_ids": [a, b]}
+    canonical_repeat = {"user_ids": [b, b], "confirmed_user_ids": [b, a, a]}
+    async with api_client(settings, first, admin_headers) as left, api_client(settings, second, admin_headers) as right:
+        assert (await left.post(path + "-v2", json=request)).status_code == 400
+        assert (await left.post(path + "-v2", json={"user_ids": [b]}, headers=headers)).status_code == 422
+        mismatch = await left.post(path + "-v2", json={**request, "confirmed_user_ids": [b]}, headers=headers)
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"]["code"] == "payout_recipient_set_changed"
+        async with pause_transaction(
+            monkeypatch, "send_payout", left.post(path + "-v2", json=request, headers=headers)
+        ) as (winner, release, tasks):
+            competing = tasks.create_task(right.post(path, json=canonical_repeat, headers=headers))
+            try:
+                await wait_locked()
+            finally:
+                release.set()
+        receipt = {"payout_id": payout.id, "status": "queued", "recipient_count": 2}
+        assert winner.result().status_code == competing.result().status_code == 200
+        assert winner.result().json() == competing.result().json() == receipt
+
+        async with second() as session:
+            claimed = await claim_pending_recipients(session, limit=20)
+            await session.commit()
+        assert {row.user_id for row in claimed} == {a, b}
+        assert next(row.id for row in claimed if row.user_id == a) == old[0].id
+        assert (await right.post(path + "-v2", json=canonical_repeat, headers=headers)).json() == receipt
+
+        for changed in [{"user_ids": [c]}, {"confirmed_user_ids": [a, b, c]}]:
+            response = await right.post(path + "-v2", json=request | changed, headers=headers)
+            assert response.status_code == 409
+            assert response.json()["detail"] == "payout_send_key_conflict"
+        assert (await right.post(path, json=request)).status_code == 400
+        assert (await right.post(path + "-v2", json=request, headers={"Idempotency-Key": "other"})).status_code == 400
+
+        bot = FakeTelegram()
+        for row in claimed:
+            await process_recipient(bot, first, settings, row.id)
+        async with second() as session:
+            await finalize_settled_payouts(session)
+            await session.commit()
+        additional = await right.post(path.removesuffix("/send-selected") + "/send-additional", json={"user_ids": [c]})
+        assert additional.status_code == 200
+        assert additional.json()["added_user_ids"] == [c]
+        assert (await right.post(path + "-v2", json=request, headers=headers)).json() == receipt
+        assert sorted(chat_id for chat_id, _ in bot.messages) == sorted(user.telegram_id for user in users[:2])
+
+    async with second() as session:
+        assert await session.scalar(select(func.count()).select_from(PayoutSendReceipt)) == 1
+        send_count = select(func.count()).select_from(AuditLog).where(AuditLog.action == "send_payout")
+        assert await session.scalar(send_count) == 1
+        assert [row.user_id for row in await get_payout_recipients(session, payout.id)] == [a, b, c]
+
+
+async def test_rolled_back_first_send_does_not_spend_key(pg_payouts, settings, admin_headers, monkeypatch):
+    first, second, _ = pg_payouts
+    payout, users, _ = await make_payout(first, "draft", ())
+    a, b = [user.id for user in users[:2]]
+    path = f"/api/admin/payouts/{payout.id}/send-selected-v2"
+    headers = {"Idempotency-Key": "roll-back"}
+
+    async def fail_commit(session):
+        await session.flush()
+        assert (await session.get(PayoutSendReceipt, payout.id)).recipient_count == 1
+        raise RuntimeError("synthetic commit failure")
+
+    async with api_client(settings, first, admin_headers) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", fail_commit)
+            with pytest.raises(RuntimeError, match="synthetic commit failure"):
+                await client.post(path, json={"user_ids": [a], "confirmed_user_ids": [a]}, headers=headers)
+        async with second() as session:
+            assert await session.get(PayoutSendReceipt, payout.id) is None
+            assert (await session.get(Payout, payout.id)).status == "draft"
+            assert not await get_payout_recipients(session, payout.id)
+            assert not await claim_pending_recipients(session, limit=20)
+        repeat = await client.post(path, json={"user_ids": [b], "confirmed_user_ids": [b]}, headers=headers)
+        assert repeat.status_code == 200
+        assert repeat.json()["recipient_count"] == 1
+
+
+async def test_first_send_replay_requires_same_admin_and_live_access(
+    pg_payouts, settings, admin_headers, dynamic_admin_init_data
+):
+    first, second, wait_locked = pg_payouts
+    payout, users, _ = await make_payout(first, "draft", ())
+    user = users[0].id
+    path = f"/api/admin/payouts/{payout.id}/send-selected-v2"
+    body = {"user_ids": [user], "confirmed_user_ids": [user]}
+    key = {"Idempotency-Key": "same-admin"}
+    async with first() as session:
+        await grant_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids=settings.admin_ids_set)
+        await session.commit()
+
+    dynamic_headers = {"X-Telegram-Init-Data": dynamic_admin_init_data}
+    async with (
+        api_client(settings, first, admin_headers) as owner,
+        api_client(settings, second, dynamic_headers) as admin,
+    ):
+        accepted = await admin.post(path, json=body, headers=key)
+        assert accepted.status_code == 200
+        assert (await owner.post(path, json=body, headers=key)).status_code == 400
+        assert (await admin.post(path, json=body, headers=key)).json() == accepted.json()
+        async with asyncio.TaskGroup() as tasks, first() as blocker:
+            await blocker.scalar(select(Payout).where(Payout.id == payout.id).with_for_update())
+            replay = tasks.create_task(admin.post(path, json=body, headers=key))
+            try:
+                await wait_locked()
+                async with asyncio.timeout(5):
+                    assert (await owner.delete("/api/admin/admin-grants/555")).status_code == 204
+            finally:
+                await blocker.commit()
+        assert replay.result().status_code == 403
+        assert (await admin.post(path, json=body, headers=key)).status_code == 403
+        async with first() as session:
+            await grant_admin(session, actor_telegram_id=123, target_telegram_id=555, owner_ids=settings.admin_ids_set)
+            (await session.get(Payout, payout.id)).deleted_at = datetime.now(UTC)
+            await session.commit()
+        assert (await admin.post(path, json=body, headers=key)).status_code == 404

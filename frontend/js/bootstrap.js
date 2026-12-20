@@ -19,6 +19,7 @@ import {
   isPayoutPreviewLoading,
   payoutMemberIds,
   payoutSendMode,
+  pendingPayoutSend,
   savePayoutSelection,
   payoutPeriodLabel,
   refreshTelegramAuthState,
@@ -388,9 +389,14 @@ function bindEvents() {
           }
           return;
         case "send-payout": {
-          if (!canSendPayout() || isPayoutPreviewLoading()) return;
-          const payout = state.selectedPayoutDetail.payout;
-          const mode = payoutSendMode();
+          const pending = pendingPayoutSend();
+          if (!pending && (!canSendPayout() || isPayoutPreviewLoading())) return;
+          const payout = state.selectedPayoutDetail?.payout;
+          if (!payout) {
+            if (pending) await sendPayout();
+            return;
+          }
+          const mode = pending ? "initial" : payoutSendMode();
           const additional = mode === "additional";
           const revision = state.payoutSelectionRevision;
           const recipientIds = [...state.selectedUsers];
@@ -441,6 +447,11 @@ function bindEvents() {
               },
             });
           };
+          if (pending) {
+            const updated = await sendPayout();
+            if (updated) present(updated, true);
+            return;
+          }
           if (additional) {
             present();
             return;

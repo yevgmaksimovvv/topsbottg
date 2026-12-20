@@ -79,6 +79,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
     const errors = [];
     const unexpected = [];
     const sent = [];
+    const initialReceipts = new Map();
     const paid = [];
     let nextSend;
     let nextDetail;
@@ -149,7 +150,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
         nextDetail = undefined;
         return override ? override(route, fixture) : json(fixture);
       }
-      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected"].includes(match[2])) {
+      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected-v2", "/send-selected"].includes(match[2])) {
         const { user_ids: ids, confirmed_user_ids: confirmed } = route.request().postDataJSON();
         const buildPreview = () => {
           const saved = new Set(fixture.recipients.map((row) => row.user_id));
@@ -169,10 +170,14 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
           return json(preview);
         }
         sent.push({ id, ids, confirmed });
+        const key = route.request().headers()["idempotency-key"];
+        const receiptKey = `${id}:${key}`;
+        if (initialReceipts.has(receiptKey)) return json(initialReceipts.get(receiptKey));
+        let dropResponse = false;
         if (nextInitialSend) {
           const override = nextInitialSend;
           nextInitialSend = undefined;
-          await override(fixture);
+          dropResponse = (await override(fixture)) === "drop-response";
         }
         const preview = buildPreview();
         const resolved = preview.recipients.map((row) => row.user_id);
@@ -181,7 +186,11 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
         }
         fixture.recipients = resolved.map((uid) => recipient(uid, "pending"));
         fixture.payout = payout(id, "sending");
-        return json(fixture);
+        if (match[2] === "/send-selected") return json(fixture);
+        assert.ok(key);
+        const receipt = { payout_id: id, status: "queued", recipient_count: resolved.length };
+        initialReceipts.set(receiptKey, receipt);
+        return dropResponse ? route.abort("connectionreset") : json(receipt);
       }
       if (fixture && method === "POST" && match[2] === "/send-additional") {
         const { user_ids: ids } = route.request().postDataJSON();
@@ -850,6 +859,10 @@ for (const theme of ["light", "dark"]) {
       }
       if (baseline) return;
       assert.deepEqual(sent, []);
+      const keys = [];
+      page.on("request", (request) => {
+        if (request.url().endsWith("/send-selected-v2")) keys.push(request.headers()["idempotency-key"]);
+      });
       initialSendOverride((fixture) => fixture.recipients.push(recipient(3, "pending")));
       await confirm(page).click();
       await page.getByText("Состав изменился. Проверьте обновлённый список.").waitFor();
@@ -862,6 +875,8 @@ for (const theme of ["light", "dark"]) {
         { id: 74, ids: [2], confirmed: [1, 2] },
         { id: 74, ids: [2], confirmed: [1, 2, 3] },
       ]);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[0], keys[1]);
     }, { initial: true, layout: true });
   });
 }
@@ -937,7 +952,7 @@ for (const stage of ["preview", "send"]) {
       if (stage === "send") await confirm(page).click();
       await waiting.entered;
       const response = page.waitForResponse((response) =>
-        response.url().endsWith(`/74/${stage === "preview" ? "send-preview" : "send-selected"}`)
+        response.url().endsWith(`/74/${stage === "preview" ? "send-preview" : "send-selected-v2"}`)
       );
       try {
         if (stage === "send") {
@@ -1199,3 +1214,77 @@ test("SSE reconnect retries a temporary token failure without clearing the payou
     assert.ok((await dialog.innerText()).includes(phone));
   });
 });
+
+for (const theme of ["light", "dark"]) {
+  test(`initial payout replays after a dropped HTTP response and a worker refresh (${theme})`, async () => {
+    await withApp(theme, async ({ page, choose, sent, initialSendOverride, fixtures, emit }) => {
+      await choose(74);
+      await checkbox(page, 2).check();
+      const writes = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && /\/74\/send-(?:selected(?:-v2)?|additional)$/.test(request.url())) {
+          writes.push({
+            action: new URL(request.url()).pathname.split("/").at(-1),
+            key: request.headers()["idempotency-key"],
+            body: request.postData(),
+          });
+        }
+      });
+      await sendButton(page).click();
+      initialSendOverride(() => "drop-response");
+      await confirm(page).click();
+      await page.getByText(/Сервер не подтвердил запуск рассылки для выплаты #74/).waitFor();
+
+      const fixture = fixtures.get(74);
+      fixture.payout = {
+        ...payout(74, "sent"),
+        workflow_state: "awaiting_confirmation",
+        recipient_count: fixture.recipients.length,
+      };
+      fixture.recipients.forEach((row) => { row.status = "sent"; });
+      await emit(74);
+      await page.waitForFunction(async () =>
+        (await import("/miniapp/js/store.js")).state.selectedPayoutDetail?.payout?.status === "sent");
+      assert.equal(await sendButton(page).textContent(), "Повторить запрос");
+      assert.equal(await page.locator('[data-action="clear-selection"]').isHidden(), true);
+      const evidence = process.env.BROWSER_EVIDENCE_DIR;
+      if (evidence) await mkdir(evidence, { recursive: true });
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 740 });
+        assert.ok(await sendButton(page).evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth &&
+            element.scrollWidth <= element.clientWidth;
+        }));
+        if (evidence) await page.screenshot({ path: resolve(evidence, `100-retry-${theme}-${width}.png`) });
+      }
+
+      // An older API does not handle this route. Keep the pending request for the next retry.
+      const oldApi = (route) => route.fulfill({ status: 404, json: { detail: "Not Found" } });
+      await page.route("**/74/send-selected-v2", oldApi);
+      const oldResponse = page.waitForResponse((response) =>
+        response.url().endsWith("/74/send-selected-v2") && response.status() === 404);
+      await sendButton(page).click();
+      await oldResponse;
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      await page.unroute("**/74/send-selected-v2", oldApi);
+      await sendButton(page).click();
+      await page.getByText("Рассылка для выплаты #74 запущена.").waitFor();
+      assert.equal(writes.length, 3);
+      assert.equal(writes[0].action, "send-selected-v2");
+      assert.ok(writes[0].key);
+      assert.deepEqual(writes.slice(1), [writes[0], writes[0]]);
+      assert.equal(fixture.recipients.length, 2);
+      assert.equal(sent.filter((item) => item.confirmed).length, 2);
+
+      await checkbox(page, 3).check();
+      await page.getByRole("button", { name: "Дорассылать", exact: true }).click();
+      await confirm(page).click();
+      await page.waitForFunction(() => document.getElementById("toast")?.textContent.includes("Добавлен 1 получатель"));
+      assert.deepEqual(writes.at(-1), {
+        action: "send-additional", key: undefined, body: JSON.stringify({ user_ids: [3] }),
+      });
+      assert.equal(fixture.recipients.length, 3);
+    }, { initial: true, layout: true });
+  });
+}

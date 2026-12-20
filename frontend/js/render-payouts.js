@@ -7,6 +7,7 @@ import {
   canSendPayout,
   payoutSendMode,
   payoutMemberIds,
+  pendingPayoutSend,
   clearError,
   setError,
   setLoading,
@@ -61,16 +62,19 @@ function validate() {
     message_after_period: state.composer.messageAfter,
   };
 }
+function newPayoutRequestKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 export async function createPayout() {
   if (state.loading.createPayout || state.payoutCreateCompleted || !canUseApi()) return;
   if (!state.payoutCreateIntent) {
     const payload = validate();
     if (!payload) return;
-    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
     state.payoutCreateIntent = {
-      key,
+      key: newPayoutRequestKey(),
       body: JSON.stringify({ ...payload, require_idempotency: true }),
       rejected: false,
     };
@@ -159,58 +163,81 @@ export async function createPayout() {
   }
 }
 export async function sendPayout(selectedIds, confirmedIds) {
-  if (sendInFlight || !canSendPayout()) return;
-  const additional = payoutSendMode() === "additional";
+  const pending = pendingPayoutSend();
+  if (sendInFlight || !canUseApi() || (!pending && !canSendPayout())) return;
+  const additional = !pending && payoutSendMode() === "additional";
   const id = Number(state.selectedPayoutId);
   const payoutRequestId = state.selectedPayoutRequestId;
   const selectionRevision = state.payoutSelectionRevision;
   const listRequestId = state.payoutsRequestId;
   const selectionGeneration = state.selectionGenerationByPayout.get(id) || 0;
   const initData = state.initData;
-  const ids = [...selectedIds];
+  const ids = pending?.ids ?? [...selectedIds];
   const isSameSession = () => state.initData === initData;
   const isSelected = () => isSameSession() && Number(state.selectedPayoutId) === id;
   const isCurrent = () => isSelected() && state.selectedPayoutRequestId === payoutRequestId;
   const reportResult = (message, kind) => {
     state.deferredPayoutNotices.set(id, { message, kind });
   };
-  if ((additional ? !ids.length : !confirmedIds?.length) ||
-      ids.some((userId) => !state.selectedUsers.has(userId))) return;
+  if (!pending && ((additional ? !ids.length : !confirmedIds?.length) ||
+      ids.some((userId) => !state.selectedUsers.has(userId)))) return;
+  const intent = additional ? null : pending ?? {
+    key: newPayoutRequestKey(),
+    body: JSON.stringify({ user_ids: ids, confirmed_user_ids: confirmedIds }),
+    ids,
+    count: confirmedIds.length,
+    selectionGeneration,
+  };
+  if (intent) state.pendingPayoutSends.set(id, intent);
   sendInFlight = true;
   setLoading("sendPayout", true);
   renderApp();
   try {
-    const snapshot = await api(`/admin/payouts/${id}/${additional ? "send-additional" : "send-selected"}`, {
+    const result = await api(`/admin/payouts/${id}/${additional ? "send-additional" : "send-selected-v2"}`, {
       method: "POST",
-      body: JSON.stringify(additional
-        ? { user_ids: ids }
-        : { user_ids: ids, confirmed_user_ids: confirmedIds }),
+      body: intent?.body ?? JSON.stringify({ user_ids: ids }),
+      headers: intent ? { "Idempotency-Key": intent.key } : undefined,
     });
     if (!isSameSession()) return;
-    const payout = snapshot?.detail?.payout || snapshot?.payout;
-    const recipients = snapshot?.recipients;
-    if (Number(payout?.id) !== id || !Array.isArray(recipients) ||
-        (additional && !Number.isInteger(snapshot.added_count))) {
-      throw new Error("Сервер вернул неполный снимок выплаты.");
-    }
-    if ((state.selectionGenerationByPayout.get(id) || 0) === selectionGeneration) {
-      prunePayoutSelection(id, additional ? payoutMemberIds(recipients) : ids);
-    }
-    if (isCurrent()) {
-      applySelectedPayoutSnapshot({ payout }, recipients);
-    } else if (!isSelected() && state.payoutsRequestId === listRequestId) {
-      upsertPayoutInList(payout);
-    }
-    const count = snapshot.added_count;
-    reportResult(additional
-      ? count
+    if (intent) {
+      if (result?.payout_id !== id || result.status !== "queued" || result.recipient_count !== intent.count) {
+        throw new Error("Сервер не подтвердил запуск рассылки.");
+      }
+      state.pendingPayoutSends.delete(id);
+      if ((state.selectionGenerationByPayout.get(id) || 0) === intent.selectionGeneration) {
+        prunePayoutSelection(id, ids);
+      }
+      reportResult(`Рассылка для выплаты #${id} запущена.`, "success");
+    } else {
+      const payout = result?.detail?.payout || result?.payout;
+      const recipients = result?.recipients;
+      const count = result?.added_count;
+      if (Number(payout?.id) !== id || !Array.isArray(recipients) || !Number.isInteger(count)) {
+        throw new Error("Сервер вернул неполный снимок выплаты.");
+      }
+      if ((state.selectionGenerationByPayout.get(id) || 0) === selectionGeneration) {
+        prunePayoutSelection(id, payoutMemberIds(recipients));
+      }
+      if (isCurrent()) {
+        applySelectedPayoutSnapshot({ payout }, recipients);
+      } else if (!isSelected() && state.payoutsRequestId === listRequestId) {
+        upsertPayoutInList(payout);
+      }
+      reportResult(count
         ? `${plural(count, "Добавлен", "Добавлено", "Добавлено")} ${count} ${plural(count, "получатель", "получателя", "получателей")}. Рассылка запущена`
-        : "Все выбранные уже входят в выплату"
-      : `Рассылка для выплаты #${id} запущена.`, "success");
+        : "Все выбранные уже входят в выплату", "success");
+    }
     if (isSelected()) void refreshSelectedPayout({ silent: true });
     void loadPayouts({ silent: true });
   } catch (error) {
     if (!isSameSession()) return;
+    if (intent) {
+      if (!error.status || error.status === 408 || error.status >= 500 || (pending && error.status === 404)) {
+        reportResult(`Сервер не подтвердил запуск рассылки для выплаты #${id}. Повторите запрос.`, "warning");
+        return;
+      }
+      state.pendingPayoutSends.delete(id);
+    }
     if (!additional && error.conflictPreview && [
       "payout_recipient_set_changed", "payout_recipients_unregistered",
     ].includes(error.conflictType)) {
@@ -237,7 +264,11 @@ export async function sendPayout(selectedIds, confirmedIds) {
         ? "Выплата закрыта."
         : additional && error.conflictType === "payout_cancelled"
           ? "Выплата отменена."
-          : error.message;
+          : !additional && error.conflictType === "payout_send_key_conflict"
+          ? "Этот запрос уже использован для другого состава. Проверьте выплату."
+          : !additional && error.status === 404
+            ? "Отправка недоступна. Обновите приложение и проверьте историю выплат."
+            : error.message;
     reportResult(`Не удалось запустить рассылку для выплаты #${id}: ${message}`, "error");
   } finally {
     sendInFlight = false;
