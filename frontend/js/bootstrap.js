@@ -40,13 +40,13 @@ import {
   schedulePayoutsRefresh,
   selectPayout,
   isSelectedPayoutRefreshing,
+  prepareInbox,
+  updateViewport,
   startAdminEvents,
   stopAdminEvents,
 } from "./api.js";
 import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
-import { bindInbox, configureInboxClient, syncInboxViewport } from "./inbox.js";
-import { createInboxApiClient } from "./inbox-client.js";
 import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import { renderUsers } from "./render-users.js";
 import { plural } from "./utils.js";
@@ -559,7 +559,6 @@ function bindEvents() {
     const payoutButton = event.target.closest(".payout-row[data-payout-id]");
     if (payoutButton) {
       await selectPayout(Number(payoutButton.dataset.payoutId));
-      renderApp();
       return;
     }
     if (event.target.closest("input[data-user-id]")) return;
@@ -622,7 +621,6 @@ export async function bootstrap() {
     state.composer.messageBefore;
   document.getElementById("message-after").value = state.composer.messageAfter;
   bindMessageEditors();
-  bindInbox();
   bindEvents();
   bindNotificationPosition();
   bindAdminControls();
@@ -633,14 +631,16 @@ export async function bootstrap() {
     usersScreen.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
-  bindTelegramViewportEvents(() => syncInboxViewport(syncViewportVariables));
+  bindTelegramViewportEvents(() => updateViewport(syncViewportVariables));
   window.addEventListener("pagehide", stopAdminEvents);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) void startAdminEvents(true);
+  });
   window.addEventListener("beforeunload", stopAdminEvents);
   if (!canUseApi()) return;
   void startAdminEvents();
-  const authTask = initAdminControls().then((actorId) => {
-    if (state.adminRole && canUseApi()) configureInboxClient(createInboxApiClient(api), { actorId });
-  });
+  const authTask = initAdminControls();
+  void prepareInbox(authTask);
   await Promise.allSettled([
     authTask, loadStudyGroups(), loadUsers({ reset: true }), loadPayouts(),
   ]);

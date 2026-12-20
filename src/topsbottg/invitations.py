@@ -7,7 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from topsbottg.access import AccessDenied, get_principal, grant_admin_from_invitation, require_owner
+from topsbottg.admin_events import ADMIN_EVENT_DIRECTORY_CHANGED
 from topsbottg.models import AdminInvitation, AuditLog, User
+from topsbottg.services import queue_admin_event
 
 INVITATION_TTL = timedelta(hours=48)
 
@@ -21,6 +23,7 @@ def _utc(value: datetime) -> datetime:
 
 
 def _audit(session: AsyncSession, actor_id: int, action: str, invitation_id: int) -> None:
+    queue_admin_event(session, ADMIN_EVENT_DIRECTORY_CHANGED)
     session.add(
         AuditLog(
             actor_telegram_id=actor_id,
@@ -159,10 +162,14 @@ async def decide_invitation(
     return invitation.status
 
 
-async def list_invitations(session: AsyncSession, *, actor_id: int, owner_ids: set[int]) -> list[AdminInvitation]:
+async def list_invitations(
+    session: AsyncSession, *, actor_id: int, owner_ids: set[int],
+    pending_only: bool = False, before_id: int | None = None,
+) -> list[AdminInvitation]:
     require_owner(actor_id, owner_ids)
-    return list(
-        (await session.scalars(
-            select(AdminInvitation).order_by(AdminInvitation.id.desc()).limit(100)
-        )).all()
-    )
+    query = select(AdminInvitation)
+    if pending_only:
+        query = query.where(AdminInvitation.status == "pending", AdminInvitation.expires_at > datetime.now(UTC))
+    if before_id is not None:
+        query = query.where(AdminInvitation.id < before_id)
+    return list(await session.scalars(query.order_by(AdminInvitation.id.desc()).limit(100)))

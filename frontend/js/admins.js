@@ -8,6 +8,8 @@ import { escapeHtml } from "./utils.js";
 const dialog = () => $("admins-dialog");
 let dialogGeneration = 0;
 let directoryRequestId = 0;
+let directoryRefreshQueued = false;
+let expiryTimer = null;
 let searchRequestId = 0;
 let searchTimer = null;
 let opener = null;
@@ -39,11 +41,9 @@ function renderMembers() {
   const list = $("admins-members");
   if (!list || !status) return;
   const loading = directoryState === "loading";
-  const progress = loading
-    ? hasDirectorySnapshot ? "Сверяем права. Показан предыдущий список." : "Загружаем список…"
-    : directoryState === "stale"
-      ? "Список прав и приглашений устарел. Нажмите «Обновить»."
-      : directoryError;
+  const progress = directoryState === "stale"
+    ? "Список прав и приглашений устарел." : directoryError;
+  $("admins-refresh").hidden = !progress || busy;
   status.dataset.state = busy ? "loading" : directoryState;
   status.textContent = busy ? "Сохраняем изменение прав…"
     : [operationError, progress].filter(Boolean).join(" ");
@@ -89,7 +89,8 @@ function renderInvitations() {
   const list = $("admins-pending");
   if (!list) return;
   const disabled = canChangeRights() ? "" : "disabled";
-  const pending = invitations.filter((item) => item.status === "pending");
+  const pending = invitations;
+  list.closest("section").hidden = !pending.length;
   list.innerHTML = pending.length
     ? pending.map((item) => `<article class="admins-member">
         <div class="admins-member-identity">
@@ -104,7 +105,7 @@ function renderInvitations() {
           data-admin-action="cancel-invite" data-invite-id="${Number(item.id)}"
           ${disabled}>Отменить</button>
       </article>`).join("")
-    : hasDirectorySnapshot ? '<p class="admins-empty">Нет ожидающих приглашений.</p>' : "";
+    : "";
 }
 
 function renderCandidate() {
@@ -178,31 +179,62 @@ function handleAccessError(error, initData) {
   return true;
 }
 
-async function loadStudyGroups() {
+export function renderAdminGroups() {
   const select = $("admins-search-group");
-  if (!select) return;
-  const generation = dialogGeneration;
-  const initData = state.initData;
-  try {
-    const groups = await api("/admin/study-groups");
-    if (state.initData !== initData || !isCurrentDialog(generation)) return;
-    const previous = select.value;
-    select.innerHTML = '<option value="">Все группы</option>' +
-      groups.map((group) => `<option value="${Number(group.id)}">${escapeHtml(group.code)}</option>`).join("");
-    if (Array.from(select.options).some((option) => option.value === previous))
-      select.value = previous;
-  } catch (error) {
-    handleAccessError(error, initData);
-  }
+  if (!select || state.adminRole !== "owner") return;
+  const previous = select.value;
+  select.replaceChildren(new Option("Все группы", ""),
+    ...state.studyGroups.map((group) => new Option(group.code, String(group.id))));
+  if (Array.from(select.options).some((option) => option.value === previous)) select.value = previous;
+  else if (previous && dialog()?.open) scheduleCandidateSearch(true);
+}
+
+async function activeInvitations(read) {
+  const rows = [];
+  let cursor = null;
+  do {
+    const page = await read("/admin/admin-invitations?pending_only=true" +
+      (cursor ? "&before_id=" + cursor : ""));
+    if (!Array.isArray(page)) throw new Error();
+    const last = Number(page.at(-1)?.id);
+    if (cursor && last >= cursor) throw new Error();
+    rows.push(...page.filter((row) => row.status === "pending"));
+    cursor = page.length === 100 ? last : null;
+  } while (cursor);
+  return rows;
+}
+
+export function markDirectoryStale() {
+  if (state.adminRole !== "owner") return;
+  ++directoryRequestId;
+  clearTimeout(expiryTimer);
+  directoryState = "stale";
+  renderDirectory();
+}
+
+// Changes may arrive while a write is committing or an older snapshot is in flight.
+export function invalidateDirectory() {
+  if (state.adminRole !== "owner" || !canUseApi()) return;
+  ++directoryRequestId;
+  directoryState = "loading";
+  if (dialog()?.open) renderDirectory();
+  if (directoryRefreshQueued) return;
+  directoryRefreshQueued = true;
+  queueMicrotask(() => {
+    directoryRefreshQueued = false;
+    if (!busy) void refreshDirectory();
+  });
 }
 
 async function refreshDirectory() {
-  if (!isCurrentDialog(dialogGeneration) || busy) return;
-  const generation = dialogGeneration;
+  if (state.adminRole !== "owner" || !canUseApi() || busy) return;
+  clearTimeout(expiryTimer);
   const initData = state.initData;
   const requestId = ++directoryRequestId;
-  const isCurrent = () => state.initData === initData && isCurrentDialog(generation) && requestId === directoryRequestId;
+  const isCurrent = () => state.initData === initData && state.adminRole === "owner" &&
+    requestId === directoryRequestId;
   const read = async (path) => {
+    if (!isCurrent()) throw new Error();
     try {
       return await api(path);
     } catch (error) {
@@ -220,19 +252,24 @@ async function refreshDirectory() {
   try {
     const [directory, pending] = await Promise.all([
       read("/admin/admin-directory"),
-      read("/admin/admin-invitations"),
+      activeInvitations(read),
     ]);
     if (!isCurrent()) return;
     if (!Array.isArray(directory) || !Array.isArray(pending)) throw new Error();
     members = directory;
     invitations = pending;
+    const nextExpiry = pending.reduce((next, row) => {
+      const remaining = Date.parse(row.expires_at) - Date.now();
+      return remaining > 0 ? Math.min(next, remaining) : next;
+    }, Infinity);
+    if (Number.isFinite(nextExpiry)) expiryTimer = setTimeout(invalidateDirectory, nextExpiry + 100);
     hasDirectorySnapshot = true;
     directoryState = "current";
     operationError = "";
   } catch {
     if (!isCurrent()) return;
     directoryState = hasDirectorySnapshot ? "stale" : "initial";
-    directoryError = "Не удалось загрузить список прав и приглашений. Нажмите «Обновить».";
+    directoryError = "Не удалось загрузить список прав и приглашений.";
   } finally {
     if (isCurrent()) renderDirectory();
   }
@@ -324,21 +361,19 @@ async function mutateAdmin(action) {
     await action();
     written = true;
   } catch (error) {
-    if (state.initData !== initData || handleAccessError(error, initData) || !isCurrentDialog(generation)) return;
+    if (state.initData !== initData || handleAccessError(error, initData)) return;
     operationError = error.message;
     if (isUnconfirmedWrite(error) || error.status === 409 || error.status === 404) {
       directoryState = "stale";
     }
   } finally {
     busy = false;
-    if (state.initData === initData && isCurrentDialog(generation)) {
+    if (state.initData === initData && state.adminRole === "owner") {
       pendingRevoke = null;
       pendingInvite = false;
       candidate = null;
-      if (written) void refreshDirectory();
+      if (written || directoryState === "loading" || generation !== dialogGeneration) void refreshDirectory();
       else renderDirectory();
-    } else if (isCurrentDialog(dialogGeneration)) {
-      void refreshDirectory();
     }
   }
 }
@@ -399,17 +434,24 @@ function resetDialog({ clearSnapshot = false } = {}) {
     members = [];
     invitations = [];
     hasDirectorySnapshot = false;
+    clearTimeout(expiryTimer);
+    ++directoryRequestId;
+    directoryState = "initial";
+    directoryError = "";
   }
   hasMoreCandidates = false;
-  directoryState = hasDirectorySnapshot ? "stale" : "initial";
   operationError = "";
-  directoryError = "";
   searchError = "";
   loadingSearch = false;
   renderDirectory();
 }
 
 export function bindAdminControls() {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) invalidateDirectory();
+  });
+  window.addEventListener("online", invalidateDirectory);
+  window.addEventListener("offline", markDirectoryStale);
   $("admins-open")?.addEventListener("click", () => {
     if (state.adminRole !== "owner" || !canUseApi() || dialog()?.open) return;
     ++dialogGeneration;
@@ -420,9 +462,7 @@ export function bindAdminControls() {
     telegramBack = telegramWebApp()?.BackButton;
     telegramBack?.onClick?.(closeAdminDialog);
     telegramBack?.show?.();
-    if (busy) renderDirectory();
-    else void refreshDirectory();
-    void loadStudyGroups();
+    renderDirectory();
     scheduleCandidateSearch(true);
   });
   $("admins-close")?.addEventListener("click", closeAdminDialog);
@@ -456,5 +496,9 @@ export async function initAdminControls() {
     state.adminRole = null;
   }
   $("admins-open")?.classList.toggle("hidden", state.adminRole !== "owner");
+  if (state.adminRole === "owner") {
+    renderAdminGroups();
+    void refreshDirectory();
+  }
   return actorId;
 }

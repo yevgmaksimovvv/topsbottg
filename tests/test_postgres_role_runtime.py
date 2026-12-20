@@ -195,6 +195,11 @@ async def test_events_credentials_and_committed_signals_cross_web_slots(
                 await session.commit()
             received = await asyncio.wait_for(listener, timeout=2)
             assert received == 'event: chat.changed\ndata: {"conversation_id":88}\n\n'
+            async with blue.state.session_factory() as session:
+                await session.execute(text("SELECT 1"))
+                queue_admin_event(session, "directory_changed", {"telegram_id": 88, "name": "PRIVATE"})
+                await session.commit()
+            assert await asyncio.wait_for(anext(stream), timeout=2) == "event: directory_changed\ndata: {}\n\n"
         finally:
             await stream.aclose()
 

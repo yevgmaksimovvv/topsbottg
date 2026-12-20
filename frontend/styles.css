@@ -1045,6 +1045,17 @@ textarea::placeholder {
   background: var(--field);
   color: var(--text);
 }
+.admins-search-form select {
+  font: inherit;
+  padding-inline-end: 34px;
+}
+#admins-pending {
+  min-height: 0;
+  gap: 4px;
+}
+#admins-pending .admins-member {
+  padding-block: 4px;
+}
 .admins-load-more {
   width: 100%;
   margin-top: 12px;

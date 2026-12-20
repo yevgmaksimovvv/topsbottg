@@ -1,4 +1,4 @@
-import { disableAdminControls } from "./admins.js";
+import { disableAdminControls, invalidateDirectory, markDirectoryStale, renderAdminGroups } from "./admins.js";
 import { clearConfirmation } from "./confirmation-dialog.js";
 import { API_TIMEOUT_MS } from "./constants.js";
 import {
@@ -23,12 +23,37 @@ import {
   renderPayouts,
 } from "./render-common.js";
 import { renderUsers } from "./render-users.js";
-import { disableInboxAccess, refreshInboxFromEvent } from "./inbox.js";
+
 import { canRetryRecipient, renderRecipients } from "./render-recipients.js";
 import {
   createPayout as renderCreatePayout,
   sendPayout as renderSendPayout,
 } from "./render-payouts.js";
+
+let inboxModule = null;
+
+export async function prepareInbox(authorization) {
+  const initData = state.initData;
+  try {
+    // Load the inbox in parallel with authentication, outside the initial module graph.
+    const [actorId, inbox, client] = await Promise.all([
+      authorization, import("./inbox.js"), import("./inbox-client.js"),
+    ]);
+    if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
+    inboxModule = inbox;
+    inbox.bindInbox();
+    inbox.configureInboxClient(client.createInboxApiClient(api), { actorId });
+  } catch {
+    if (state.initData !== initData || !canUseApi()) return;
+    setToast("Не удалось загрузить переписку. Откройте приложение заново.", "warning");
+    renderNotifications();
+  }
+}
+
+export function updateViewport(update) {
+  if (inboxModule) inboxModule.syncInboxViewport(update);
+  else update();
+}
 
 let adminEventsSource = null;
 let adminEventsStartPromise = null;
@@ -269,7 +294,7 @@ async function loadUsers({ reset = true, silent = false } = {}) {
     state.usersLoadError = null;
     state.usersHasMore = page.has_more;
     state.usersOffset = page.offset + page.items.length;
-    renderUsers();
+    if (!state.loading.users) renderUsers();
   } catch (error) {
     if (requestId === state.usersRequestId) {
       logLoadError("loadUsers", error);
@@ -294,6 +319,7 @@ async function loadStudyGroups() {
     if (requestId !== state.studyGroupsRequestId) return;
     state.studyGroups = Array.isArray(groups) ? groups : [];
     state.studyGroupsLoadError = null;
+    renderAdminGroups();
   } catch (error) {
     if (requestId !== state.studyGroupsRequestId) return;
     logLoadError("loadStudyGroups", error);
@@ -346,7 +372,7 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
       createIntent.historyChecked = true;
       renderActionState();
     }
-    renderPayouts();
+    if (!state.loading.payouts) renderPayouts();
   } catch (error) {
     if (isCurrentRequest()) {
       logLoadError("loadPayouts", error);
@@ -492,7 +518,7 @@ function clearAdminAccess(message) {
   state.loading.users = false;
   state.loading.payouts = false;
   stopAdminEvents();
-  disableInboxAccess();
+  inboxModule?.disableInboxAccess();
   setError(message);
   clearPayoutSelection();
   // The selected payout no longer exists in the UI. Keep focus in its screen navigation.
@@ -674,8 +700,12 @@ function scheduleAdminEventsRetry() {
 
 export function handleAdminEvent(type, payload = {}) {
   if (type === "ping" || !state.initData) return;
+  if (type === "directory_changed") {
+    invalidateDirectory();
+    return;
+  }
   if (type === "chat.changed") {
-    void refreshInboxFromEvent(payload.conversation_id);
+    void inboxModule?.refreshInboxFromEvent(payload.conversation_id);
     return;
   }
   if (type === "users_changed") {
@@ -728,6 +758,7 @@ function handleAdminEventsError(source, openedAt) {
   if (source !== adminEventsSource) return;
   if (openedAt && Date.now() - openedAt > 15000) adminEventsReconnectAttempts = 0;
   stopAdminEvents({ resetRecovery: false });
+  markDirectoryStale();
   showAdminEventsWarning();
   scheduleAdminEventsRetry();
 }
@@ -757,9 +788,11 @@ export async function startAdminEvents(retryTokenRefresh = false) {
       let openedAt = null;
       source.addEventListener("open", () => {
         if (source !== adminEventsSource) return;
+        const reopened = openedAt !== null || retryTokenRefresh;
         openedAt = Date.now();
         adminEventsWarningShown = false;
-        void refreshInboxFromEvent(null, { reconnect: true });
+        if (reopened) void inboxModule?.refreshInboxFromEvent(null, { reconnect: true });
+        if (reopened) invalidateDirectory();
         if (retryTokenRefresh) {
           // A slot switch or listener disconnect can drop notifications.
           void scheduleSelectedPayoutRefresh({ silent: true });
@@ -768,7 +801,13 @@ export async function startAdminEvents(retryTokenRefresh = false) {
           void loadStudyGroups();
         }
       });
-      source.addEventListener("ping", () => handleAdminEvent("ping", {}));
+      source.addEventListener("directory_changed", () => {
+        if (source === adminEventsSource) invalidateDirectory();
+      });
+      // A change can commit between the initial HTTP snapshot and the SSE subscription.
+      if (!retryTokenRefresh) source.addEventListener("ping", () => {
+        if (source === adminEventsSource) invalidateDirectory();
+      }, { once: true });
       source.addEventListener("chat.changed", (event) =>
         handleAdminEvent("chat.changed", parseEventPayload(event.data)),
       );
@@ -793,6 +832,7 @@ export async function startAdminEvents(retryTokenRefresh = false) {
         return null;
       }
       stopAdminEvents({ resetRecovery: false });
+      markDirectoryStale();
       if (retryTokenRefresh) showAdminEventsWarning();
       scheduleAdminEventsRetry();
       return null;

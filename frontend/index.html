@@ -9,6 +9,23 @@
     <meta name="color-scheme" content="light dark" />
     <title>topsbottg</title>
     <link rel="stylesheet" href="/miniapp/styles.css?v=20261116-inbox-media" />
+    <link rel="modulepreload" href="/miniapp/app.js?v=20261116-inbox-media" />
+    <link rel="modulepreload" href="/miniapp/js/bootstrap.js?v=20261116-campaigns" />
+    <link rel="modulepreload" href="/miniapp/js/admins.js" />
+    <link rel="modulepreload" href="/miniapp/js/api.js" />
+    <link rel="modulepreload" href="/miniapp/js/confirmation-dialog.js" />
+    <link rel="modulepreload" href="/miniapp/js/constants.js" />
+    <link rel="modulepreload" href="/miniapp/js/message-editor.js" />
+    <link rel="modulepreload" href="/miniapp/js/message-limit.js" />
+    <link rel="modulepreload" href="/miniapp/js/payment-details.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-app.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-common.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-payouts.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-recipients.js" />
+    <link rel="modulepreload" href="/miniapp/js/render-users.js" />
+    <link rel="modulepreload" href="/miniapp/js/store.js" />
+    <link rel="modulepreload" href="/miniapp/js/telegram.js" />
+    <link rel="modulepreload" href="/miniapp/js/utils.js" />
   </head>
   <body>
     <main class="app-shell">
@@ -520,7 +537,7 @@
           <section aria-labelledby="admins-members-title" class="admins-section">
             <div class="admins-section-heading">
               <h3 id="admins-members-title">Команда</h3>
-              <button type="button" id="admins-refresh" class="admins-text-button">Обновить</button>
+              <button type="button" id="admins-refresh" hidden class="admins-text-button">Повторить</button>
             </div>
             <p id="admins-status" class="admins-feedback" role="status"></p>
             <div id="admins-members" class="admins-members"></div>
@@ -532,14 +549,16 @@
               <input id="admins-search-input" name="search" type="text" maxlength="128"
                 autocomplete="off" placeholder="ФИО или Telegram ID" />
               <label for="admins-search-group" class="sr-only">Учебная группа — необязательно</label>
-              <select id="admins-search-group" aria-label="Учебная группа — необязательно">
-                <option value="">Все группы</option>
-              </select>
+              <div class="group-filter-control">
+                <select id="admins-search-group" aria-label="Учебная группа — необязательно">
+                  <option value="">Все группы</option>
+                </select>
+              </div>
             </div>
             <p id="admins-search-error" class="admins-feedback" role="status"></p>
             <div id="admins-candidate" aria-live="polite"></div>
           </section>
-          <section aria-labelledby="admins-pending-title" class="admins-section">
+          <section hidden aria-labelledby="admins-pending-title" class="admins-section">
             <h3 id="admins-pending-title">Приглашения</h3>
             <div id="admins-pending" class="admins-members"></div>
           </section>

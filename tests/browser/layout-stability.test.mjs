@@ -12,7 +12,7 @@ const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbott
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 const tabs = ["composer", "users", "recipients", "payouts"];
 
-async function withApp(width, theme, run) {
+async function withApp(width, theme, run, directoryMode = "ok") {
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, "http://localhost").pathname;
     if (pathname === "/api/admin/events" && req.method === "GET") {
@@ -44,7 +44,7 @@ async function withApp(width, theme, run) {
       { telegram_id: 555, full_name: "Администратор Один", role: "admin" },
       { telegram_id: 777, full_name: "Администратор Два", role: "admin" },
     ],
-    directoryMode: "ok",
+    directoryMode,
     releaseDirectory: null,
     directoryCalls: 0,
     revoked: false,
@@ -258,7 +258,6 @@ for (const width of [390, 1280]) {
   for (const theme of ["light", "dark"]) {
     test(`admin dialog stable during load/reopen/error/refresh ${width}px ${theme}`, async () => {
       await withApp(width, theme, async ({ page, fixture }) => {
-        fixture.directoryMode = "hold";
         await page.locator("#admins-open").click();
         const modal = page.locator("#admins-dialog");
         await modal.waitFor({ state: "visible" });
@@ -279,7 +278,6 @@ for (const width of [390, 1280]) {
 
         await page.locator("#admins-close").click();
         await modal.waitFor({ state: "hidden" });
-        fixture.directoryMode = "hold";
         await page.locator("#admins-open").click();
         await modal.waitFor({ state: "visible" });
         assert.equal(await page.locator("#admins-members .admins-member").count(), 3,
@@ -287,9 +285,10 @@ for (const width of [390, 1280]) {
         assert.equal(await page.locator(".admins-member-placeholder").count(), 0,
           "Skeleton must not replace an already loaded list");
         modalBoxEqual(initial, await modal.boundingBox(), "reopen");
+        assert.equal(fixture.directoryCalls, 1, "Opening a fresh directory must reuse its snapshot");
+        assert.ok(await page.locator("#admins-refresh").isHidden());
         fixture.directoryMode = "error";
-        fixture.releaseDirectory?.();
-        fixture.releaseDirectory = null;
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
         await page.waitForFunction(() =>
           document.querySelector("#admins-status")?.textContent.includes("Список прав и приглашений устарел"));
         assert.equal(await page.locator("#admins-members .admins-member").count(), 3);
@@ -305,11 +304,11 @@ for (const width of [390, 1280]) {
         await page.screenshot({ path: resolve(evidence, `admins-refreshed-${width}-${theme}.png`) });
 
         fixture.revoked = true;
-        await page.locator("#admins-refresh").click();
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
         await modal.waitFor({ state: "hidden" });
         assert.equal(await page.locator("#admins-open").isVisible(), false,
           "Revoked owner role must hide owner-only controls");
-      });
+      }, "hold");
     });
   }
 }

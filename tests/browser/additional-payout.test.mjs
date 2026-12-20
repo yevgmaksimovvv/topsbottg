@@ -107,6 +107,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
       const method = route.request().method();
       const json = (body, status = 200) => route.fulfill({ json: body, status });
       const base = [
+        ["/api/admin/admin-directory", []], ["/api/admin/admin-invitations", []],
         ["/api/admin/study-groups", layout ? [longGroup] : []],
         ["/api/admin/me", { telegram_user_id: 123, role: "owner", is_admin: true }],
         ["/api/admin/events-token", { expires_in: 300 }],
