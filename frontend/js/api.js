@@ -37,7 +37,12 @@ export async function prepareInbox(authorization) {
   try {
     const actorId = await authorization;
     if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
-    const [inbox, client] = await Promise.all([import("./inbox.js"), import("./inbox-client.js")]);
+    // After authorization, start the inbox graph in a single network round.
+    const [inbox, client] = await Promise.all([
+      import("./inbox.js"), import("./inbox-client.js"), import("./inbox-dom.js"),
+      import("./inbox-editor.js"), import("./inbox-list.js"), import("./inbox-read.js"),
+      import("./inbox-attachments.js"), import("./campaigns.js"),
+    ]);
     if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
     inboxModule = inbox;
     inbox.bindInbox();
