@@ -357,7 +357,7 @@ test("Inbox: history, read marker, older messages, incoming refresh, send/retry 
     await page.locator("#inbox-send").click();
     await page.waitForFunction(() =>
       [...document.querySelectorAll(".inbox-message")].some((node) =>
-        node.textContent.includes("Первый ответ") && node.textContent.includes("Ошибка отправки")));
+        node.textContent.includes("Первый ответ") && node.textContent.includes("Результат неизвестен")));
     await page.locator("#inbox-history .inbox-message").filter({ hasText: "Первый ответ" })
       .locator("[data-inbox-retry]").click();
     await page.locator("#inbox-history .inbox-message").filter({ hasText: "Первый ответ" })

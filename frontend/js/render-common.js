@@ -19,7 +19,7 @@ export function renderPayoutsInto(id = "payouts-list") {
     : state.loading.payouts
       ? "Загрузка выплат…"
       : state.payoutsLoadError
-        ? `Не удалось загрузить историю: ${state.payoutsLoadError}. Повторите попытку.`
+        ? `Не удалось загрузить историю выплат. ${state.payoutsLoadError}`
         : list.length
           ? ""
           : "Выплат пока нет.";
@@ -142,20 +142,28 @@ export function renderActionState() {
     const intent = state.payoutCreateIntent;
     const loading = state.loading.createPayout;
     const completed = state.payoutCreateCompleted;
+    const needsHistory = intent?.uncertain && !intent.historyChecked;
     // Native disabling a pending submit would move keyboard focus to the document.
     b.disabled = !canUseApi();
     b.classList.toggle("hidden", completed);
     $("create-another").classList.toggle("hidden", !completed);
-    if (loading || completed) b.setAttribute("aria-disabled", "true");
+    b.tabIndex = completed || needsHistory ? -1 : 0;
+    if (loading || completed || needsHistory) b.setAttribute("aria-disabled", "true");
     else b.removeAttribute("aria-disabled");
     b.textContent = loading ? "Создаём…" : intent ? "Повторить запрос" : "Создать выплату";
     if (intent && !loading) b.setAttribute("aria-describedby", "create-uncertain-note");
     else b.removeAttribute("aria-describedby");
     $("create-uncertain").classList.toggle("hidden", !intent || loading);
-    $("create-uncertain-note").textContent = intent?.rejected
-      ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
-      : "Сервер не подтвердил результат. Повторите запрос с теми же данными.";
-    $("create-check-history").classList.toggle("hidden", !intent?.rejected);
+    $("create-uncertain-note").textContent = needsHistory
+      ? "Сервер не подтвердил результат. Проверьте историю выплат перед повтором."
+      : intent?.rejected
+        ? "Сервер отклонил безопасный запрос. Проверьте историю выплат перед новой попыткой."
+        : "Сервер не подтвердил результат. Проверьте историю. Если выплаты нет, повторите прежний запрос.";
+    const checkHistory = $("create-check-history");
+    checkHistory.classList.toggle("hidden", !intent);
+    checkHistory.classList.toggle("button-primary", Boolean(needsHistory));
+    checkHistory.classList.toggle("button-quiet", !needsHistory);
+    document.querySelector('#create-uncertain [data-action="new-payout-intent"]').disabled = Boolean(needsHistory);
     for (const id of ["period-start", "period-end", "message-before", "message-after"]) {
       $(id).readOnly = Boolean(intent) || completed;
     }
