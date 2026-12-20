@@ -139,7 +139,7 @@ def test_unhealthy_background_is_replaceable(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("port", "status", "cache", "buffering", "error"), [
     (18080, 503, "no-cache", "no", "Endpoint check failed"),
     (18080, 200, "no-cache", "no", "Endpoint check failed"),
-    (18080, 401, "no-store", "no", "Missing no-cache"),
+    (18080, 401, "no-store", "no", "Expected no-cache"),
     (18080, 401, "no-cache", None, "Unexpected SSE buffering header"),
     (18080, 401, "no-cache", "no", None),
     ("test.invalid", 401, "no-cache", None, None),
@@ -224,6 +224,112 @@ def test_reuse_waits_for_old_workers(tmp_path, monkeypatch):
     deployment.drain.unlink()
     deployment.wait_reusable(route)
     assert elapsed == started + 32 + namespace["WORKER_SHUTDOWN"]
+
+
+@pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Docker")
+def test_release_asset_cache(tmp_path):
+    namespace = runpy.run_path(str(ROOT / "scripts/deploy-bluegreen.py"))
+    probe, config, prepare = (namespace[name] for name in ("probe", "nginx_config", "prepare_assets"))
+    previous, current = "a" * 40, "b" * 40
+    root = tmp_path / "edge"
+    assets = root / "assets"
+    assets.mkdir(parents=True)
+    for sha in (previous, current):
+        release = tmp_path / sha
+        shutil.copytree(ROOT / "frontend", release / "frontend")
+        with (release / "frontend/app.js").open("a") as entry:
+            entry.write(f"\n// Cache fixture {sha}\n")
+        prepare(release, assets / sha)
+        shutil.copytree(ROOT / "nginx", release / "nginx")
+    # Non-SHA path with an existing JS file distinguishes cache policy from file lookup.
+    shutil.copytree(assets / current, assets / "unversioned")
+    upstream = """
+    server {
+        listen 8000;
+        default_type application/json;
+        location = /healthz { return 200 '{}'; }
+        location /api/ { return 401 '{}'; }
+    }
+"""
+
+    def manifest(sha):
+        return config(tmp_path / sha, "web-blue").replace("http {", "http {" + upstream, 1)
+
+    old_manifest = manifest(previous).replace(
+        'add_header Cache-Control $release_asset_cache always;', 'add_header Cache-Control "no-store" always;',
+    )
+    (root / "previous.conf").write_text(old_manifest)
+    (root / "current.conf").write_text(manifest(current))
+    container = subprocess.check_output(
+        ["docker", "create", "-p", "127.0.0.1::80", "--add-host", "web-blue:127.0.0.1", "nginx:1.27-alpine",
+         "nginx", "-c", "/srv/top/current.conf", "-g", "daemon off;"], text=True,
+    ).strip()
+    try:
+        subprocess.run(["docker", "cp", str(root), f"{container}:/srv/top"], check=True, timeout=20)
+        subprocess.run(["docker", "start", container], check=True, timeout=20)
+        address = subprocess.check_output(["docker", "port", container, "80/tcp"], text=True).strip()
+        port = int(address.rsplit(":", 1)[1])
+        prefix = f"/miniapp/releases/{current}/"
+        old_prefix = f"/miniapp/releases/{previous}/"
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False,
+                          headers={"Connection": "close"}) as client:
+            for _ in range(50):
+                try:
+                    if client.get("/healthz").status_code == 200:
+                        break
+                except httpx.TransportError:
+                    pass
+                time.sleep(.1)
+            else:
+                pytest.fail("Test gateway did not become ready")
+            probe(port, current, previous, check_sse=True)
+            immutable = "public, max-age=31536000, immutable"
+
+            def check(path, status, cache, headers=None, method="GET"):
+                response = client.request(method, path, headers=headers)
+                assert response.status_code == status, (path, response.status_code)
+                assert response.headers.get_list("Cache-Control") == [cache], path
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
+                assert response.headers["Referrer-Policy"] == "no-referrer"
+                assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+                return response
+
+            old_script = check(old_prefix + "app.js", 200, immutable).content
+            script = check(prefix + "app.js", 200, immutable)
+            assert current.encode() in script.content and previous.encode() in old_script
+            etag = script.headers["ETag"]
+            check(prefix + "app.js", 200, immutable, method="HEAD")
+            check(prefix + "app.js", 304, immutable, {"If-None-Match": etag})
+            assert check(prefix + "app.js", 200, immutable, {"Range": "bytes=0-4"}).content == script.content
+            check(prefix + "app.js", 200, immutable, {"Range": "bytes=99999999-"})
+            check(prefix + "app.js", 412, "no-store", {"If-Match": '"unknown"'})
+            for path in ("/miniapp/", "/miniapp/app.js", "/miniapp/download.html", prefix + "download.html",
+                         prefix + "index.html", "/miniapp/releases/unversioned/app.js"):
+                check(path, 200, "no-store")
+            check(prefix + "missing.js", 404, "no-store")
+            check(f"/miniapp/releases/{'c' * 40}/app.js", 404, "no-store")
+            check("/api/admin/me", 401, "no-store")
+            check("/api/admin/events", 401, "no-cache")
+
+            subprocess.run(
+                ["docker", "exec", container, "cp", "/srv/top/previous.conf", "/srv/top/current.conf"],
+                check=True, timeout=10,
+            )
+            for args in (("-t",), ("-s", "reload")):
+                subprocess.run(["docker", "exec", container, "nginx", *args, "-c", "/srv/top/current.conf"],
+                               check=True, timeout=10)
+            for _ in range(50):
+                if old_prefix.encode() in client.get("/miniapp/").content:
+                    break
+                time.sleep(.1)
+            else:
+                pytest.fail("Previous release did not become active")
+            probe(port, previous, current, check_sse=True, allow_legacy_cache=True)
+            assert check(old_prefix + "app.js", 200, "no-store").content == old_script
+            with pytest.raises(namespace["ReleaseError"], match="Unexpected release asset cache policy"):
+                probe(port, previous, current)
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], check=True, timeout=20)
 
 
 @pytest.mark.skipif(os.getenv("TOPSBOT_BLUEGREEN_TEST") != "1", reason="requires isolated Linux Docker")
