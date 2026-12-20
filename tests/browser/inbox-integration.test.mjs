@@ -2933,6 +2933,7 @@ test("failed reply retry locks the source across double-click, SSE and A–B–A
       assert.deepEqual(await page.locator("#inbox-text").evaluate((field) =>
         [field.selectionStart, field.selectionEnd]), [2, 6]);
       assert.match(await page.locator("#inbox-reply").textContent(), /Входящее 201/);
+      assert.equal(await page.locator("#inbox-text").evaluate((node) => node === document.activeElement), true);
     } finally { release(); }
   });
 });
@@ -3078,5 +3079,170 @@ test("404 for an old quote never retries as ordinary text until confirmed", asyn
     assert.equal(attempts.length, 2);
     assert.deepEqual(attempts[1].payload, { text: "Ответ со старой цитатой" });
     assert.notEqual(attempts[1].key, attempts[0].key);
+  });
+});
+
+test("mixed API versions distinguish missing reply metadata from an explicit null", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const composerName = "Независимый черновик";
+    const failed = {
+      ...incoming(210), direction: "outgoing", telegram_message_id: null,
+      delivery_status: "failed", reply_to_telegram_message_id: null,
+    };
+    const file = {
+      kind: "document", text: null, caption: "Подпись к файлу",
+      attachment: { kind: "document", filename: "original.pdf", available: false },
+    };
+    db.messages.push(
+      { ...failed, text: "Старый текст" },
+      { ...failed, ...file, id: 211, delivery_outcome_uncertain: true },
+      { ...failed, id: 212, text: "Обычный текст", reply_to_message_id: null },
+      { ...failed, ...file, id: 213, reply_to_message_id: null },
+    );
+    for (const theme of ["light", "dark"]) {
+      const { page } = await createPage(123, 320);
+      await page.evaluate((theme) => {
+        window.Telegram.WebApp.colorScheme = theme;
+        for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+      }, theme);
+      await page.locator("#inbox-open").click();
+      await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+      const composer = page.locator("#inbox-text");
+      await composer.fill(composerName);
+      const review = page.getByRole("dialog", { name: "Повторная отправка" });
+      const cancel = review.getByRole("button", { name: "Отмена" });
+      const uploads = () => db.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments"));
+      const sends = () => db.requests.filter((r) => r.method === "POST" && r.path.endsWith("/messages"));
+      const initial = { uploads: uploads().length, sends: sends().length };
+      const waitIdle = () => page.waitForFunction(() => !document.querySelector("#inbox-send").disabled);
+      const retry = (id) => page.locator(`[data-inbox-retry="${id}"]`);
+      const openWithKeyboard = async (id) => {
+        await waitIdle();
+        await retry(id).press("Enter");
+        await review.waitFor();
+        await page.waitForFunction(() => document.activeElement?.id === "inbox-retry-cancel");
+      };
+      const oldWarning = "Старая версия истории не сообщает, была ли цитата.";
+      await openWithKeyboard(210);
+      await review.getByText(oldWarning, { exact: true }).waitFor();
+      assert.equal(await review.getAttribute("aria-describedby"), "inbox-retry-quote");
+      assert.deepEqual({ uploads: uploads().length, sends: sends().length }, initial);
+      await cancel.press("Escape");
+      await review.waitFor({ state: "hidden" });
+      assert.equal(await retry(210).evaluate((node) => node === document.activeElement), true);
+      await openWithKeyboard(210);
+      let posted = page.waitForRequest((req) => req.method() === "POST" && req.url().endsWith("/messages"));
+      await review.getByRole("button", { name: "Отправить без цитаты" }).click();
+      assert.deepEqual((await posted).postDataJSON(), { text: "Старый текст" });
+      await retry(210).waitFor({ state: "detached" });
+
+      await openWithKeyboard(211);
+      await review.getByText(oldWarning, { exact: true }).waitFor();
+      await review.getByText(/Повтор может создать дубль/).waitFor();
+      assert.equal(await review.getAttribute("aria-describedby"), "inbox-retry-quote inbox-retry-uncertain");
+      const withoutQuote = review.getByRole("button", { name: "Отправить без цитаты" });
+      assert.equal(await withoutQuote.isDisabled(), true);
+      const selectedFile = { name: "original.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\nfile") };
+      await review.locator("input").setInputFiles(selectedFile);
+      assert.equal(await uploads().length, initial.uploads);
+      if (process.env.TOPSBOT_RETRY_CAPTURE) {
+        await mkdir(screenshots, { recursive: true });
+        await page.screenshot({ path: resolve(screenshots, `retry-legacy-${theme}-320.png`) });
+      }
+      await withoutQuote.click();
+      await retry(211).waitFor({ state: "detached" });
+      await waitIdle();
+
+      posted = page.waitForRequest((req) => req.method() === "POST" && req.url().endsWith("/messages"));
+      await retry(212).click();
+      assert.deepEqual((await posted).postDataJSON(), { text: "Обычный текст" });
+      await retry(212).waitFor({ state: "detached" });
+      assert.equal(await review.isVisible(), false);
+
+      await openWithKeyboard(213);
+      await review.getByText("Без цитаты", { exact: true }).waitFor();
+      assert.equal(await review.getByText(oldWarning).count(), 0);
+      await review.locator("input").setInputFiles(selectedFile);
+      await review.getByRole("button", { name: "Отправить заново" }).click();
+      await retry(213).waitFor({ state: "detached" });
+      await waitIdle();
+      assert.deepEqual({ uploads: uploads().length, sends: sends().length },
+        { uploads: initial.uploads + 2, sends: initial.sends + 2 });
+      assert.ok([...db.uploadByKey.values()].slice(-2).every((entry) => entry.reply === null));
+      assert.equal(await composer.inputValue(), composerName);
+      await page.close();
+    }
+  });
+});
+
+test("A successful keyboard replay of a lost chat response focuses the accepted row", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage(123, 320);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-message="202"]').waitFor();
+    db.failSend = true;
+    await page.locator('[data-inbox-reply="202"]').press("Enter");
+    await page.locator("#inbox-text").fill("Синтетический ответ с потерянным HTTP");
+    await page.locator("#inbox-send").press("Enter");
+    const retry = page.locator('[data-inbox-retry^="pending-"]');
+    await retry.waitFor();
+    const key = (await retry.getAttribute("data-inbox-retry")).slice("pending-".length);
+    await page.locator("#inbox-text").fill("Другой черновик");
+    await retry.press("Enter");
+    const confirmed = db.sendByKey.get(key);
+    assert.ok(confirmed);
+    const accepted = page.locator(`[data-inbox-message="${confirmed.id}"]`);
+    await accepted.waitFor();
+    assert.equal(await accepted.evaluate((node) => node === document.activeElement), true);
+    const attempts = db.requests.filter((item) =>
+      item.method === "POST" && item.path === "/api/admin/conversations/11/messages");
+    assert.deepEqual(attempts.map((item) => item.key), [key, key]);
+    assert.equal(confirmed.reply_to_message_id, 202);
+    assert.equal(await page.locator("#inbox-text").inputValue(), "Другой черновик");
+  });
+});
+
+test("Canceling a file retry after SSE focuses the replacement retry button", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const message = {
+      ...incoming(210), direction: "outgoing", kind: "document", text: null, caption: "Синтетическая подпись",
+      delivery_status: "failed", reply_to_message_id: 205, delivery_error_code: "reply_unavailable",
+      delivery_outcome_uncertain: true,
+      attachment: { kind: "document", filename: "original.pdf", size: 15, available: false },
+    };
+    db.messages.push(message);
+    const { page } = await createPage(123, 320);
+    await page.setViewportSize({ width: 320, height: 480 });
+    await page.evaluate(() => {
+      window.Telegram.WebApp.viewportHeight = innerHeight;
+      for (const callback of window.Telegram.WebApp.__callbacks.viewportChanged || []) callback();
+    });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    const retry = page.locator('[data-inbox-retry="210"]');
+    await retry.press("Enter");
+    const review = page.getByRole("dialog", { name: "Повторная отправка" });
+    const cancel = review.getByRole("button", { name: "Отмена" });
+    assert.equal(await cancel.evaluate((node) => node === document.activeElement), true);
+    await review.locator("input").setInputFiles({
+      name: "chosen.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\nbody"),
+    });
+    const send = review.getByRole("button", { name: "Отправить без цитаты" });
+    assert.equal(await send.isEnabled(), true);
+    await send.focus();
+    const box = await send.boundingBox();
+    const dialogBox = await review.boundingBox();
+    assert.ok(box.y >= dialogBox.y && box.y + box.height <= dialogBox.y + dialogBox.height + 1);
+    assert.equal(await send.getAttribute("aria-describedby"),
+      "inbox-retry-recipient inbox-retry-quote inbox-retry-uncertain");
+    message.caption = "Подпись изменилась в истории";
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator('[data-inbox-message="210"]').getByText("Подпись изменилась в истории").waitFor();
+    assert.equal(await send.evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    await review.waitFor({ state: "hidden" });
+    assert.equal(db.uploadByKey.size, 0);
+    assert.equal(await retry.evaluate((node) => node === document.activeElement), true);
   });
 });

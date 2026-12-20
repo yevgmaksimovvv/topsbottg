@@ -833,7 +833,7 @@ function renderFilePreview() {
   preview.hidden = false;
 }
 
-function reconcileHistory(list, markup, focusFrom) {
+function reconcileHistory(list, markup, focusFrom, retryFocus) {
   const next = document.createElement("div");
   next.innerHTML = markup;
   const oldById = new Map([...list.querySelectorAll(":scope > [data-inbox-message]")].map(
@@ -889,6 +889,11 @@ function reconcileHistory(list, markup, focusFrom) {
     }
     prepared.push(node);
   }
+  if (!focusTo && retryFocus?.from === active) {
+    focusFrom = active;
+    focusTo = prepared.find((node) => node.dataset.inboxMessage === String(retryFocus.to)) ??
+      el("inbox-history");
+  }
   const retained = new Set(prepared.filter((node) => node.parentElement === list));
   const transferFocus = focusTo && document.activeElement === focusFrom;
   for (const existing of [...list.children]) {
@@ -905,7 +910,7 @@ function pendingInHistory() {
   return [...inbox.pendingSends.values()].filter((row) => row.conversation_id === inbox.current?.id);
 }
 
-function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
+function renderHistory({ preserveScroll = false, focusFrom = null, retryFocus = null } = {}) {
   const scroll = el("inbox-history");
   const list = el("inbox-messages");
   if (!scroll || !list) return;
@@ -977,7 +982,7 @@ function renderHistory({ preserveScroll = false, focusFrom = null } = {}) {
         '>' + (message._sendRequest ? "Повторить" : "Отправить заново") + '</button>' : "") +
       '</span></article>';
   }).join("");
-  reconcileHistory(list, markup, focusFrom);
+  reconcileHistory(list, markup, focusFrom, retryFocus);
   el("inbox-send").disabled = inbox.sending.has(inbox.current?.id);
   el("inbox-older")?.classList.toggle("hidden", !inbox.historyCursor);
   if (el("inbox-older")) el("inbox-older").disabled = inbox.historyLoading;
@@ -1017,11 +1022,12 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     const byId = new Map(preserved.map((item) => [item.id, item]));
     for (const item of page) byId.set(item.id, item);
     inbox.messages = [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+    let retryFocus = null;
     for (const row of page) {
       if (row.delivery_status === "sent") inbox.sentFiles.delete(row.id);
       if (row.delivery_status !== "failed" && row.delivery_status !== "sent") continue;
       const attempt = inbox.pendingSends.get(row.own_request_key);
-      if (attempt?.delivery_status === "failed") acceptPending(attempt, row);
+      if (attempt?.delivery_status === "failed") retryFocus = acceptPending(attempt, row) ?? retryFocus;
     }
     if (refresh && !continuous) inbox.seenIncoming.clear();
     if (!older) inbox.historyNewestId = page.at(-1)?.id ?? null;
@@ -1039,7 +1045,7 @@ async function loadMessages({ older = false, refresh = false } = {}) {
     for (const seenId of inbox.seenIncoming) {
       if (seenId <= inbox.readThrough) inbox.seenIncoming.delete(seenId);
     }
-    renderHistory();
+    renderHistory({ retryFocus });
     if (older) list.scrollTop = oldTop + list.scrollHeight - oldScrollHeight;
     else if (wasAtBottom || !refresh) list.scrollTop = list.scrollHeight;
     else list.scrollTop = oldTop;
@@ -1220,6 +1226,12 @@ function retryTaken(message) {
     [...inbox.pendingSends.values()].some((row) => row._retryOf === message.id);
 }
 
+function replacementFocus(from, to) {
+  const active = document.activeElement;
+  return active?.closest("[data-inbox-message]")?.dataset.inboxMessage === String(from)
+    ? { from: active, to } : null;
+}
+
 function acceptPending(pending, message) {
   inbox.pendingSends.delete(pending._sendRequest.idempotency_key);
   pending._accepted = true;
@@ -1230,6 +1242,7 @@ function acceptPending(pending, message) {
     if (inbox.sentFiles.size > 3) inbox.sentFiles.delete(inbox.sentFiles.keys().next().value);
   }
   if (pending._retryOf != null) inbox.sentFiles.delete(pending._retryOf);
+  return replacementFocus(pending.id, message.id);
 }
 
 function clearSubmittedFile(pending, draftEdit) {
@@ -1243,7 +1256,7 @@ function clearSubmittedFile(pending, draftEdit) {
   renderFilePreview();
 }
 
-async function deliverPending(pending, { draftEdit = null, retry = false } = {}) {
+async function deliverPending(pending, { draftEdit = null, retry = false, retryFrom = null } = {}) {
   const id = pending.conversation_id;
   if (!inbox.client || inbox.current?.id !== id || inbox.sending.has(id) || pending._accepted) return;
   const client = inbox.client;
@@ -1254,15 +1267,16 @@ async function deliverPending(pending, { draftEdit = null, retry = false } = {})
   status(feedback, "");
   inbox.sending.set(id, pending);
   pending.delivery_status = "sending";
-  renderHistory();
+  renderHistory({ retryFocus: retryFrom == null ? null : replacementFocus(retryFrom, pending.id) });
   let accepted = false;
+  let retryFocus = null;
   try {
     const { message } = request.file ? await client.upload(id, request) : await client.send(id, request);
     if (client !== inbox.client) return;
     if (isCurrent()) {
       // An SSE snapshot may already have a newer delivery status than the POST.
       const snapshot = inbox.messages.find((row) => row.id === message.id);
-      acceptPending(pending, snapshot ?? message);
+      retryFocus = acceptPending(pending, snapshot ?? message);
       if (!snapshot) inbox.messages.push(message);
       inbox.messages.sort((a, b) => a.id - b.id);
       if (draftEdit != null) clearSubmittedFile(pending, draftEdit);
@@ -1277,7 +1291,7 @@ async function deliverPending(pending, { draftEdit = null, retry = false } = {})
     pending._replyUnavailable = error?.status === 404 && request.reply_to_message_id != null;
     const snapshot = isCurrent() && inbox.messages.find((row) => row.own_request_key === request.idempotency_key);
     if (snapshot && ["sent", "failed"].includes(snapshot.delivery_status)) {
-      acceptPending(pending, snapshot);
+      retryFocus = acceptPending(pending, snapshot);
       accepted = true;
     } else if (isCurrent()) {
       status(feedback, pending._replyUnavailable
@@ -1289,7 +1303,7 @@ async function deliverPending(pending, { draftEdit = null, retry = false } = {})
     if (inbox.sending.get(id) === pending) inbox.sending.delete(id);
     if (client === inbox.client && inbox.current?.id === id && isOpen()) {
       if (!isCurrent() && accepted) void loadMessages({ refresh: true });
-      else renderHistory();
+      else renderHistory({ retryFocus });
     }
   }
 }
@@ -1400,6 +1414,17 @@ function clearRetryReview() {
   if (el("inbox-retry-file")) el("inbox-retry-file").value = "";
 }
 
+function closeRetryReview() {
+  const review = inbox.retryReview;
+  el("inbox-retry-dialog").close();
+  clearRetryReview();
+  if (!review || review.scope !== inbox.sendScope || !isOpen() ||
+      document.activeElement?.closest("#inbox-history-screen")) return;
+  const row = el("inbox-messages")?.querySelector(
+    '[data-inbox-message="' + CSS.escape(String(review.message.id)) + '"]');
+  (row?.querySelector("[data-inbox-retry]") ?? row ?? el("inbox-history"))?.focus({ preventScroll: true });
+}
+
 function retryPayload(review) {
   const reply_to_message_id = review.withoutQuote ? null : review.replyId;
   return review.message.kind === "text"
@@ -1413,7 +1438,7 @@ function sendReviewedRetry(review) {
   if (previous) inbox.pendingSends.delete(previous.idempotency_key);
   const pending = pendingSend(retryPayload(review), previous ? message._retryOf : message.id);
   if (inbox.draftPending === message) inbox.draftPending = pending;
-  void deliverPending(pending, { retry: true });
+  void deliverPending(pending, { retry: true, retryFrom: previous ? message.id : null });
 }
 
 function reviewRetry(message) {
@@ -1425,10 +1450,12 @@ function reviewRetry(message) {
     return;
   }
   const telegramReply = message.reply_to_telegram_message_id;
+  // Older history responses omit the local target even for failed replies.
+  const unknownQuote = !request && !Object.hasOwn(message, "reply_to_message_id") && telegramReply == null;
   const replyId = request?.reply_to_message_id ?? message.reply_to_message_id ??
     (telegramReply == null ? null : inbox.messages.find((row) => row.telegram_message_id === telegramReply)?.id);
   const quoted = inbox.messages.find((row) => row.id === replyId);
-  const withoutQuote = message._replyUnavailable || message.delivery_error_code === "reply_unavailable" ||
+  const withoutQuote = unknownQuote || message._replyUnavailable || message.delivery_error_code === "reply_unavailable" ||
     (telegramReply != null && replyId == null) ||
     (quoted?.delivery_status === "failed" && quoted.telegram_message_id == null);
   const file = request?.file ?? inbox.sentFiles.get(message.id) ?? null;
@@ -1441,8 +1468,10 @@ function reviewRetry(message) {
   inbox.retryReview = review;
   status("inbox-retry-recipient", "Получатель: " + label(inbox.current.user));
   status("inbox-retry-body", message.kind === "text" ? message.text : "Подпись: " + (message.caption || "без подписи"));
-  status("inbox-retry-quote", withoutQuote ? "Исходная цитата недоступна." : replyId != null
-    ? "Цитата: " + (quoted?.text || quoted?.caption || "исходное сообщение") : "Без цитаты");
+  const quoteDescription = unknownQuote ? "Старая версия истории не сообщает, была ли цитата." :
+    withoutQuote ? "Исходная цитата недоступна." : replyId != null
+      ? "Цитата: " + (quoted?.text || quoted?.caption || "исходное сообщение") : "Без цитаты";
+  status("inbox-retry-quote", quoteDescription);
   const fileInput = el("inbox-retry-file");
   fileInput.accept = el("inbox-file").accept;
   el("inbox-retry-file-label").hidden = !needsFile;
@@ -1454,7 +1483,12 @@ function reviewRetry(message) {
   const confirm = el("inbox-retry-confirm");
   confirm.textContent = withoutQuote ? "Отправить без цитаты" : "Отправить заново";
   confirm.disabled = needsFile;
-  el("inbox-retry-dialog").showModal();
+  const retryDialog = el("inbox-retry-dialog");
+  const description = message.delivery_outcome_uncertain
+    ? "inbox-retry-quote inbox-retry-uncertain" : "inbox-retry-quote";
+  retryDialog.setAttribute("aria-describedby", description);
+  confirm.setAttribute("aria-describedby", "inbox-retry-recipient " + description);
+  retryDialog.showModal();
 }
 
 function openInbox() {
@@ -1471,8 +1505,7 @@ function openInbox() {
 
 function navigateBack() {
   if (el("inbox-retry-dialog").open) {
-    el("inbox-retry-dialog").close();
-    clearRetryReview();
+    closeRetryReview();
     return;
   }
   if (backFromCampaignReview()) return;
@@ -1698,11 +1731,11 @@ export function bindInbox() {
     ++inbox.draftEdit;
     resizeComposer();
   });
-  el("inbox-retry-dialog")?.addEventListener("cancel", clearRetryReview);
-  el("inbox-retry-cancel")?.addEventListener("click", () => {
-    el("inbox-retry-dialog").close();
-    clearRetryReview();
+  el("inbox-retry-dialog")?.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeRetryReview();
   });
+  el("inbox-retry-cancel")?.addEventListener("click", closeRetryReview);
   el("inbox-retry-file")?.addEventListener("change", (event) => {
     const review = inbox.retryReview;
     if (!review) return;
@@ -1724,8 +1757,7 @@ export function bindInbox() {
     // Delivery can change while the confirmation is open.
     const stillFailed = source._sendRequest ? inbox.pendingSends.has(source._sendRequest.idempotency_key)
       : latest?.delivery_status === "failed" && !retryTaken(source);
-    el("inbox-retry-dialog").close();
-    clearRetryReview();
+    closeRetryReview();
     if (stillFailed) sendReviewedRetry(review);
     else status("inbox-retry-status", "Состояние сообщения изменилось. Проверьте историю.");
   });
