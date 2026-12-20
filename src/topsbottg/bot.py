@@ -431,6 +431,18 @@ async def _save_payment_details(
 def build_router(session_factory: async_sessionmaker, _settings) -> Router:
     router = Router()
 
+    # Consume rejected profile requests before they can become FSM or inbox input.
+    @router.message(
+        F.text == MY_DATA_BUTTON_TEXT,
+        lambda message: (
+            message.chat.type != "private"
+            or message.from_user is None
+            or message.chat.id != message.from_user.id
+        ),
+    )
+    async def ignore_my_data_outside_own_chat(message: Message) -> None:
+        return
+
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext, event_update: Update):
         storage = state.storage
