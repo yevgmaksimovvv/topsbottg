@@ -48,8 +48,10 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
       };
     }, theme);
     await page.route("https://telegram.org/**", (route) => route.abort());
+    const scripts = [];
     await page.route("http://payout.test/miniapp/**", (route) => {
       const file = new URL(route.request().url()).pathname.slice("/miniapp/".length) || "index.html";
+      if (file.endsWith(".js")) scripts.push(file);
       return route.fulfill({ path: resolve(frontend, file), contentType: mime[extname(file)] });
     });
     await page.route("**/api/**", async (route) => {
@@ -100,7 +102,8 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
       window.testEvents.dispatchEvent(new MessageEvent("payout_changed", { data: '{"payout_id":72}' }));
     });
     await scenario({
-      page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite, emitPayoutChanged, recipients,
+      page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite,
+      emitPayoutChanged, recipients, scripts,
     });
     assert.deepEqual(errors, []);
   } finally {
@@ -395,3 +398,13 @@ test("returning to the previous roster shows rows but no saved bank data before 
     assert.equal(await page.getByText(/Реквизиты изменились/).count(), 0);
   });
 });
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`opening the admin interface fetches each Mini App module once in ${engineName}`, async () => {
+    await withHistory({ engine }, async ({ page, scripts }) => {
+      await page.locator("#inbox-open").waitFor();
+      assert.ok(scripts.includes("js/campaigns.js"));
+      assert.deepEqual(scripts, [...new Set(scripts)]);
+    });
+  });
+}

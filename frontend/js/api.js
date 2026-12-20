@@ -35,13 +35,10 @@ let inboxModule = null;
 export async function prepareInbox(authorization) {
   const initData = state.initData;
   try {
-    const actorId = await authorization;
-    if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
-    // After authorization, start the inbox graph in a single network round.
-    const [inbox, client] = await Promise.all([
-      import("./inbox.js"), import("./inbox-client.js"), import("./inbox-dom.js"),
-      import("./inbox-editor.js"), import("./inbox-list.js"), import("./inbox-read.js"),
-      import("./inbox-attachments.js"), import("./campaigns.js"),
+    // Keep chat outside the startup graph. Let inbox.js load its own dependencies
+    // once while authorization is in flight, then bind only to a verified session.
+    const [actorId, inbox, client] = await Promise.all([
+      authorization, import("./inbox.js"), import("./inbox-client.js"),
     ]);
     if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
     inboxModule = inbox;
