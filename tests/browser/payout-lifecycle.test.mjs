@@ -98,7 +98,9 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
     const emitPayoutChanged = () => page.evaluate(() => {
       window.testEvents.dispatchEvent(new MessageEvent("payout_changed", { data: '{"payout_id":72}' }));
     });
-    await scenario({ page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite, emitPayoutChanged });
+    await scenario({
+      page, row, otherRow, details, more, dialog, open, writes, changeStatus, payout, delayWrite, emitPayoutChanged, recipients,
+    });
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -273,3 +275,32 @@ test("a late archive result updates history without replacing a different select
     assert.equal(writes.length, 1);
   });
 });
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+  test(`waiting and empty payment snapshots are safe in ${engineName}`, async () => {
+    await withHistory({ engine, width: 320, theme: "dark" }, async ({ page, recipients, emitPayoutChanged }) => {
+      Object.assign(recipients[1], { payment_snapshot_version: 0, payment_profile_snapshot: null });
+      recipients.unshift(
+        { id: 20, full_name: "Заполняет реквизиты", status: "payment_required" },
+        { id: 21, full_name: "Подтверждает реквизиты", status: "sent" },
+        { id: 22, full_name: "Ждёт отправки", status: "pending" },
+        { id: 23, full_name: "Получает уведомление", status: "sending" },
+      );
+      await emitPayoutChanged();
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.locator('[data-recipient-row="20"]').waitFor();
+      await page.locator('[data-filter="problems"]').click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["12"]);
+      await page.locator('[data-filter="awaiting"]').click();
+      assert.deepEqual(await page.locator("[data-recipient-row]").evaluateAll((rows) =>
+        rows.map((row) => row.dataset.recipientRow)), ["20", "21"]);
+      await page.locator('[data-expand-recipient="20"]').click();
+      await page.getByText("Получатель ещё заполняет реквизиты.").waitFor();
+      await page.locator('[data-filter="payable"]').click();
+      await page.locator('[data-expand-recipient="11"]').click();
+      await page.getByText("Реквизиты отсутствуют.").waitFor();
+      assert.equal(await page.locator('[data-copy-recipient], [data-action="mark-paid"]').count(), 0);
+    });
+  });
+}

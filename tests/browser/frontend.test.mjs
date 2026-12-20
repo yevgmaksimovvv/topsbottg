@@ -1998,7 +1998,8 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(() => document.querySelector('[data-recipient-row="501"] .field-error') !== null);
     assert.equal(await page.locator('[data-recipient-row="501"] [data-action="mark-paid"]').count(), 0);
     const beforeStaleCopy = await clipboard();
-    await copyPhone.click();
+    assert.equal(await copyPhone.isDisabled(), true);
+    await copyPhone.dispatchEvent("click");
     await waitForToast("Актуальные реквизиты недоступны. Обновите выплату.");
     assert.equal(await clipboard(), beforeStaleCopy);
     assert.equal(markPaidCalls(), 6);
@@ -2011,6 +2012,7 @@ test("Mini App send and payment confirmation", async (t) => {
     await page.waitForFunction(async () => { const { state } = await import("/miniapp/js/store.js"); return state.recipients.find((recipient) => recipient.id === 501)?.status === "paid"; });
     assert.equal(requestLog.filter((request) => request.path.endsWith("/mark-paid") && request.method === "POST").at(-1).body.expected_snapshot_version, 2);
     updateHistoricalRecipients((recipients) => recipients.map((recipient) => recipient.id === 501 ? { ...recipient, status: "payment_received" } : recipient));
+    await selectPayout(37);
     await selectPayout(38);
     await page.locator('[data-mobile-view="recipients"]').click();
     if (await page.locator("[data-expand-recipient='501']").getAttribute("aria-expanded") !== "true") await page.locator("[data-expand-recipient='501']").click();
