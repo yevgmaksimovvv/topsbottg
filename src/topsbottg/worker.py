@@ -484,6 +484,7 @@ async def run_worker(
 ) -> None:
     loop = asyncio.get_running_loop()
     sender = _TrackedSender(bot, progress) if progress is not None else bot
+    broadcast_interval = 1 / settings.broadcast_rate_per_second
     next_recovery = 0.0
     next_notification = 0.0
     next_invitations = 0.0
@@ -535,7 +536,10 @@ async def run_worker(
             payout_ids = {row.payout_id for row in rows}
             for row in rows:
                 await process_recipient(sender, session_factory, settings, row.id)
-                await asyncio.sleep(1 / max(1, int(settings.broadcast_rate_per_second)))
+                # Start a full interval after each attempt, including a slow one.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(loop.time() + broadcast_interval):
+                        await stop_event.wait()
             async with session_factory() as session:
                 payouts = await session.scalars(
                     select(Payout)
