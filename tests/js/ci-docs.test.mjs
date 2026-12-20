@@ -191,3 +191,52 @@ test("fences keep the order of enclosing list items and block quotes", () => {
     "README.md:18: missing repository path 'after-quote-list.md'",
   ]);
 });
+
+test("fences within a continued list item use its indentation and preserve following prose", () => {
+  const cases = [
+    [
+      "1. Example", "", "   ```md", "   [example](ignored.md)", "", "[real](missing.md)",
+    ],
+    [
+      "> 1. Example", ">", ">    ```md", ">    [example](ignored.md)", ">", "> [real](missing.md)",
+    ],
+    [
+      "10. Example", "", "    ```md", "    [example](ignored.md)", "    ```", "    [real](missing.md)",
+    ],
+    [
+      "> 10. Example", ">", ">    ```md", ">    [example](ignored.md)", ">    ```", ">    [real](missing.md)",
+    ],
+    [
+      "1. > Example", "   >", "   > ```md", "   > [example](ignored.md)", "", "[real](missing.md)",
+    ],
+  ];
+  for (const lines of cases) {
+    assert.deepEqual(check({ "README.md": lines.join("\n") }), [
+      "README.md:6: missing repository path 'missing.md'",
+    ], lines[0]);
+  }
+});
+
+test("indentation deeper than a list item still starts indented code", () => {
+  const markdown = [
+    "- Example",
+    "",
+    "      [example](list-indented.md)",
+    "",
+    "    [real](list-prose.md)",
+    "",
+    "> 1. Example",
+    ">",
+    ">        [example](quoted-list-indented.md)",
+    "",
+    "- - -",
+    "",
+    "    [example](root-indented.md)",
+    "",
+    "[real](root-prose.md)",
+  ].join("\n");
+  assert.deepEqual(check({ "README.md": markdown }), [
+    "README.md:5: missing repository path 'list-prose.md'",
+    "README.md:15: missing repository path 'root-prose.md'",
+  ]);
+});

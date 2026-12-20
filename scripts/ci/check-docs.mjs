@@ -108,9 +108,9 @@ function headingSlug(heading) {
 
 const quotePrefix = /^ {0,3}> ?/u;
 const itemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?! )/u;
+const thematicBreak = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 
-function openFence(source, ancestors) {
-  const containers = [...ancestors];
+function openContainers(source, containers) {
   for (;;) {
     const quote = quotePrefix.exec(source);
     if (quote) {
@@ -118,16 +118,13 @@ function openFence(source, ancestors) {
       source = source.slice(quote[0].length);
       continue;
     }
-    const item = itemPrefix.exec(source);
+    const item = !thematicBreak.test(source) && itemPrefix.exec(source);
     if (!item) break;
     containers.push(item[0].length);
     source = source.slice(item[0].length);
   }
 
-  const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(source);
-  if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-    return { marker: marker[1], containers };
-  }
+  return source;
 }
 
 function continueContainers(source, containers) {
@@ -153,6 +150,7 @@ function readMarkdown(text, file, report) {
   const anchors = new Set();
   const headingAnchors = new Set();
   const links = [];
+  const containers = [];
   let fence;
   let previous;
   let inComment = false;
@@ -165,30 +163,29 @@ function readMarkdown(text, file, report) {
   }
 
   for (let index = firstLine; index < lines.length; index++) {
-    let source = lines[index];
-    let ancestors = [];
-    if (fence) {
-      const continuation = continueContainers(source, fence.containers);
-      source = continuation.source;
-      if (continuation.matched === fence.containers.length) {
-        const close = /^ {0,3}(`+|~+)[ \t]*$/u.exec(source);
-        if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) {
-          fence = undefined;
-        }
-        continue;
+    const { source, matched } = continueContainers(lines[index], containers);
+    if (fence && matched === containers.length) {
+      const close = /^ {0,3}(`+|~+)[ \t]*$/u.exec(source);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) {
+        fence = undefined;
       }
-      // The line may leave an inner container while continuing its enclosing list or quote.
-      ancestors = fence.containers.slice(0, continuation.matched);
+      continue;
+    }
+    if (matched < containers.length) {
+      // Keep any outer containers still present after leaving an inner quote or list.
+      containers.length = matched;
       fence = undefined;
+      previous = undefined;
     }
-    if (!inComment) {
-      fence = openFence(source, ancestors);
-      if (fence) {
-        previous = undefined;
-        continue;
-      }
+
+    const raw = inComment ? source : openContainers(source, containers);
+    if (matched !== containers.length) previous = undefined;
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(raw);
+    if (!inComment && marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      previous = undefined;
+      continue;
     }
-    const raw = source.replace(/^(?: {0,3}> ?)+/u, "");
     if (!inComment && /^(?: {4}|\t)/u.test(raw)) {
       previous = undefined;
       continue;
