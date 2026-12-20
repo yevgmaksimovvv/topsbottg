@@ -13,5 +13,5 @@ Repository-scoped skills in the [Agent Skills format](https://agentskills.io/spe
 | topsbot-ci | Adapted [gh-fix-ci](https://github.com/openai/skills/tree/49f948faa9258a0c61caceaf225e179651397431/skills/.curated/gh-fix-ci), Apache-2.0 |
 | topsbot-operations | TOPSBOT, PostgreSQL/Docker/Nginx documentation |
 
-The three adapted workflows are pinned to upstream commit 49f948faa9258a0c61caceaf225e179651397431. Their original license and attribution are included in each directory; no upstream executables are installed. Other skills are original repository guidance under the repository MIT license. Keep each skill aligned with actual source, dependencies and tests; do not copy changing task status into skills. AGENTS.md contains cross-cutting rules.
+The three adapted workflows are pinned to upstream commit 49f948faa9258a0c61caceaf225e179651397431. Their original license and attribution are included in each directory; no upstream executables are installed. Other skills are original repository guidance under the repository MIT license. Keep each skill aligned with actual source, dependencies and tests; do not copy changing task status into skills. [AGENTS.md](../../AGENTS.md) contains cross-cutting rules. [Local checks](../../docs/ci.md#запуск-проверок-локально) lists the shared commands.
 
