@@ -456,6 +456,7 @@
             <button type="button" id="inbox-older" class="inbox-older-button hidden">Загрузить предыдущие сообщения</button>
             <div id="inbox-messages" class="inbox-messages"></div>
           </div>
+          <p id="inbox-retry-status" class="inbox-feedback" role="status"></p>
           <form id="inbox-composer" class="inbox-composer">
             <div id="inbox-reply" class="inbox-reply-preview"></div>
             <div id="inbox-file-preview" class="inbox-file-preview" hidden></div>
@@ -483,6 +484,24 @@
           </form>
         </section>
       </div>
+    </dialog>
+    <dialog id="inbox-retry-dialog" class="inbox-retry-dialog" aria-labelledby="inbox-retry-title">
+      <form id="inbox-retry-form">
+        <h2 id="inbox-retry-title">Повторная отправка</h2>
+        <p id="inbox-retry-recipient"></p>
+        <p id="inbox-retry-body"></p>
+        <p id="inbox-retry-quote"></p>
+        <p id="inbox-retry-uncertain" role="status" hidden>Сообщение могло дойти. Повтор может создать дубль.</p>
+        <label id="inbox-retry-file-label" hidden>
+          <span id="inbox-retry-original-file"></span>
+          <input id="inbox-retry-file" type="file" />
+        </label>
+        <p id="inbox-retry-file-status" role="status" hidden></p>
+        <div class="inbox-retry-actions">
+          <button type="button" class="button button-quiet" id="inbox-retry-cancel" autofocus>Отмена</button>
+          <button type="submit" class="button button-primary" id="inbox-retry-confirm">Отправить заново</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="inbox-photo-viewer" class="inbox-photo-viewer" aria-label="Просмотр фотографии">
       <button type="button" id="inbox-photo-close" aria-label="Закрыть просмотр" class="inbox-photo-close">×</button>

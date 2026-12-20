@@ -313,6 +313,8 @@ class ChatMessageOut(BaseModel):
     author_admin_telegram_id: int | None = None
     telegram_message_id: int | None = None
     reply_to_telegram_message_id: int | None = None
+    reply_to_message_id: int | None = None
+    own_request_key: str | None = None
     delivery_status: Literal["queued", "sending", "sent", "failed"] | None = None
     delivery_error_code: str | None = None
     delivery_outcome_uncertain: bool = False

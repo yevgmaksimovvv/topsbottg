@@ -362,7 +362,9 @@ async function withBackend(run) {
           const firstUnread = messagesFor(cid).filter((message) =>
             message.direction === "incoming" && message.id > (through ?? 0))
             .sort((a, b) => a.id - b.id)[0]?.id ?? null;
-          return json(route, { items: page,
+          return json(route, { items: page.map((row) => ({
+            ...row, own_request_key: row.author_admin_telegram_id === actor ? row.own_request_key : null,
+          })),
             next_cursor: all.length > page.length ? String(page[0].id) : null,
             last_read_message_id: through, first_unread_message_id: firstUnread });
         }
@@ -391,7 +393,8 @@ async function withBackend(run) {
           const message = existing?.message || {
             id: db.nextMessageId++, conversation_id: cid, direction: "outgoing",
             kind, text: null, caption, created_at: "2026-11-15T13:01:00Z",
-            author_admin_telegram_id: actor, telegram_message_id: null,
+            author_admin_telegram_id: actor, telegram_message_id: null, own_request_key: key,
+            reply_to_message_id: reply == null ? null : Number(reply),
             reply_to_telegram_message_id: null, delivery_status: "queued",
             delivery_error_code: null,
             attachment: { kind, filename, size: req.postDataBuffer().length,
@@ -410,11 +413,14 @@ async function withBackend(run) {
           const key = req.headers()["idempotency-key"];
           db.lastKey = key;
           const existing = db.sendByKey.get(key);
-          if (existing && existing.text !== body.text) return json(route, { detail: "conflict" }, 409);
+          if (existing && (existing.text !== body.text ||
+            existing.reply_to_message_id !== (body.reply_to_message_id ?? null)))
+            return json(route, { detail: "conflict" }, 409);
           const message = existing || {
             id: db.nextMessageId++, conversation_id: cid, direction: "outgoing",
             kind: "text", text: body.text, caption: null,
             created_at: "2026-11-15T13:01:00Z", author_admin_telegram_id: actor,
+            own_request_key: key, reply_to_message_id: body.reply_to_message_id ?? null,
             telegram_message_id: null, reply_to_telegram_message_id: null,
             delivery_status: "queued", delivery_error_code: null, attachment: null,
           };
@@ -2821,5 +2827,256 @@ test("Chat and campaign history show the unknown delivery outcome at supported w
     assert.equal(await page.locator("#campaign-retry-button").getAttribute("aria-describedby"), null);
     assert.deepEqual(db.campaigns[0].recipients.map((recipient) => recipient.status), ["sent", "queued", "queued"]);
     assert.deepEqual(errors, []);
+  });
+});
+
+test("08: retry a failed reply preserves its address and an independent draft", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(210), direction: "outgoing", text: "Ошибка ответа",
+      telegram_message_id: null, delivery_status: "failed", reply_to_message_id: 202,
+    });
+    const { page } = await createPage(123, 390);
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-reply="201"]').click();
+    const composer = page.locator("#inbox-text");
+    await page.locator("#inbox-file").setInputFiles({
+      name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("independent draft file"),
+    });
+    await composer.fill("Независимый черновик");
+    await composer.evaluate((field) => field.setSelectionRange(3, 7));
+    const baseline = process.env.TOPSBOT_RETRY_CAPTURE;
+    if (baseline) {
+      await mkdir(screenshots, { recursive: true });
+      for (const theme of ["light", "dark"]) {
+        await page.evaluate((theme) => {
+          window.Telegram.WebApp.colorScheme = theme;
+          for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+        }, theme);
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await page.locator("#inbox-dialog").evaluate((node) =>
+            node.scrollWidth <= node.clientWidth), true, `${theme}/${width}`);
+          await page.screenshot({ path: resolve(screenshots, `08-${baseline}-${theme}-${width}.png`) });
+        }
+      }
+    }
+
+    const nextPost = page.waitForRequest((request) => request.method() === "POST" &&
+      request.url().endsWith("/conversations/11/messages"));
+    await page.locator('[data-inbox-retry="210"]').click();
+    const request = await nextPost;
+    await composer.evaluate((field) => field.focus());
+    assert.deepEqual({
+      payload: request.postDataJSON(),
+      draft: await composer.inputValue(),
+      selection: await composer.evaluate((field) => [field.selectionStart, field.selectionEnd]),
+      reply: await page.locator("#inbox-reply").textContent(),
+      attachment: await page.locator("#inbox-file").evaluate((field) => field.files[0]?.name),
+    }, {
+      payload: { text: "Ошибка ответа", reply_to_message_id: 202 },
+      draft: "Независимый черновик", selection: [3, 7],
+      reply: "Ответ на: Входящее 201×", attachment: "draft.txt",
+    });
+    assert.ok(request.headers()["idempotency-key"]);
+  });
+});
+
+test("failed reply retry locks the source across double-click, SSE and A–B–A", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(210), direction: "outgoing", text: "Ошибка ответа",
+      telegram_message_id: null, delivery_status: "failed", reply_to_message_id: 202,
+    });
+    const { page } = await createPage();
+    const messages = page.locator("#inbox-history");
+    const convo = (name) => page.locator("#inbox-conversations").getByText(name);
+    let release, posted;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { posted = resolve; });
+    let count = 0;
+    await page.route("**/api/admin/conversations/11/messages", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      count += 1;
+      const body = route.request().postDataJSON();
+      const requestKey = route.request().headers()["idempotency-key"];
+      const queued = { ...db.messages.at(-1), id: 300, ...body,
+        own_request_key: requestKey, author_admin_telegram_id: 123, delivery_status: "queued" };
+      db.messages.push({ ...queued, delivery_status: "sent", telegram_message_id: 900 });
+      posted(body);
+      await gate;
+      await route.fulfill({ status: 202, json: { message: queued } });
+    });
+    try {
+      await page.locator("#inbox-open").click();
+      await convo("Анна Петрова").click();
+      const retry = page.locator('[data-inbox-retry="210"]');
+      await retry.waitFor();
+      await retry.evaluate((button) => { button.click(); button.click(); });
+      assert.deepEqual(await started, { text: "Ошибка ответа", reply_to_message_id: 202 });
+      await page.locator("#inbox-back").click();
+      await convo("Иван Иванов").click();
+      await page.locator("#inbox-text").fill("Черновик Ивана");
+      await page.locator("#inbox-back").click();
+      await convo("Анна Петрова").click();
+      await page.locator('[data-inbox-reply="201"]').click();
+      await page.locator("#inbox-text").fill("Новый черновик Анны");
+      await page.locator("#inbox-text").evaluate((field) => field.setSelectionRange(2, 6));
+      await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+      assert.equal(await retry.count(), 0);
+      release();
+      await messages.locator('[data-inbox-message="300"]').getByText("Отправлено").waitFor();
+      assert.equal(count, 1);
+      assert.equal(await messages.locator('[data-inbox-message="300"]').count(), 1);
+      assert.equal(await page.locator("#inbox-text").inputValue(), "Новый черновик Анны");
+      assert.deepEqual(await page.locator("#inbox-text").evaluate((field) =>
+        [field.selectionStart, field.selectionEnd]), [2, 6]);
+      assert.match(await page.locator("#inbox-reply").textContent(), /Входящее 201/);
+    } finally { release(); }
+  });
+});
+
+test("attachment retry replays the exact lost upload, then uses a new key after server failure", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-reply="202"]').click();
+    const composerFile = page.locator("#inbox-file");
+    const composer = page.locator("#inbox-text");
+    db.failUpload = true;
+    await composerFile.setInputFiles({
+      name: "original.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\noriginal"),
+    });
+    await composer.fill("Исходная подпись");
+    await page.locator("#inbox-send").click();
+    await page.locator("#inbox-history").getByText("Ошибка отправки").waitFor();
+    const [firstKey, first] = [...db.uploadByKey.entries()][0];
+    await composerFile.setInputFiles({
+      name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("independent draft file"),
+    });
+    await composer.fill("Новый черновик");
+    await page.locator('[data-inbox-reply="201"]').click();
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator(`[data-inbox-retry="pending-${firstKey}"]`).click();
+    await page.locator('[data-inbox-message="300"]').waitFor();
+    const uploads = () => db.requests.filter((r) => r.path.endsWith("/attachments") && r.method === "POST");
+    assert.deepEqual(uploads().map((r) => r.key), [firstKey, firstKey]);
+    assert.equal(first.reply, "202");
+    assert.equal(first.filename, "original.pdf");
+    assert.equal(first.caption, "Исходная подпись");
+
+    first.message.delivery_status = "failed";
+    await page.evaluate(() => window.__sse.at(-1).emit("chat.changed", { conversation_id: 11 }));
+    await page.locator('[data-inbox-retry="300"]').click();
+    await page.locator('[data-inbox-message="301"]').waitFor();
+    assert.equal(uploads().length, 3);
+    const newKey = uploads()[2].key;
+    assert.notEqual(newKey, firstKey);
+    const second = db.uploadByKey.get(newKey);
+    assert.deepEqual([second.filename, second.caption, second.reply],
+      ["original.pdf", "Исходная подпись", "202"]);
+    assert.ok(second.raw.includes("%PDF-1.7\noriginal"));
+    assert.equal(await composer.inputValue(), "Новый черновик");
+    assert.match(await page.locator("#inbox-reply").textContent(), /Входящее 201/);
+    assert.equal(await composerFile.evaluate((field) => field.files[0]?.name), "draft.txt");
+  });
+});
+
+test("lost attachment and unavailable quote require explicit confirmation without touching draft", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(210), direction: "outgoing", text: null, kind: "document",
+      caption: "Исходная подпись", delivery_status: "failed",
+      reply_to_message_id: 205, delivery_error_code: "reply_unavailable",
+      delivery_outcome_uncertain: true,
+      attachment: { kind: "document", filename: "original.pdf", size: 15, available: false },
+    });
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    const composer = page.locator("#inbox-text");
+    await composer.fill("Новый черновик");
+    const retry = page.locator('[data-inbox-retry="210"]');
+    const review = page.getByRole("dialog", { name: "Повторная отправка" });
+    const confirm = review.getByRole("button", { name: "Отправить без цитаты" });
+    await retry.click();
+    await review.getByText("Получатель: Анна Петрова").waitFor();
+    assert.match(await review.textContent(), /Исходная подпись.*Исходная цитата недоступна.*Повтор может создать дубль/s);
+    assert.equal(await confirm.isDisabled(), true);
+    await review.getByRole("button", { name: "Отмена" }).click();
+    assert.equal(db.uploadByKey.size, 0);
+    assert.equal(await composer.inputValue(), "Новый черновик");
+    await retry.click();
+    await review.locator("input").setInputFiles({
+      name: "wrong.jpg", mimeType: "image/jpeg", buffer: Buffer.from([255, 216, 255, 217]),
+    });
+    assert.equal(await confirm.isDisabled(), true);
+    await review.locator("input").setInputFiles({
+      name: "replacement.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7\nchosen"),
+    });
+    await review.getByText("Выбран файл: replacement.pdf").waitFor();
+    assert.equal(await confirm.isEnabled(), true);
+    assert.equal(db.uploadByKey.size, 0);
+
+    if (process.env.TOPSBOT_RETRY_CAPTURE) {
+      await mkdir(screenshots, { recursive: true });
+      for (const theme of ["light", "dark"]) {
+        await page.evaluate((theme) => {
+          window.Telegram.WebApp.colorScheme = theme;
+          for (const callback of window.Telegram.WebApp.__callbacks.themeChanged || []) callback();
+        }, theme);
+        for (const width of [320, 390, 768, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await review.evaluate((node) => node.scrollWidth <= node.clientWidth), true, `${theme}/${width}`);
+          await page.screenshot({ path: resolve(screenshots, `retry-confirm-${theme}-${width}.png`) });
+        }
+      }
+    }
+    await confirm.click();
+    await page.locator('[data-inbox-message="300"]').waitFor();
+    assert.equal(db.uploadByKey.size, 1);
+    const upload = [...db.uploadByKey.values()][0];
+    assert.deepEqual([upload.filename, upload.caption, upload.reply],
+      ["replacement.pdf", "Исходная подпись", null]);
+    assert.ok(upload.raw.includes("%PDF-1.7\nchosen"));
+    assert.equal(await composer.inputValue(), "Новый черновик");
+  });
+});
+
+test("404 for an old quote never retries as ordinary text until confirmed", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(210), direction: "outgoing", text: "Ответ со старой цитатой",
+      telegram_message_id: null, delivery_status: "failed", reply_to_message_id: 205,
+    });
+    const { page } = await createPage();
+    const attempts = [];
+    await page.route("**/api/admin/conversations/11/messages", (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      const request = route.request();
+      const payload = request.postDataJSON();
+      attempts.push({ payload, key: request.headers()["idempotency-key"] });
+      if (payload.reply_to_message_id != null)
+        return route.fulfill({ status: 404, json: { detail: "reply message not found in conversation" } });
+      return route.fallback();
+    });
+    await page.locator("#inbox-open").click();
+    await page.locator("#inbox-conversations").getByText("Анна Петрова").click();
+    await page.locator('[data-inbox-retry="210"]').click();
+    await page.locator("#inbox-retry-status").getByText(/цитата недоступна/).waitFor();
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(attempts[0].payload, { text: "Ответ со старой цитатой", reply_to_message_id: 205 });
+    await page.locator(`[data-inbox-retry="pending-${attempts[0].key}"]`).click();
+    const review = page.getByRole("dialog", { name: "Повторная отправка" });
+    await review.getByRole("button", { name: "Отмена" }).click();
+    assert.equal(attempts.length, 1);
+    await page.locator(`[data-inbox-retry="pending-${attempts[0].key}"]`).click();
+    await review.getByRole("button", { name: "Отправить без цитаты" }).click();
+    await page.locator('[data-inbox-message="300"]').waitFor();
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[1].payload, { text: "Ответ со старой цитатой" });
+    assert.notEqual(attempts[1].key, attempts[0].key);
   });
 });
