@@ -172,6 +172,13 @@ function bindEvents() {
       SEARCH_DEBOUNCE_MS,
     );
   });
+  if (telegramWebApp()?.platform === "ios") {
+    const groupFilter = document.getElementById("users-group-filter");
+    // The iOS picker can close while leaving the select focused, even without a change.
+    groupFilter.addEventListener("pointerdown", (event) => {
+      if (event.pointerType === "touch" && document.activeElement === groupFilter) groupFilter.blur();
+    }, { passive: true });
+  }
   document.addEventListener("change", (event) => {
     if (event.target.id !== "users-group-filter") return;
     state.usersStudyGroupId = event.target.value;
