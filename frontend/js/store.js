@@ -28,6 +28,7 @@ export const state = {
   selectionGenerationByPayout: new Map(),
   payoutSelectionRevision: 0,
   pendingPayoutPreview: null,
+  pendingPayoutSends: new Map(),
   selectedPayoutId: null,
   selectedPayoutDetail: null,
   composer: {
@@ -104,6 +105,7 @@ export function refreshTelegramAuthState() {
   if (state.initData !== initData) {
     state.lastCopiedRecipientSnapshot = null;
     state.recipientSnapshotChecks.clear();
+    state.pendingPayoutSends.clear();
     state.unconfirmedPaymentMarks.clear();
   }
   state.initData = initData;
@@ -133,6 +135,10 @@ export function payoutSendRecipientCount(mode) {
     else ids.delete(id);
   }
   return ids.size;
+}
+
+export function pendingPayoutSend() {
+  return state.pendingPayoutSends.get(Number(state.selectedPayoutId));
 }
 
 export function canSendPayout() {

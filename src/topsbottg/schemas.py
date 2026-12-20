@@ -95,6 +95,12 @@ class PayoutSendSelectedIn(PayoutSendPreviewIn):
     confirmed_user_ids: list[PayoutUserId] | None = None
 
 
+class PayoutSendReceiptOut(BaseModel):
+    payout_id: int
+    status: Literal["queued"] = "queued"
+    recipient_count: int
+
+
 class PayoutSendPreviewRecipientOut(BaseModel):
     user_id: int
     full_name: str | None

@@ -79,6 +79,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
     const errors = [];
     const unexpected = [];
     const sent = [];
+    const initialReceipts = new Map();
     const paid = [];
     let nextSend;
     let nextDetail;
@@ -149,7 +150,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
         nextDetail = undefined;
         return override ? override(route, fixture) : json(fixture);
       }
-      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected"].includes(match[2])) {
+      if (initial && fixture && method === "POST" && ["/send-preview", "/send-selected-v2", "/send-selected"].includes(match[2])) {
         const { user_ids: ids, confirmed_user_ids: confirmed } = route.request().postDataJSON();
         const buildPreview = () => {
           const saved = new Set(fixture.recipients.map((row) => row.user_id));
@@ -169,10 +170,14 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
           return json(preview);
         }
         sent.push({ id, ids, confirmed });
+        const key = route.request().headers()["idempotency-key"];
+        const receiptKey = `${id}:${key}`;
+        if (initialReceipts.has(receiptKey)) return json(initialReceipts.get(receiptKey));
+        let dropResponse = false;
         if (nextInitialSend) {
           const override = nextInitialSend;
           nextInitialSend = undefined;
-          await override(fixture);
+          dropResponse = (await override(fixture)) === "drop-response";
         }
         const preview = buildPreview();
         const resolved = preview.recipients.map((row) => row.user_id);
@@ -181,7 +186,11 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
         }
         fixture.recipients = resolved.map((uid) => recipient(uid, "pending"));
         fixture.payout = payout(id, "sending");
-        return json(fixture);
+        if (match[2] === "/send-selected") return json(fixture);
+        assert.ok(key);
+        const receipt = { payout_id: id, status: "queued", recipient_count: resolved.length };
+        initialReceipts.set(receiptKey, receipt);
+        return dropResponse ? route.abort("connectionreset") : json(receipt);
       }
       if (fixture && method === "POST" && match[2] === "/send-additional") {
         const { user_ids: ids } = route.request().postDataJSON();
@@ -852,6 +861,10 @@ for (const theme of ["light", "dark"]) {
       }
       if (baseline) return;
       assert.deepEqual(sent, []);
+      const keys = [];
+      page.on("request", (request) => {
+        if (request.url().endsWith("/send-selected-v2")) keys.push(request.headers()["idempotency-key"]);
+      });
       initialSendOverride((fixture) => fixture.recipients.push(recipient(3, "pending")));
       await confirm(page).click();
       await page.getByText("Состав изменился. Проверьте обновлённый список.").waitFor();
@@ -864,6 +877,8 @@ for (const theme of ["light", "dark"]) {
         { id: 74, ids: [2], confirmed: [1, 2] },
         { id: 74, ids: [2], confirmed: [1, 2, 3] },
       ]);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[0], keys[1]);
     }, { initial: true, layout: true });
   });
 }
@@ -939,7 +954,7 @@ for (const stage of ["preview", "send"]) {
       if (stage === "send") await confirm(page).click();
       await waiting.entered;
       const response = page.waitForResponse((response) =>
-        response.url().endsWith(`/74/${stage === "preview" ? "send-preview" : "send-selected"}`)
+        response.url().endsWith(`/74/${stage === "preview" ? "send-preview" : "send-selected-v2"}`)
       );
       try {
         if (stage === "send") {
@@ -1202,9 +1217,361 @@ test("SSE reconnect retries a temporary token failure without clearing the payou
   });
 });
 
+for (const theme of ["light", "dark"]) {
+  test(`initial payout replays after a dropped HTTP response and a worker refresh (${theme})`, async () => {
+    await withApp(theme, async ({ page, choose, sent, initialSendOverride, fixtures, emit, detailOverride }) => {
+      await choose(74);
+      await checkbox(page, 2).check();
+      const writes = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && /\/74\/send-(?:selected(?:-v2)?|additional)$/.test(request.url())) {
+          writes.push({
+            action: new URL(request.url()).pathname.split("/").at(-1),
+            key: request.headers()["idempotency-key"],
+            body: request.postData(),
+          });
+        }
+      });
+      await sendButton(page).click();
+      const reconciled = barrier();
+      detailOverride(async (route, snapshot) => {
+        await reconciled.hold();
+        return route.fulfill({ json: snapshot });
+      });
+      initialSendOverride(() => "drop-response");
+      await confirm(page).click();
+      await reconciled.entered;
+      try {
+        const action = sendButton(page);
+        assert.equal(await action.getAttribute("aria-disabled"), "true");
+        assert.equal(await action.textContent(), "Проверяем…");
+        await action.focus();
+        await page.keyboard.press("Enter");
+        assert.equal(writes.length, 1);
+      } finally {
+        reconciled.release();
+      }
+      await page.getByText(/Сервер не подтвердил запуск рассылки для выплаты #74/).waitFor();
+
+      const fixture = fixtures.get(74);
+      fixture.payout = {
+        ...payout(74, "sent"),
+        workflow_state: "awaiting_confirmation",
+        recipient_count: fixture.recipients.length,
+      };
+      fixture.recipients.forEach((row) => { row.status = "sent"; });
+      await emit(74);
+      await page.waitForFunction(async () =>
+        (await import("/miniapp/js/store.js")).state.selectedPayoutDetail?.payout?.status === "sent");
+      await choose(73);
+      const note = page.locator("#send-retry-note");
+      await note.waitFor({ state: "hidden" });
+      await choose(74);
+      await page.locator("#toast").waitFor({ state: "hidden" });
+      const retry = sendButton(page);
+      await retry.waitFor();
+      assert.equal(await retry.textContent(), "Повторить запрос");
+      assert.equal(await page.locator('[data-action="clear-selection"]').isHidden(), true);
+      assert.equal(await retry.getAttribute("aria-describedby"), "selected-count send-retry-note");
+      assert.match(await note.innerText(), /Результат первой рассылки неизвестен.*тем же подтверждённым составом/);
+      const evidence = process.env.BROWSER_EVIDENCE_DIR;
+      if (evidence) await mkdir(evidence, { recursive: true });
+
+      await retry.focus();
+      for (const width of [320, 390, 768, 1280]) {
+        await page.setViewportSize({ width, height: 740 });
+        assert.ok(await page.locator("#selection-bar").evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth &&
+            element.scrollWidth <= element.clientWidth;
+        }));
+        if (evidence) await page.screenshot({ path: resolve(evidence, `100-retry-${theme}-${width}.png`) });
+      }
+
+      const failed = barrier();
+      const dropResponse = async (route) => {
+        await failed.hold();
+        await route.abort("connectionreset");
+      };
+      await page.route("**/74/send-selected-v2", dropResponse, { times: 1 });
+      await retry.press("Enter");
+      await failed.entered;
+      try {
+        assert.equal(await retry.getAttribute("aria-disabled"), "true");
+        assert.equal(await retry.getAttribute("aria-busy"), "true");
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+        await page.keyboard.press("Enter");
+        assert.equal(writes.length, 2);
+      } finally {
+        failed.release();
+      }
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+
+      // An older API does not handle this route. Keep the pending request for the next retry.
+      const unavailable = barrier();
+      const oldApi = async (route) => {
+        await unavailable.hold();
+        await route.fulfill({ status: 404, json: { detail: "Not Found" } });
+      };
+      await page.route("**/74/send-selected-v2", oldApi, { times: 1 });
+      await retry.press("Enter");
+      await unavailable.entered;
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      unavailable.release();
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      assert.match(await note.innerText(), /тем же составом.*Проверьте историю выплат или обновите приложение/);
+      assert.match(await page.locator("#toast").innerText(), /Проверьте историю выплат или обновите приложение/);
+      assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      await page.setViewportSize({ width: 320, height: 740 });
+      if (evidence) await page.screenshot({ path: resolve(evidence, `100-retry-404-${theme}-320.png`) });
+
+      const moved = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await moved.hold();
+        await route.abort("connectionreset");
+      }, { times: 1 });
+      await retry.press("Enter");
+      await moved.entered;
+      const search = page.getByLabel("Поиск по ФИО", { exact: true });
+      try {
+        await search.focus();
+      } finally {
+        moved.release();
+      }
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+
+      const switched = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await switched.hold();
+        await route.abort("connectionreset");
+      }, { times: 1 });
+      await retry.press("Enter");
+      await switched.entered;
+      try {
+        await choose(73);
+        await search.focus();
+      } finally {
+        switched.release();
+      }
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+      assert.equal(await note.isHidden(), true);
+      assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+      await choose(74);
+      const refreshed = barrier();
+      const context = page.locator("#selection-payout-context");
+      detailOverride(async (route, snapshot) => {
+        await refreshed.hold();
+        return route.fulfill({ json: snapshot });
+      });
+      await retry.press("Enter");
+      await refreshed.entered;
+      try {
+        await page.getByText("Рассылка для выплаты #74 запущена.").waitFor();
+        await retry.waitFor({ state: "hidden" });
+        assert.equal(await context.evaluate((node) => document.activeElement === node), true);
+        if (evidence) {
+          await page.screenshot({ path: resolve(evidence, `100-retry-success-${theme}-320.png`) });
+        }
+      } finally {
+        refreshed.release();
+      }
+      await checkbox(page, 3).waitFor();
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.recipients);
+      assert.equal(await context.evaluate((node) => document.activeElement === node), true);
+      assert.equal(writes.length, 6);
+      assert.equal(writes[0].action, "send-selected-v2");
+      assert.ok(writes[0].key);
+      assert.ok(writes.every((write) => write.action === writes[0].action &&
+        write.key === writes[0].key && write.body === writes[0].body));
+      assert.equal(fixture.recipients.length, 2);
+      assert.equal(sent.filter((item) => item.confirmed).length, 2);
+
+      await checkbox(page, 3).check();
+      await page.getByRole("button", { name: "Дорассылать", exact: true }).click();
+      await confirm(page).click();
+      await page.waitForFunction(() => document.getElementById("toast")?.textContent.includes("Добавлен 1 получатель"));
+      assert.deepEqual(writes.at(-1), {
+        action: "send-additional", key: undefined, body: JSON.stringify({ user_ids: [3] }),
+      });
+      assert.equal(fixture.recipients.length, 3);
+    }, { initial: true, layout: true });
+  });
+}
+
+for (const { status, detail, moveFocus, switchPayout } of [
+  { status: 400, detail: "payout can only be sent from draft" },
+  { status: 409, detail: "payout_send_key_conflict" },
+  { status: 409, detail: "payout_send_key_conflict", moveFocus: true },
+  { status: 401, detail: "initData expired" },
+  { status: 401, detail: "initData expired", moveFocus: true },
+  { status: 403, detail: "admin only" },
+  { status: 403, detail: "admin only", moveFocus: true },
+  { status: 403, detail: "admin only", switchPayout: true },
+]) {
+  const scenario = switchPayout ? " after changing payout" : moveFocus ? " with focus moved to search" : "";
+  test(`initial payout retry focus after HTTP ${status}${scenario}`, async () => {
+    await withApp("light", async ({ page, choose, fixtures, emit, initialSendOverride }) => {
+      await choose(74);
+      await checkbox(page, 2).check();
+      await sendButton(page).press("Enter");
+      await confirm(page).waitFor();
+      initialSendOverride(() => "drop-response");
+      await confirm(page).press("Enter");
+      await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+
+      const fixture = fixtures.get(74);
+      fixture.payout = { ...payout(74, "sent"), workflow_state: "awaiting_confirmation", recipient_count: 2 };
+      for (const recipient of fixture.recipients) recipient.status = "sent";
+      await emit(74);
+      const context = page.locator("#selection-payout-context");
+      await context.getByText(/Ожидает подтверждения/).waitFor();
+
+      const finish = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await finish.hold();
+        await route.fulfill({ status, json: { detail } });
+      }, { times: 1 });
+      await sendButton(page).press("Enter");
+      await finish.entered;
+      const search = page.locator("#users-search");
+      const historyTab = page.locator('[data-mobile-view="payouts"]');
+      const selectionTab = page.locator('[data-mobile-view="users"]');
+      try {
+        if (switchPayout) {
+          await choose(73);
+          await historyTab.focus();
+        } else if (moveFocus) {
+          await search.fill("Синтетическое Имя");
+        } else {
+          assert.equal(await sendButton(page).evaluate((node) => document.activeElement === node), true);
+        }
+      } finally {
+        finish.release();
+      }
+      await sendButton(page).waitFor({ state: "hidden" });
+      const accessDenied = status === 401 || status === 403;
+      if (accessDenied) {
+        const cause = status === 401 ? /Требуется вход через Telegram/ : /Недостаточно прав администратора/;
+        await page.locator("#toast").getByText(cause).waitFor();
+        await context.waitFor({ state: "hidden" });
+        assert.equal(await page.locator("#send-retry-note").isHidden(), true);
+        assert.equal(await page.evaluate(async () => {
+          const { state } = await import("/miniapp/js/store.js");
+          return !state.initData && !state.selectedPayoutId && !state.pendingPayoutSends.size &&
+            !state.recipients.length && !state.payouts.length && state.usersSearch === "";
+        }), true);
+        assert.equal(await search.inputValue(), "");
+      } else {
+        const cause = detail === "payout_send_key_conflict" ? /другого состава/ : /Не удалось запустить рассылку/;
+        await page.locator("#toast").getByText(cause).waitFor();
+      }
+      const destination = switchPayout ? historyTab : moveFocus ? search : accessDenied ? selectionTab : context;
+      assert.equal(await destination.evaluate((node) => document.activeElement === node), true);
+      if (moveFocus && !accessDenied) assert.equal(await search.inputValue(), "Синтетическое Имя");
+      if (process.env.BROWSER_EVIDENCE_DIR && accessDenied && !scenario) {
+        await mkdir(process.env.BROWSER_EVIDENCE_DIR, { recursive: true });
+        await page.screenshot({ path: resolve(process.env.BROWSER_EVIDENCE_DIR, `100-retry-auth-${status}-320.png`) });
+      }
+    }, { initial: true, layout: true });
+  });
+}
+
+
+test("a new confirmation from a retry conflict respects focus moved to search", async () => {
+  await withApp("light", async ({ page, choose, initialSendOverride }) => {
+    await choose(74);
+    await checkbox(page, 2).check();
+    await sendButton(page).click();
+    initialSendOverride(() => "drop-response");
+    await confirm(page).click();
+    const retry = page.getByRole("button", { name: "Повторить запрос", exact: true });
+    await retry.waitFor();
+
+    const finish = barrier();
+    const recipients = [1, 2, 3].map((id) => ({
+      user_id: id, full_name: user(id).full_name, registered: true, saved: id !== 2,
+    }));
+    await page.route("**/74/send-selected-v2", async (route) => {
+      await finish.hold();
+      await route.fulfill({ status: 409, json: {
+        detail: { code: "payout_recipient_set_changed", preview: { recipients, recipient_count: recipients.length } },
+      } });
+    }, { times: 1 });
+    await retry.press("Enter");
+    await finish.entered;
+    const search = page.locator("#users-search");
+    try {
+      await search.focus();
+    } finally {
+      finish.release();
+    }
+    await page.getByText("Нужно заново сверить состав рассылки. Подтвердите получателей.").waitFor();
+    assert.equal(await page.locator("#confirm-dialog").isHidden(), true);
+    assert.equal(await search.evaluate((node) => document.activeElement === node), true);
+  }, { initial: true, layout: true });
+});
+
+for (const { status, json } of [
+  { status: 200, json: { payout_id: 74, status: "queued", recipient_count: 2 } },
+  { status: 401, json: { detail: "initData expired" } },
+  { status: 403, json: { detail: "admin only" } },
+  { status: 409, json: { detail: "payout_send_key_conflict" } },
+]) {
+  test(`retry HTTP ${status} with focus on another payout's pending retry`, async () => {
+    await withApp("light", async ({ page, choose, initialSendOverride }) => {
+      for (const id of [73, 74]) {
+        await choose(id);
+        await checkbox(page, 2).check();
+        await sendButton(page).press("Enter");
+        await confirm(page).waitFor();
+        initialSendOverride(() => "drop-response");
+        await confirm(page).press("Enter");
+        await page.getByRole("button", { name: "Повторить запрос", exact: true }).waitFor();
+      }
+
+      const finish = barrier();
+      await page.route("**/74/send-selected-v2", async (route) => {
+        await finish.hold();
+        await route.fulfill({ status, json });
+      }, { times: 1 });
+      await sendButton(page).press("Enter");
+      await finish.entered;
+      const retry = sendButton(page);
+      try {
+        await choose(73);
+        await retry.focus();
+        assert.equal(await retry.getAttribute("aria-disabled"), "true");
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+      } finally {
+        finish.release();
+      }
+
+      await page.waitForFunction(async () => !(await import("/miniapp/js/store.js")).state.loading.sendPayout);
+      if (status === 401 || status === 403) {
+        const cause = status === 401 ? /Требуется вход через Telegram/ : /Недостаточно прав администратора/;
+        await page.locator("#toast").getByText(cause).waitFor();
+        await retry.waitFor({ state: "hidden" });
+        const selectionTab = page.locator('[data-mobile-view="users"]');
+        assert.equal(await selectionTab.evaluate((node) => document.activeElement === node), true);
+        assert.equal(await page.evaluate(async () =>
+          (await import("/miniapp/js/store.js")).state.pendingPayoutSends.size), 0);
+      } else {
+        assert.equal(await retry.getAttribute("aria-disabled"), null);
+        assert.equal(await retry.evaluate((node) => document.activeElement === node), true);
+        assert.equal(await page.evaluate(async () => {
+          const { state } = await import("/miniapp/js/store.js");
+          return state.selectedPayoutId === 73 && state.pendingPayoutSends.has(73) && !state.pendingPayoutSends.has(74);
+        }), true);
+      }
+    }, { initial: true, layout: true });
+  });
+}
+
 const oversizedNoticeDetail = "Итоговое уведомление превышает 4096 символов. Проблемных получателей — 3.";
 
-for (const [id, endpoint] of [[74, "send-selected"], [71, "send-additional"]]) {
+for (const [id, endpoint] of [[74, "send-selected-v2"], [71, "send-additional"]]) {
   test(`Payout length validation displays only the exact count for ${endpoint}`, async () => {
     await withApp("light", async ({ page, choose }) => {
       await choose(id);
@@ -1228,13 +1595,16 @@ for (const [id, endpoint] of [[74, "send-selected"], [71, "send-additional"]]) {
   });
 }
 
-test("The payout length detail is ignored on other routes and methods", async () => {
+test("The payout length detail is shown only on exact send requests", async () => {
   await withApp("light", async ({ page }) => {
-    for (const [path, method, status] of [
+    for (const [path, method, status, recognized] of [
+      ["/admin/payouts/74/send-selected", "POST", 400, true],
+      ["/admin/payouts/74/send-selected-v2", "POST", 400, true],
       ["/admin/payouts/74/send-preview", "POST", 400],
       ["/admin/payouts/74/send-selected", "GET", 400],
-      ["/admin/payouts/74/send-selected", "POST", 422],
-      ["/admin/payouts/74/send-selected?unexpected=1", "POST", 400],
+      ["/admin/payouts/74/send-selected-v2", "GET", 400],
+      ["/admin/payouts/74/send-selected-v2", "POST", 422],
+      ["/admin/payouts/74/send-selected-v2?unexpected=1", "POST", 400],
     ]) {
       await page.route(new RegExp("/api" + path.replace("?", "\\?") + "$"), (route) =>
         route.fulfill({ status, json: { detail: oversizedNoticeDetail } }), { times: 1 });
@@ -1246,7 +1616,10 @@ test("The payout length detail is ignored on other routes and methods", async ()
           return { message: error.message, status: error.status };
         }
       }, { path, method });
-      assert.deepEqual(outcome, { message: "Проверьте данные выплаты и выбранных получателей.", status });
+      assert.deepEqual(outcome, {
+        message: recognized ? oversizedNoticeDetail : "Проверьте данные выплаты и выбранных получателей.",
+        status,
+      });
     }
   });
 });
