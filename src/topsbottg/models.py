@@ -423,6 +423,19 @@ class Payout(Base, TimestampMixin):
     recipients: Mapped[list[PayoutRecipient]] = relationship(back_populates="payout")
 
 
+class PayoutSendReceipt(Base):
+    __tablename__ = "payout_send_receipts"
+    __table_args__ = (
+        CheckConstraint("recipient_count > 0", name="ck_payout_send_receipts_count"),
+    )
+
+    payout_id: Mapped[int] = mapped_column(ForeignKey("payouts.id", ondelete="CASCADE"), primary_key=True)
+    actor_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    key_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    recipient_count: Mapped[int] = mapped_column(nullable=False)
+
+
 class PayoutRecipient(Base, TimestampMixin):
     __tablename__ = "payout_recipients"
     __table_args__ = (UniqueConstraint("payout_id", "user_id"),)

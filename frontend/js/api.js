@@ -13,6 +13,7 @@ import {
   setLoading,
   setToast,
   syncComposerFields,
+  syncFilterInputs,
 } from "./store.js";
 import { renderApp } from "./render-app.js";
 import {
@@ -164,7 +165,7 @@ async function api(path, options = {}) {
       const { status } = response;
       const conversationList = method === "GET" && path.split("?")[0] === "/admin/conversations";
       const retryDelivery = method === "POST" && /^\/admin\/payouts\/\d+\/recipients\/\d+\/retry-delivery$/.test(path);
-      const sendEndpoint = /^\/admin\/payouts\/\d+\/(send-selected|send-additional)$/.exec(path);
+      const sendEndpoint = /^\/admin\/payouts\/\d+\/(send-selected(?:-v2)?|send-additional)$/.exec(path);
       const sendLengthCheck = status === 400 && method === "POST" && sendEndpoint?.[0] === path;
       const validationDetail = (status === 422 && (path === "/admin/payouts" || conversationList)) ||
         (status === 400 && retryDelivery) || sendLengthCheck;
@@ -458,6 +459,8 @@ export async function reconcileAdditionalPayout(id, initData) {
 }
 
 function clearAdminAccess(message) {
+  const active = document.activeElement;
+  const sendActionWasFocused = state.activeMobileView === "users" && active?.matches('[data-action="send-payout"]');
   state.initData = "";
   state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
@@ -469,9 +472,14 @@ function clearAdminAccess(message) {
   ++state.studyGroupsRequestId;
   state.users = [];
   state.usersHasMore = false;
+  clearTimeout(state.searchTimer);
+  state.searchTimer = null;
+  state.usersSearch = "";
+  syncFilterInputs();
   state.payouts = [];
   state.payoutsHasMore = false;
   state.payoutCreateIntent = null;
+  state.pendingPayoutSends.clear();
   state.payoutCreateCompleted = false;
   state.deferredPayoutNotices.clear();
   state.composer = { periodStart: "", periodEnd: "", messageBefore: "", messageAfter: "" };
@@ -487,6 +495,11 @@ function clearAdminAccess(message) {
   disableInboxAccess();
   setError(message);
   clearPayoutSelection();
+  // The selected payout no longer exists in the UI. Keep focus in its screen navigation.
+  if (sendActionWasFocused && active.closest(".hidden, [hidden]") &&
+      [active, document.body].includes(document.activeElement)) {
+    document.querySelector('[data-mobile-view="users"]').focus();
+  }
 }
 
 export async function deleteSelectedPayout(payoutId, expectedStatus) {
@@ -505,6 +518,7 @@ export async function deleteSelectedPayout(payoutId, expectedStatus) {
 }
 
 function removePayoutFromHistory(id) {
+  state.pendingPayoutSends.delete(id);
   state.deferredPayoutNotices.delete(id);
   state.payouts = state.payouts.filter((item) => Number(item.id) !== id);
   if (Number(state.selectedPayoutId) === id) clearPayoutSelection();
