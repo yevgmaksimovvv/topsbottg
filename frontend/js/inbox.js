@@ -1124,7 +1124,7 @@ function reconcileFocusedHistory() {
   void loadSummary();
 }
 
-async function openConversation(conversation) {
+async function openConversation(conversation, fromKeyboard = false) {
   rememberListPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
@@ -1166,11 +1166,12 @@ async function openConversation(conversation) {
   el("inbox-text").value = "";
   resizeComposer();
   renderHistory();
-  el("inbox-text").focus();
+  if (fromKeyboard) name.focus();
+  else el("inbox-text").focus();
   await loadMessages();
 }
 
-async function openForUser(userId, user) {
+async function openForUser(userId, user, fromKeyboard) {
   if (!inbox.client || inbox.openingUser) return;
   inbox.openingUser = true;
   const generation = ++inbox.openRequest;
@@ -1184,7 +1185,7 @@ async function openForUser(userId, user) {
     const existing = inbox.conversations.find((item) => Number(item.id) === Number(result.conversation_id));
     await openConversation(existing || { id: result.conversation_id,
       user: { id: userId, full_name: user?.full_name, study_group_name: user?.study_group?.code },
-      unread_count: 0 });
+      unread_count: 0 }, fromKeyboard);
   } catch (error) {
     if (!isAbort(error) && generation === inbox.openRequest && client === inbox.client &&
         !handleRequestError(error))
@@ -1416,7 +1417,10 @@ function sendMessage(textValue, replyTo = null) {
 
 function openInbox() {
   if (!inbox.client || isOpen()) return;
-  inbox.opener = document.activeElement;
+  const opener = document.activeElement;
+  // Escape can close the dialog before the browser delivers its close event.
+  cleanupClosedInbox({ restoreFocus: false });
+  inbox.opener = opener;
   dialog().showModal();
   const back = telegramWebApp()?.BackButton;
   inbox.backHandler = navigateBack;
@@ -1435,12 +1439,16 @@ function navigateBack() {
 function closeInbox() {
   if (isOpen()) {
     dialog().close();
-    cleanup();
+    cleanupClosedInbox();
   }
 }
 
-function cleanup() {
-  if (isOpen()) return;
+function cleanupClosedInbox({ restoreFocus = true } = {}) {
+  const { backHandler, opener } = inbox;
+  // A queued close event may run after the dialog has been reopened.
+  if (isOpen() || !backHandler) return;
+  inbox.backHandler = null;
+  inbox.opener = null;
   status("inbox-compose-status", "");
   leaveCampaignScreens();
   cancelListRequest();
@@ -1451,13 +1459,23 @@ function cleanup() {
   inbox.openingUser = false;
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
-  if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
-  inbox.backHandler = null;
+  back?.offClick?.(backHandler);
   back?.hide?.();
-  if (inbox.opener?.isConnected && !inbox.opener.closest(".hidden, [hidden]"))
-    inbox.opener.focus();
-  inbox.opener = null;
   clearMedia();
+  if (!restoreFocus) return;
+  const active = document.activeElement;
+  // Native close can restore focus before this handler runs. A later Tab takes precedence.
+  if (active && active !== document.body && active !== document.documentElement && !dialog()?.contains(active)) return;
+  if (opener?.isConnected && !opener.closest(".hidden, [hidden]")) opener.focus();
+}
+
+export function syncInboxViewport(updateViewport) {
+  const history = el("inbox-history");
+  const height = history?.clientHeight;
+  const wasAtBottom = height && history.scrollHeight - history.scrollTop - height <= 2;
+  updateViewport();
+  // Keep the last message visible when the keyboard shrinks the history.
+  if (wasAtBottom && history.clientHeight < height) history.scrollTop = history.scrollHeight;
 }
 
 export function configureInboxClient(client) {
@@ -1536,12 +1554,12 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-new-user]");
     if (!row) return;
     const user = inbox.newUsers.find((item) => Number(item.id) === Number(row.dataset.inboxNewUser));
-    if (user) void openForUser(user.id, user);
+    if (user) void openForUser(user.id, user, event.detail === 0);
   });
   dialog()?.addEventListener("cancel", (event) => {
     if (backFromCampaignReview()) event.preventDefault();
   });
-  dialog()?.addEventListener("close", cleanup);
+  dialog()?.addEventListener("close", () => cleanupClosedInbox());
   el("inbox-search")?.addEventListener("input", (event) => {
     inbox.query = event.target.value;
     resetList({ debounce: true });
@@ -1572,7 +1590,7 @@ export function bindInbox() {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;
     const item = inbox.conversations.find((conversation) => conversation.id === Number(row.dataset.inboxConversation));
-    if (item) void openConversation(item);
+    if (item) void openConversation(item, event.detail === 0);
   });
   el("inbox-history")?.addEventListener("click", (event) => {
     const reply = event.target.closest("[data-inbox-reply]");
