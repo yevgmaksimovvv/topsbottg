@@ -30,6 +30,7 @@ jobs:
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.browser == 'true' }}
       migrations: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.migrations == 'true' }}
       package: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.package == 'true' }}
+      docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.full == 'true' || steps.filter.outputs.unclassified == 'true' || steps.filter.outputs.docs == 'true' }}
       deployment_filter: ${{ steps.filter.outputs.deployment }}
       deployment: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.deployment == 'true' }}
     steps:
@@ -370,11 +371,25 @@ jobs:
           TOPSBOT_BLUEGREEN_TEST: "1"
         run: uv run --locked python -m pytest -qs tests/test_bluegreen_deploy.py
 
+  docs:
+    name: Validate documentation and skills
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check repository Markdown and skill metadata
+        run: node scripts/ci/check-docs.mjs
+
   checks:
     name: checks
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, lint, python, postgres, browser, migrations, package]
+    needs: [changes, lint, python, postgres, browser, migrations, package, docs]
     steps:
       - name: Check out verification script
         uses: actions/checkout@v4
@@ -397,6 +412,8 @@ jobs:
           RESULT_MIGRATIONS: ${{ needs.migrations.result }}
           RUN_PACKAGE: ${{ needs.changes.outputs.package }}
           RESULT_PACKAGE: ${{ needs.package.result }}
+          RUN_DOCS: ${{ needs.changes.outputs.docs }}
+          RESULT_DOCS: ${{ needs.docs.result }}
           EVENT_NAME: ${{ github.event_name }}
           DEPLOYMENT_FILTER: ${{ needs.changes.outputs.deployment_filter }}
           DEPLOYMENT_OUTPUT: ${{ needs.changes.outputs.deployment }}
