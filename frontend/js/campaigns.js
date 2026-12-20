@@ -149,6 +149,7 @@ function renderGroups() {
 function renderUsers() {
   const node = el("campaign-users");
   if (!node) return;
+  const focusedId = document.activeElement?.dataset.campaignUser;
   node.innerHTML = campaign.users.map((user) => {
     const id = Number(user.id);
     return '<label class="campaign-user"><input type="checkbox" data-campaign-user="' + id + '"' +
@@ -158,6 +159,10 @@ function renderUsers() {
   }).join("");
   if (!campaign.users.length && !campaign.userBusy)
     node.innerHTML = '<p class="campaign-empty">Пользователи не найдены.</p>';
+  if (focusedId) {
+    const checkbox = node.querySelector('[data-campaign-user="' + focusedId + '"]');
+    (checkbox || node).focus({ preventScroll: true });
+  }
   setHidden("campaign-more-users", !campaign.hasMore);
   el("campaign-more-users").disabled = campaign.userBusy;
   updateSubmit();
