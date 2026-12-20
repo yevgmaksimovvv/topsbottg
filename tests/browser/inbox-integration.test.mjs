@@ -148,6 +148,7 @@ async function withBackend(run) {
         BackButton: {
           onClick(handler) { backHandlers.add(handler); },
           offClick(handler) { backHandlers.delete(handler); },
+          get listenerCount() { return backHandlers.size; },
           show() {}, hide() {},
         },
       } };
@@ -3723,5 +3724,249 @@ test("leaving during the history check cannot send from the departed chat", asyn
       assert.equal(db.requests.filter((row) =>
         row.method === "POST" && row.path === "/api/admin/conversations/11/messages").length, 1);
     } finally { released.resolve(); }
+  });
+});
+
+test("Named inbox areas are reachable by keyboard and the last message stays visible as the viewport shrinks", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push(...Array.from({ length: 18 }, (_, index) => incoming(203 + index)));
+    db.users.push(...Array.from({ length: 10 }, (_, index) => ({
+      id: 20 + index, full_name: "Тестовый адресат " + (20 + index),
+    })));
+    const { page, errors } = await createPage();
+    const opener = page.getByRole("button", { name: "Сообщения", exact: true });
+    const row = page.locator('[data-inbox-conversation="11"]');
+    await opener.press("Enter");
+    await row.press("Enter");
+    const history = page.getByRole("region", { name: "Сообщения диалога" });
+    const last = history.locator('[data-inbox-message="220"]');
+    await last.waitFor();
+    assert.equal(await page.locator(":focus").getAttribute("id"), "inbox-conversation-name");
+    await page.keyboard.press("Tab");
+    assert.equal(await history.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await history.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      await history.press("End");
+      await page.waitForFunction(() => {
+        const node = document.querySelector("#inbox-history");
+        return node.scrollHeight - node.clientHeight - node.scrollTop <= 2;
+      });
+      await page.locator("#inbox-text").focus();
+      const setHeight = (height) => page.evaluate((height) => {
+        const webApp = window.Telegram.WebApp;
+        webApp.viewportHeight = height;
+        for (const callback of webApp.__callbacks.viewportChanged) callback();
+      }, height);
+      await setHeight(430);
+      await page.waitForFunction(() => {
+        const history = document.querySelector("#inbox-history").getBoundingClientRect();
+        const last = document.querySelector('[data-inbox-message="220"]').getBoundingClientRect();
+        const composer = document.querySelector("#inbox-composer").getBoundingClientRect();
+        return last.top >= history.top && last.bottom <= history.bottom + 1 &&
+          history.bottom <= composer.top && composer.bottom <= 431;
+      });
+      await setHeight(844);
+    }
+
+    const resizeWindow = async (height) => {
+      await page.setViewportSize({ width: 1280, height });
+      await page.waitForFunction((height) =>
+        document.documentElement.style.getPropertyValue("--app-viewport-height") === height + "px", height);
+    };
+    for (const height of [430, 844]) {
+      await resizeWindow(height);
+      assert.equal(await history.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 2), true);
+      const message = await last.boundingBox();
+      const bounds = await history.boundingBox();
+      assert.ok(message.y + message.height <= bounds.y + bounds.height + 1);
+    }
+    await page.locator("#inbox-text").focus();
+    const earlierTop = await history.evaluate((node) => {
+      node.scrollTop = 230;
+      return node.scrollTop;
+    });
+    assert.equal(earlierTop, 230);
+    for (const height of [430, 844]) {
+      await resizeWindow(height);
+      assert.equal(await history.evaluate((node) => node.scrollTop), earlierTop);
+    }
+
+    await page.keyboard.press("Escape");
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    await opener.press("Enter");
+    await page.locator("#inbox-campaign-new").press("Enter");
+    const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
+    await choices.getByRole("checkbox").first().waitFor();
+    await page.locator("#campaign-user-filter").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await choices.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await choices.evaluate((node) => getComputedStyle(node).outlineStyle), "solid");
+    const options = choices.getByRole("checkbox");
+    const optionCount = await options.count();
+    for (let index = 0; index < optionCount; index++) await page.keyboard.press("Tab");
+    const finalChoice = options.last();
+    assert.equal(await finalChoice.evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await finalChoice.isChecked(), true);
+    await page.keyboard.press("Escape");
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("A queued close preserves the reopened inbox campaign and releases its BackButton on Escape", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage();
+    const opener = page.locator("#inbox-open");
+    await opener.press("Enter");
+    await page.locator('[data-inbox-conversation="11"]').press("Enter");
+    await page.locator('[data-inbox-message="202"]').waitFor();
+
+    const reopened = await page.evaluate(() => new Promise((resolve) => {
+      const dialog = document.getElementById("inbox-dialog");
+      dialog.close();
+      document.getElementById("inbox-open").click();
+      document.getElementById("inbox-campaign-new").click();
+      dialog.addEventListener("close", () => resolve({
+        open: dialog.open,
+        active: document.activeElement?.id,
+        backListeners: window.Telegram.WebApp.BackButton.listenerCount,
+      }), { once: true });
+    }));
+
+    assert.deepEqual(reopened, { open: true, active: "inbox-title", backListeners: 1 });
+    const choices = page.getByRole("group", { name: "Найденные пользователи", exact: true });
+    const first = choices.getByRole("checkbox").first();
+    await first.waitFor();
+    await first.press("Space");
+    assert.equal(await first.isChecked(), true);
+
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.Telegram.WebApp.BackButton.listenerCount === 0);
+    assert.equal(await page.locator("#inbox-dialog").isVisible(), false);
+    assert.equal(await opener.evaluate((node) => node === document.activeElement), true);
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("A queued inbox close preserves external focus and restores the opener when focus is lost", async () => {
+  await withBackend(async ({ createPage }) => {
+    const { page, errors } = await createPage();
+    const opener = page.locator("#inbox-open");
+    const row = page.locator('[data-inbox-conversation="11"]');
+    for (const moveFocus of [true, false]) {
+      await opener.press("Enter");
+      await row.press("Enter");
+      await page.locator('[data-inbox-message="202"]').waitFor();
+
+      const closed = await page.evaluate((moveFocus) => new Promise((resolve) => {
+        const dialog = document.getElementById("inbox-dialog");
+        const opener = document.getElementById("inbox-open");
+        const next = document.querySelector('[data-mobile-view="users"]');
+        dialog.close();
+        if (moveFocus) next.focus();
+        else document.activeElement.blur();
+        const focusBeforeCloseEvent = document.activeElement;
+        dialog.addEventListener("close", () => resolve({
+          focusMoved: focusBeforeCloseEvent === (moveFocus ? next : document.body),
+          focusPreserved: document.activeElement === (moveFocus ? next : opener),
+          open: dialog.open,
+          backListeners: window.Telegram.WebApp.BackButton.listenerCount,
+        }), { once: true });
+      }), moveFocus);
+
+      assert.deepEqual(closed, { focusMoved: true, focusPreserved: true, open: false, backListeners: 0 });
+    }
+    assert.deepEqual(errors, []);
+  });
+});
+
+test("Telegram themeChanged keeps attachment text and action fills readable for custom colors", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    db.messages.push({
+      ...incoming(203),
+      kind: "document",
+      attachment: {
+        kind: "document", filename: "пример.txt", size: 12, mime_type: "text/plain", available: true,
+      },
+    });
+    const { page } = await createPage();
+    await page.locator("#inbox-open").click();
+    await page.locator('[data-inbox-conversation="11"]').click();
+    await page.getByRole("button", { name: /пример\.txt/ }).waitFor();
+
+    const cases = [
+      { dark: false, bg: "#fff1ea", surface: "#ffece3", field: "#ffeedf", accent: "#ead3ca" },
+      { dark: true, bg: "#292033", surface: "#342840", field: "#30253c", accent: "#613967" },
+      { dark: false, bg: "#fff1ea", surface: "#100f1a", field: "#ffeedf", accent: "#ead3ca" },
+    ];
+    for (const { dark, bg, surface, field, accent } of cases) {
+      const pairs = await page.evaluate(({ dark, bg, surface, field, accent }) => {
+        const app = window.Telegram.WebApp;
+        app.colorScheme = dark ? "dark" : "light";
+        app.themeParams = {
+          bg_color: bg, secondary_bg_color: surface, section_bg_color: field,
+          text_color: field, hint_color: bg, button_color: accent, button_text_color: accent,
+        };
+        for (const callback of app.__callbacks.themeChanged) callback();
+        return ["[data-inbox-download]", ".inbox-message-body", "#inbox-send"].map((selector) => {
+          const element = document.querySelector(selector);
+          const fill = element.closest(selector === ".inbox-message-body" ? ".inbox-message" : selector);
+          return [getComputedStyle(element).color, getComputedStyle(fill).backgroundColor];
+        });
+      }, { dark, bg, surface, field, accent });
+      const luminance = (css) => css.match(/\d+/g).reduce((sum, channel, index) => {
+        const value = Number(channel) / 255;
+        const linear = value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        return sum + linear * [0.2126, 0.7152, 0.0722][index];
+      }, 0);
+      for (const [ink, fill] of pairs) {
+        const levels = [luminance(ink), luminance(fill)].sort((a, b) => a - b);
+        assert.ok((levels[1] + 0.05) / (levels[0] + 0.05) >= 4.5, ink + " over " + fill);
+      }
+      const selectedAccent = accent.slice(1).match(/../g).map((hex) => parseInt(hex, 16));
+      assert.equal(pairs[2][1], "rgb(" + selectedAccent.join(", ") + ")");
+    }
+  });
+});
+
+test("Photo close has its own two-color keyboard focus indicator", async () => {
+  await withBackend(async ({ db, createPage }) => {
+    const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL1swAAAABJRU5ErkJggg==", "base64");
+    db.messages.push({
+      ...incoming(203), kind: "photo", text: null,
+      attachment: { kind: "photo", size: image.length, mime_type: "image/png", available: true, width: 1, height: 1 },
+    });
+    db.media.set(203, { type: "image/png", content: image });
+    const { page } = await createPage(123, 390);
+    await page.evaluate(() => {
+      const app = window.Telegram.WebApp;
+      app.themeParams = { button_color: "#16191d" };
+      for (const callback of app.__callbacks.themeChanged) callback();
+    });
+
+    await page.locator("#inbox-open").press("Enter");
+    await page.locator('[data-inbox-conversation="11"]').press("Enter");
+    const photo = page.locator('[data-inbox-view-photo="203"]');
+    await photo.locator('img[src^="blob:"]').waitFor();
+    await photo.press("Enter");
+    const close = page.getByRole("button", { name: "Закрыть просмотр" });
+    await close.waitFor();
+    assert.equal(await close.evaluate((node) => node === document.activeElement), true);
+    const indicator = await close.evaluate((node) => {
+      const style = getComputedStyle(node);
+      return [node.matches(":focus-visible"), style.outline, style.boxShadow];
+    });
+    assert.deepEqual(indicator, [true, "rgb(255, 255, 255) solid 2px", "rgb(0, 0, 0) 0px 0px 0px 4px"]);
+    const bounds = await close.boundingBox();
+    const modal = await page.locator("#inbox-photo-viewer").boundingBox();
+    assert.ok(bounds.y + bounds.height + 4 <= modal.y + modal.height, "The ring must fit even around a 1px photo");
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: resolve(screenshots, "inbox-photo-close-focus-390.png") });
+    await page.keyboard.press("Enter");
+    assert.equal(await close.isVisible(), false);
+    assert.equal(await photo.evaluate((node) => node === document.activeElement), true);
   });
 });

@@ -54,6 +54,7 @@ ADMIN_ROUTES = [
     ("POST", "/api/admin/payouts/10/send-preview", {"user_ids": [1]}),
     ("POST", "/api/admin/payouts/10/send-selected", {"user_ids": [1], "confirmed_user_ids": [1]}),
     ("POST", "/api/admin/payouts/10/send-selected", {"user_ids": [10]}),
+    ("POST", "/api/admin/payouts/10/send-selected-v2", {"user_ids": [1], "confirmed_user_ids": [1]}),
     ("POST", "/api/admin/payouts/10/send-additional", {"user_ids": [10]}),
     ("POST", "/api/admin/payouts/10/close", None),
     ("POST", "/api/admin/payouts/10/cancel", None),
