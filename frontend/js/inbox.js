@@ -98,9 +98,6 @@ const statusText = {
   failed: "Ошибка отправки",
   unconfirmed: "Результат неизвестен",
 };
-// A fixed window batches a live burst without waiting for the stream to go quiet.
-const LIST_REFRESH_MS = 100;
-const CONVERSATION_PAGE_SIZE = 50;
 const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ITEMS = 8;
 function touchMedia(id) {
@@ -199,7 +196,7 @@ function handleRequestError(error) {
 function cancelRequests() {
   clearMedia();
   readProgress.reset();
-  for (const prop of ["listController", "summaryController", "historyController", "openController", "newController"]) {
+  for (const prop of ["summaryController", "historyController", "openController", "newController"]) {
     inbox[prop]?.abort();
     inbox[prop] = null;
   }
