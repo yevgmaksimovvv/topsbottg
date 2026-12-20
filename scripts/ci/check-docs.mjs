@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const markdownFile = /\.md$/iu;
 const skillFile = /^\.agents\/skills\/.+\/SKILL\.md$/u;
 const codeSpan = /(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)/gu;
-const inlineLink = /(?<!\\)\[[^\[\]]*\]\(\s*(?:<([^<>\n]*)>|((?:\\.|\([^()\s]*\)|[^()\s\\])*))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/gu;
+const linkDestination = /\(\s*(?:<([^<>\n]*)>|((?:\\.|\([^()\s]*\)|[^()\s\\])*))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/uy;
 const codePlaceholder = "\0";
 const linkDefinition = /^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^<>\n]*)>|(\S+))/u;
 
@@ -41,13 +41,16 @@ function parseSkill(lines, file, report) {
 
 // Only the project's scalar forms are needed here. Optional YAML fields are left alone.
 function skillValue(raw, followingLines) {
-  if (/^[>|][+-]?(?:\s+#.*)?$/u.test(raw.trim())) {
+  const block = /^([>|])(?:([1-9])[+-]?|[+-]([1-9])?)?(?:\s+#.*)?$/u.exec(raw.trim());
+  if (block) {
+    const indent = Number(block[2] ?? block[3] ?? 1);
     const value = [];
     for (const line of followingLines) {
       if (/^\S/u.test(line)) break;
+      if (line.trim() && !line.startsWith(" ".repeat(indent))) return "";
       value.push(line.trim());
     }
-    return value.join(raw.startsWith(">") ? " " : "\n").trim();
+    return value.join(block[1] === ">" ? " " : "\n").trim();
   }
   const doubleQuoted = /^("(?:\\.|[^"\\])*")(?:\s+#.*)?\s*$/u.exec(raw);
   if (doubleQuoted) {
@@ -65,13 +68,38 @@ function skillValue(raw, followingLines) {
     : plain;
 }
 
+function* inlineLinks(line) {
+  const brackets = [];
+  for (let index = 0; index < line.length; index++) {
+    if (line[index] === "\\") {
+      index++;
+    } else if (line[index] === "[") {
+      brackets.push(index);
+    } else if (line[index] === "]" && brackets.length) {
+      const start = brackets.pop();
+      linkDestination.lastIndex = index + 1;
+      const match = linkDestination.exec(line);
+      if (match) {
+        const end = linkDestination.lastIndex;
+        yield { start, labelEnd: index, end, target: match[1] ?? match[2] };
+        index = end - 1;
+      }
+    }
+  }
+}
+
 function headingSlug(heading) {
   const code = [];
-  return heading.replace(inlineLink, (link) => link.slice(1, link.indexOf("]")))
-    .replace(codeSpan, (span, delimiter, value) => {
-      code.push(value);
-      return codePlaceholder;
-    })
+  const text = heading.replace(codeSpan, (span, delimiter, value) => {
+    code.push(value);
+    return codePlaceholder;
+  });
+  const letters = text.split("");
+  for (const { start, labelEnd, end } of inlineLinks(text)) {
+    letters[start] = "";
+    letters.fill("", labelEnd, end);
+  }
+  return letters.join("")
     .replace(/<[^<>]+>|&(?:amp|lt|gt|quot|apos);/gu, "")
     .replace(/(?<![\p{L}\p{N}])(_{1,3})(\S(?:.*?\S)?)\1(?![\p{L}\p{N}])/gu, "$2")
     .replaceAll(codePlaceholder, () => code.shift())
@@ -96,15 +124,28 @@ function readMarkdown(text, file, report) {
   }
 
   for (let index = firstLine; index < lines.length; index++) {
-    const raw = lines[index].replace(/^(?: {0,3}> ?)+/u, "");
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(raw);
+    const quote = /^(?: {0,3}> ?)+/u.exec(lines[index])?.[0] ?? "";
+    const quoteMarkers = quote.match(/ {0,3}> ?/gu) ?? [];
+    const quoteDepth = quoteMarkers.length;
+    const raw = lines[index].slice(quote.length);
     if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length &&
-          marker[2].trim() === "") fence = undefined;
-      continue;
+      const containerPrefix = quoteMarkers.slice(0, fence.quoteDepth).join("");
+      const content = lines[index].slice(containerPrefix.length);
+      const indent = /^ */u.exec(content)[0].length;
+      if (quoteDepth >= fence.quoteDepth && (indent >= fence.listIndent || !content.trim())) {
+        const close = /^ {0,3}(`+|~+)[ \t]*$/u.exec(content.slice(fence.listIndent));
+        if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) {
+          fence = undefined;
+        }
+        continue;
+      }
+      // A fenced block cannot outlive its enclosing quote or list item.
+      fence = undefined;
     }
+    const listIndent = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)]) {1,4})+/u.exec(raw)?.[0].length ?? 0;
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(raw.slice(listIndent));
     if (!inComment && marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-      fence = marker[1];
+      fence = { marker: marker[1], quoteDepth, listIndent };
       previous = undefined;
       continue;
     }
@@ -145,13 +186,13 @@ function readMarkdown(text, file, report) {
     previous = !heading && /^ {0,3}\S/u.test(line) &&
       !/^ {0,3}(?:[-+*][ \t]|\d+[.)][ \t]|[|[<])/u.test(line) ? raw.slice(0, line.length) : undefined;
 
-    for (const match of line.matchAll(/<a\b[^>]*\s(?:id|name)=["']([^"']+)["']/giu)) {
+    for (const match of line.matchAll(/<a\b[^>]*\s(?:id|name)\s*=\s*["']([^"']+)["']/giu)) {
       anchors.add(match[1]);
     }
     const definition = linkDefinition.exec(line);
     if (definition) links.push({ target: definition[1] ?? definition[2], line: index + 1 });
-    for (const match of line.matchAll(inlineLink)) {
-      links.push({ target: match[1] ?? match[2], line: index + 1 });
+    for (const { target } of inlineLinks(line)) {
+      links.push({ target, line: index + 1 });
     }
     for (const { target, offset } of paths) {
       if (line[offset] === codePlaceholder) links.push({ target, line: index + 1, rootRelative: true });

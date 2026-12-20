@@ -109,3 +109,56 @@ test("skill metadata requires a valid directory-matching name and meaningful des
     ".agents/skills/no-header/SKILL.md:1: SKILL.md must start with YAML front matter containing name and description",
   ]);
 });
+
+test("fences inside list items and block quotes stop at the enclosing container", () => {
+  const markdown = [
+    "1. ```md",
+    "   [example](list-example.md)",
+    "   ```",
+    "",
+    "2. ~~~md",
+    "   [example](unclosed-list-example.md)",
+    "",
+    "[real](after-list.md)",
+    "",
+    "> ```md",
+    "> [example](quote-example.md)",
+    "",
+    "[real](after-quote.md)",
+    "",
+    "```md",
+    "> ```",
+    "[example](quote-is-code.md)",
+    "```",
+    "[real](after-root-fence.md)",
+  ].join("\n");
+  assert.deepEqual(check({ "README.md": markdown }), [
+    "README.md:8: missing repository path 'after-list.md'",
+    "README.md:13: missing repository path 'after-quote.md'",
+    "README.md:19: missing repository path 'after-root-fence.md'",
+  ]);
+});
+
+test("validates links with bracketed text and checks both targets of a linked image", () => {
+  const markdown = [
+    "# [Версия [v2]](release.md)",
+    "[heading](#версия-v2)",
+    "[Версия [v2]](missing.md)",
+    "[![badge](local.svg)](missing-outer.md)",
+    "[![badge](missing-inner.svg)](release.md)",
+    String.raw`[escaped \[brackets\]](release.md)`,
+  ].join("\n");
+  assert.deepEqual(check({ "README.md": markdown }, ["release.md", "local.svg"]), [
+    "README.md:3: missing repository path 'missing.md'",
+    "README.md:4: missing repository path 'missing-outer.md'",
+    "README.md:5: missing repository path 'missing-inner.svg'",
+  ]);
+});
+
+test("allows spaces around HTML anchor assignments and explicit YAML block indentation", () => {
+  assert.deepEqual(check({
+    "README.md": '<a name = "start"></a>\n<a id= "other"></a>\n[one](#start) [two](#other)',
+    ".agents/skills/folded/SKILL.md": "---\nname: folded\ndescription: >2\n  Valid description.\n---\n",
+    ".agents/skills/literal/SKILL.md": "---\nname: literal\ndescription: |-2\n  Valid description.\n---\n",
+  }), []);
+});
