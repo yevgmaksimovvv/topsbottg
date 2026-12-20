@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Keep existing jobs without a terminal compatible.
 if [[ "${TOPSBOT_ALLOW_LEGACY_TLS:-}" != "1" ]] && [[ -t 0 || -t 1 || -t 2 ]]; then
-  printf '%s\n' 'Legacy entry point blocked in a terminal. See docs/production.md#http-tls-и-продление.' >&2
+  printf '%s\n' 'Legacy entry point blocked in a terminal. See docs/production.md#исторические-входы-для-tls-и-запуска.' >&2
   exit 1
 fi
 
