@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_payout_additional import FakeTelegram, make_payout
 
@@ -717,3 +718,20 @@ async def test_archive_rolls_back_status_timestamp_and_audit(
         async with second() as session:
             assert await session.scalar(select(AuditLog.id).where(AuditLog.action == "archive_payout")) is None
         assert (await left.post(f"{path}/lifecycle/archive", json=body)).status_code == 200
+
+
+async def test_old_release_cannot_hide_or_reopen_archived_payout(pg_payouts):
+    first, _, _ = pg_payouts
+    payout, _, _ = await make_payout(first, "completed", ("payment_received",))
+    async with first() as session:
+        record = await session.get(Payout, payout.id)
+        record.archived_at = datetime.now(UTC)
+        await session.commit()
+    for change in ({"deleted_at": datetime.now(UTC)}, {"status": "sent"}):
+        async with first() as session:
+            record = await session.get(Payout, payout.id)
+            for key, value in change.items():
+                setattr(record, key, value)
+            with pytest.raises(IntegrityError, match="ck_payouts_archive_final_visible"):
+                await session.commit()
+            await session.rollback()

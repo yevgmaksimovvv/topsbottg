@@ -395,6 +395,10 @@ class PaymentProfile(Base, TimestampMixin):
 class Payout(Base, TimestampMixin):
     __tablename__ = "payouts"
     __table_args__ = (
+        CheckConstraint(
+            "archived_at IS NULL OR (deleted_at IS NULL AND status IN ('completed', 'cancelled'))",
+            name="ck_payouts_archive_final_visible",
+        ),
         CheckConstraint("period_start_day BETWEEN 1 AND 31", name="ck_payouts_period_start_day"),
         CheckConstraint("period_start_month BETWEEN 1 AND 12", name="ck_payouts_period_start_month"),
         CheckConstraint("period_end_day BETWEEN 1 AND 31", name="ck_payouts_period_end_day"),

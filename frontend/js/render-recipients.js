@@ -114,12 +114,12 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
       <span class="badge ${badge}">${escapeHtml(label || "Неизвестный статус")}</span>
       <span aria-hidden="true">${expanded ? "⌃" : "⌄"}</span>
     </button>`;
-  if (!expanded) return `<article class="recipient-row" data-recipient-row="${id}">${header}</article>`;
+  if (!expanded || !state.selectedPayoutDetail) return `<article class="recipient-row" data-recipient-row="${id}">${header}</article>`;
   const version = Number(recipient.payment_snapshot_version || 0);
   const details = paymentSnapshotText(recipient.payment_profile_snapshot);
   const openPayment = ready && ["sending", "sent", "partially_failed"].includes(payoutStatus);
   const waitingForSnapshot = openPayment && state.loading.recipients;
-  const snapshotError = openPayment && (state.recipientsLoadError || state.recipientRefreshRequired[id]);
+  const snapshotError = openPayment && (state.paymentStreamInterrupted || state.recipientsLoadError || state.recipientRefreshRequired[id]);
   const hasSnapshot = version > 0 && Boolean(details);
   const showActions = openPayment && hasSnapshot;
   const canAct = showActions && !waitingForSnapshot && !snapshotError;
@@ -136,7 +136,7 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
     <div class="recipient-details" data-recipient-details="${id}">
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(operationError)}</p>` : ""}
       ${waitingForSnapshot ? '<p role="status">Обновляем реквизиты…</p>' : ""}
-      ${snapshotError ? `<p id="snapshot-check-${id}" role="status">Не удалось обновить реквизиты. <button type="button" class="button button-quiet" data-action="refresh-recipients">Повторить</button></p>` : ""}
+      ${snapshotError && state.paymentStreamInterrupted ? '<p role="status">Связь прервана. Сверим реквизиты после подключения.</p>' : snapshotError ? `<p id="snapshot-check-${id}" role="status">Не удалось обновить реквизиты. <button type="button" class="button button-quiet" data-action="refresh-recipients">Повторить</button></p>` : ""}
       ${noSnapshot ? '<p>Реквизиты отсутствуют.</p>' : ""}
       ${details && !waitingForSnapshot && !snapshotError && !noSnapshot ? `<pre>${escapeHtml(details)}</pre>` : ""}
       ${checkMessage ? `<p id="snapshot-check-${id}" role="status">${escapeHtml(checkMessage)}</p>` : ""}
@@ -155,7 +155,9 @@ export function renderRecipientsInto() {
   const root = $("recipients-list");
   if (!root) return;
   const scrollY = window.scrollY;
-  const payoutStatus = state.selectedPayoutDetail?.payout?.status || "";
+  const preview = !state.selectedPayoutDetail && state.loading.recipients;
+  const payoutStatus = state.selectedPayoutDetail?.payout?.status ||
+    (preview && state.payouts.find((row) => Number(row.id) === Number(state.selectedPayoutId))?.status) || "";
   const settled = ["completed", "cancelled"].includes(payoutStatus);
   const counts = { all: state.recipients.length, payable: 0, awaiting: 0, paid: 0, problems: 0 };
   for (const recipient of state.recipients) {
@@ -173,16 +175,20 @@ export function renderRecipientsInto() {
       paid: "Выплачено",
       problems: "Проблемы",
     };
-    const markup = Object.entries(counts).map(([key, count]) =>
-      `<div class="stat"><strong>${count}</strong><span>${labels[key]}</span></div>`,
-    ).join("");
-    if (summary.dataset.renderMarkup !== markup) {
-      summary.dataset.renderMarkup = markup;
-      summary.innerHTML = markup;
+    for (const [key, count] of Object.entries(counts)) {
+      let button = summary.querySelector(`[data-filter="${key}"]`);
+      if (!button) {
+        button = document.createElement("button");
+        button.className = "stat";
+        button.type = "button";
+        button.dataset.filter = key;
+        button.append(document.createElement("strong"), document.createElement("span"));
+        summary.append(button);
+      }
+      if (button.firstElementChild.textContent !== String(count)) button.firstElementChild.textContent = String(count);
+      if (button.lastElementChild.textContent !== labels[key]) button.lastElementChild.textContent = labels[key];
     }
   }
-  const payableFilter = document.querySelector('[data-filter="payable"]');
-  if (payableFilter) payableFilter.textContent = settled ? "Не оплачено" : "К оплате";
   document.querySelectorAll("[data-filter]").forEach((button) => {
     const active = button.dataset.filter === state.recipientFilter;
     button.classList.toggle("active", active);
@@ -233,7 +239,7 @@ export function renderRecipientsInto() {
     const id = String(Number(recipient.id));
     let row = existingRows.get(id);
     const expanded = state.expandedRecipients.has(Number(id));
-    const retryAvailable = canRetryRecipient(recipient, payoutStatus, now);
+    const retryAvailable = !preview && canRetryRecipient(recipient, payoutStatus, now);
     if (!retryAvailable && canRetryRecipient(recipient, payoutStatus, Infinity)) {
       nextRetry = Math.min(nextRetry, Date.parse(recipient.retry_not_before));
     }
@@ -247,6 +253,8 @@ export function renderRecipientsInto() {
       refreshRequired: state.recipientRefreshRequired[id],
       snapshotCheck: expanded && state.recipientSnapshotChecks.get(Number(id)),
       copiedVersion: expanded && copiedVersion,
+      streamInterrupted: expanded && state.paymentStreamInterrupted,
+      preview: expanded && preview,
       snapshotLoading: expanded && state.loading.recipients,
       copyLoading: expanded && state.loading.copyRecipientPhone,
       snapshotLoadError: expanded && state.recipientsLoadError,

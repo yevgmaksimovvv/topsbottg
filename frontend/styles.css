@@ -719,27 +719,29 @@ textarea::placeholder {
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.filter-row {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding: 2px 0 10px;
-}
-.filter-button {
-  min-height: 40px;
-  padding: 6px 11px;
-  white-space: nowrap;
+.recipient-summary .stat {
   border: 1px solid var(--border);
-  border-radius: 20px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-}
-.filter-button.active {
   color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.recipient-summary .stat.active {
   border-color: currentColor;
-  background: var(--surface);
+  box-shadow: inset 0 0 0 1px currentColor;
+  background: color-mix(in srgb, var(--text) 6%, var(--surface));
+}
+.recipient-summary .stat.active span {
+  color: var(--text);
   font-weight: 600;
+}
+@media (max-width: 759px) {
+  .recipient-summary .stat:first-child {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+  }
 }
 .payout-archive > summary {
   cursor: pointer;
@@ -1237,7 +1239,7 @@ textarea::placeholder {
     margin: 0 auto;
   }
   .recipient-summary {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 @media (min-width: 1200px) {
@@ -1251,7 +1253,7 @@ textarea::placeholder {
     max-width: 840px;
   }
   .recipient-summary {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 @media (max-width: 359px) {

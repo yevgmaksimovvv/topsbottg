@@ -11,7 +11,7 @@ const evidence = process.env.BROWSER_EVIDENCE_DIR || resolve(tmpdir(), "topsbott
 const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript" };
 const payout = { id: 72, status: "sent", workflow_state: "awaiting_confirmation", period_label: "01.03–14.03" };
 
-async function withHistory({ width = 320, theme = "light", deep = false } = {}, scenario) {
+async function withHistory({ width = 320, theme = "light", deep = false, duringPage = false } = {}, scenario) {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({ viewport: { width, height: 740 } });
@@ -54,7 +54,17 @@ async function withHistory({ width = 320, theme = "light", deep = false } = {}, 
         if (holdDetails) await holdDetails;
         if (hidden) return route.fulfill({ status: 404, json: { detail: "payout not found" } });
       }
-      if (pathname === "/api/admin/payouts") historyReads.push(searchParams.get("before_id"));
+      if (pathname === "/api/admin/payouts") {
+        historyReads.push(searchParams.get("before_id"));
+        if (duringPage && historyReads.length === 2) {
+          const stale = { ...currentPayout };
+          markArchived();
+          await page.evaluate(() => window.testEvents.dispatchEvent(new MessageEvent("payout_changed", {
+            data: JSON.stringify({ payout_id: 72, reason: "archive_payout" }),
+          })));
+          return route.fulfill({ json: [otherPayout, stale] });
+        }
+      }
       const payouts = hidden ? [otherPayout] : [otherPayout, currentPayout];
       const responses = {
         "/api/admin/admin-directory": [], "/api/admin/admin-invitations": [],
@@ -76,6 +86,7 @@ async function withHistory({ width = 320, theme = "light", deep = false } = {}, 
     await page.locator('[data-mobile-view="payouts"]').click();
     const row = page.locator('button[data-payout-id="72"]');
     if (deep) await page.getByRole("button", { name: "Загрузить ещё выплаты" }).click();
+    if (duringPage) await page.locator(".payout-archive > summary").click();
     await row.click();
     const more = page.locator('[data-payout-history-menu="72"] summary');
     const dialog = page.locator("#confirm-dialog");
@@ -424,5 +435,14 @@ test("an archive event updates a nonselected item on a deeper history page", asy
     assert.deepEqual(historyReads, [null, "100"]);
     assert.equal(detailReads.length, 1);
     await page.locator("#history-current-context").getByText(/Текущая: #73/).waitFor();
+  });
+});
+
+test("an archive event racing a previously unseen page cannot restore an active row", async () => {
+  await withHistory({ deep: true, duringPage: true }, async ({ page, row, historyReads }) => {
+    await row.getByText("Закрыта", { exact: true }).waitFor();
+    assert.deepEqual(historyReads, [null, "100", "100"]);
+    assert.equal(await page.locator(".payout-archive").locator(row).count(), 1);
+    assert.equal(await page.locator("[data-payout-history-menu]").count(), 0);
   });
 });

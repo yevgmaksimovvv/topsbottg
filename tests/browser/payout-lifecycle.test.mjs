@@ -331,3 +331,58 @@ for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
     });
   });
 }
+
+test("focus refreshes a visible payment and interrupted events block stale copying", async () => {
+  await withHistory({}, async ({ page, recipients }) => {
+    await page.locator('[data-mobile-view="recipients"]').click();
+    await page.locator('[data-expand-recipient="11"]').click();
+    await page.getByText(/Банк Пример/).waitFor();
+    recipients[1].payment_snapshot_version++;
+    recipients[1].payment_profile_snapshot = { raw_payment_details: "После фокуса" };
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.getByText("После фокуса").waitFor();
+    await page.evaluate(() => { window.previousSource = window.testEvents; window.testEvents.onerror(); });
+    await page.getByText(/Связь прервана/).waitFor();
+    assert.equal(await page.locator("[data-copy-recipient]").getAttribute("aria-disabled"), "true");
+    assert.equal(await page.locator('[data-action="mark-paid"]').count(), 0);
+    assert.equal(await page.getByText("После фокуса").count(), 0);
+    recipients[1].payment_snapshot_version++;
+    recipients[1].payment_profile_snapshot = { raw_payment_details: "После подключения" };
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(() => window.testEvents !== window.previousSource &&
+      window.testEvents.readyState !== 2);
+    await page.evaluate(() => window.testEvents.dispatchEvent(new Event("open")));
+    await page.getByText("После подключения").waitFor();
+    assert.equal(await page.locator("[data-copy-recipient]").getAttribute("aria-disabled"), "false");
+  });
+});
+
+test("returning to the previous roster shows rows but no saved bank data before verification", async () => {
+  await withHistory({}, async ({ page, row, otherRow }) => {
+    await page.locator('[data-payout-history-menu="72"]').waitFor();
+    await otherRow.click();
+    await page.locator('[data-payout-history-menu="73"]').waitFor();
+    const held = Promise.withResolvers();
+    await page.route(/\/payouts\/72\?/, async (route) => {
+      await held.promise;
+      return route.fallback();
+    });
+    try {
+      await row.click();
+      await page.locator('[data-mobile-view="recipients"]').click();
+      await page.locator('[data-expand-recipient="11"]').click();
+      assert.equal(await page.locator("[data-copy-recipient]").count(), 0);
+      assert.equal(await page.getByText(/Банк Пример/).count(), 0);
+      assert.equal(await page.evaluate(async () => {
+        const { state } = await import("/miniapp/js/store.js");
+        return state.recipients.some((r) => r.payment_profile_snapshot != null);
+      }), false);
+    } finally {
+      held.resolve();
+    }
+    await page.getByText(/Банк Пример/).waitFor();
+  });
+});

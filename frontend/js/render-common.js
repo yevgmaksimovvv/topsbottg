@@ -78,7 +78,9 @@ export const PAYOUT_LIFECYCLE_ACTIONS = {
 };
 
 export function renderCurrentPayout() {
-  const p = state.selectedPayoutDetail?.payout;
+  const detail = state.selectedPayoutDetail?.payout;
+  const p = detail || (state.loading.recipients &&
+    state.payouts.find((row) => Number(row.id) === Number(state.selectedPayoutId)));
   const label = p ? `\u0422\u0435\u043a\u0443\u0449\u0430\u044f: #${state.selectedPayoutId} \u00b7 ${payoutPeriodLabel(p)} \u00b7 ${nameFor(PAYOUT_WORKFLOW_LABELS, p.workflow_state)} \u00b7 ${payoutProgress(p)}` : "";
   const history = $("history-current-context");
   if (history) {
@@ -90,11 +92,11 @@ export function renderCurrentPayout() {
       if (hadFocus) document.querySelector('[data-mobile-view="payouts"]')?.focus();
     } else {
       history.classList.remove("hidden");
-      const contextKey = `${Number(p.id)}:${p.status}:${Boolean(p.archived_at)}`;
+      const contextKey = `${Number(p.id)}:${p.status}:${Boolean(p.archived_at)}:${detail ? "ready" : "summary"}`;
       if (history.dataset.payoutContext !== contextKey) {
         const menuHadFocus = history.querySelector(".history-payout-menu")?.contains(document.activeElement);
         const transitions = Object.entries(PAYOUT_LIFECYCLE_ACTIONS)
-          .filter(([, transition]) => !p.archived_at && transition.allowed.includes(p.status));
+          .filter(([, transition]) => detail && !p.archived_at && transition.allowed.includes(p.status));
         history.dataset.payoutContext = contextKey;
         history.innerHTML = `
           <span></span>
@@ -116,7 +118,8 @@ export function renderCurrentPayout() {
   }
   for (const id of ["selection-payout-context", "recipients-context"]) {
     const el = $(id);
-    if (el) { el.textContent = label; el.classList.toggle("hidden", !p); }
+    const visible = id === "selection-payout-context" ? detail : p;
+    if (el) { el.textContent = visible ? label : ""; el.classList.toggle("hidden", !visible); }
   }
 }
 export function renderActionState() {

@@ -17,6 +17,7 @@ export const state = {
   adminRole: null,
   users: [],
   payouts: [],
+  paymentStreamInterrupted: false,
   payoutsHasMore: false,
   payoutsPageSize: 100,
   recipients: [],

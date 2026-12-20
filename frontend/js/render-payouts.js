@@ -345,13 +345,15 @@ export function confirmPayoutLifecycle(button) {
   const initData = state.initData;
   const selectionRevision = state.payoutSelectionRevision;
   const confirmation = payoutLifecycleSnapshot(payout);
+  const alreadyFinal = operation === "archive" && ["completed", "cancelled"].includes(payout.status);
+  const effect = alreadyFinal ? "Выплата будет перенесена в архив. Статус и отметки об оплате сохранятся." : transition.effect;
   const body = JSON.stringify(confirmation);
   const summary = menu.querySelector("summary");
   menu.open = false;
   showConfirmation({
     title: `${transition.label}?`,
-    content: `Выплата #${id} · ${confirmation.period_label}\nНезавершённых получателей: ${confirmation.unfinished_recipient_count}.\n${transition.effect}`,
-    warning: transition.warning,
+    content: `Выплата #${id} · ${confirmation.period_label}\nНезавершённых получателей: ${confirmation.unfinished_recipient_count}.\n${effect}`,
+    warning: operation === "archive" && !confirmation.unfinished_recipient_count ? "" : transition.warning,
     confirmLabel: transition.label,
     cancelLabel: "Назад",
     pendingMessage: transition.progress,

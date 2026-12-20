@@ -289,48 +289,8 @@
           hidden
         >
           <div id="recipients-context" class="payout-context"></div>
-          <div id="recipient-summary" class="recipient-summary"></div>
-          <div
-            id="recipient-filters"
-            class="filter-row"
-            role="group"
-            aria-label="Фильтр получателей"
-          >
-            <button
-              type="button"
-              class="filter-button active"
-              data-filter="all"
-              aria-pressed="true"
-            >
-              Все
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="payable"
-              aria-pressed="false"
-            >
-              К оплате
-            </button>
-            <button type="button" class="filter-button" data-filter="awaiting" aria-pressed="false">
-              Ожидают
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="paid"
-              aria-pressed="false"
-            >
-              Выплачено
-            </button>
-            <button
-              type="button"
-              class="filter-button"
-              data-filter="problems"
-              aria-pressed="false"
-            >
-              Проблемы
-            </button>
+          <div id="recipient-filters" role="group" aria-label="Фильтр получателей">
+            <div id="recipient-summary" class="recipient-summary"></div>
           </div>
           <div id="recipients-state" class="list-state" role="status"></div>
           <div id="recipients-list" class="recipient-list"></div>

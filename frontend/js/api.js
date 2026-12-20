@@ -35,10 +35,9 @@ let inboxModule = null;
 export async function prepareInbox(authorization) {
   const initData = state.initData;
   try {
-    // Load the inbox in parallel with authentication, outside the initial module graph.
-    const [actorId, inbox, client] = await Promise.all([
-      authorization, import("./inbox.js"), import("./inbox-client.js"),
-    ]);
+    const actorId = await authorization;
+    if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
+    const [inbox, client] = await Promise.all([import("./inbox.js"), import("./inbox-client.js")]);
     if (initData !== state.initData || !state.adminRole || !canUseApi()) return;
     inboxModule = inbox;
     inbox.bindInbox();
@@ -63,6 +62,9 @@ let adminEventsGeneration = 0;
 let adminEventsDesired = false;
 let adminEventsWarningShown = false;
 const selectedRefreshPromises = new Map();
+// Only the immediately preceding roster, without snapshots, notes or replies.
+let previousList = null;
+const archivedDuringRead = new Set();
 let payoutsRefreshPromise = null;
 let payoutsRecovery = null;
 let markPaidInFlight = false;
@@ -343,6 +345,7 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
     return;
   }
   const requestId = ++state.payoutsRequestId;
+  archivedDuringRead.clear();
   const isCurrentRequest = () => requestId === state.payoutsRequestId && state.initData === initData;
   const limit = state.payoutsPageSize;
   const beforeId = loadMore ? Number(state.payouts.at(-1)?.id) : null;
@@ -357,6 +360,11 @@ async function loadPayouts({ silent = false, loadMore = false, resetHistory = fa
     // A GET that began before an archive event cannot turn an archived row active.
     const archived = new Map(state.payouts.filter((item) => item.archived_at).map((item) => [Number(item.id), item]));
     payouts = payouts.map((item) => (!item.archived_at && archived.get(Number(item.id))) || item);
+    // A notification can also precede the very first appearance of the row.
+    // Retry just the affected page, keeping the previous cursor.
+    if (payouts.some((item) => !item.archived_at && archivedDuringRead.has(Number(item.id)))) {
+      return await loadPayouts({ silent, loadMore, resetHistory });
+    }
     state.payoutsLoadError = null;
     if (loadMore) {
       const byId = new Map(state.payouts.map((item) => [Number(item.id), item]));
@@ -491,6 +499,7 @@ async function refreshSelectedPayout({ checkId = null, silent = false, clearMiss
       removePayoutFromHistory(payoutId);
       return false;
     }
+    if (!state.selectedPayoutDetail) state.recipients = [];
     logLoadError("refreshSelectedPayout", error);
     state.recipientsLoadError = error?.message || "Ошибка загрузки";
     if (!silent)
@@ -520,6 +529,8 @@ export async function reconcileAdditionalPayout(id, initData) {
 function clearAdminAccess(message) {
   const active = document.activeElement;
   const sendActionWasFocused = state.activeMobileView === "users" && active?.matches('[data-action="send-payout"]');
+  previousList = null;
+  archivedDuringRead.clear();
   state.initData = "";
   state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
@@ -569,6 +580,7 @@ function removePayoutFromHistory(id) {
 }
 
 export function clearPayoutSelection() {
+  previousList = null;
   const payoutId = Number(state.selectedPayoutId);
   if (payoutId && state.initData) clearError();
   const payoutIds = new Set([...state.selectedUsersByPayout.keys(), ...(payoutId ? [payoutId] : [])]);
@@ -744,8 +756,11 @@ export function handleAdminEvent(type, payload = {}) {
     void loadStudyGroups();
     return;
   }
+  if (previousList && type.startsWith("payout") &&
+      (!payload.payout_id || previousList.id === Number(payload.payout_id))) previousList = null;
   if (payload.reason === "archive_payout" && payload.payout_id) {
     const id = Number(payload.payout_id);
+    archivedDuringRead.add(id);
     if (type !== "payout_changed") return;
     const initData = state.initData;
     const reconcile = () => {
@@ -797,11 +812,18 @@ function showAdminEventsWarning() {
   renderApp();
 }
 
+export function interruptPaymentStream() {
+  previousList = null;
+  state.paymentStreamInterrupted = true;
+  if (state.expandedRecipients.size) renderRecipients();
+}
+
 function handleAdminEventsError(source, openedAt) {
   if (source !== adminEventsSource) return;
   if (openedAt && Date.now() - openedAt > 15000) adminEventsReconnectAttempts = 0;
   stopAdminEvents({ resetRecovery: false });
   markDirectoryStale();
+  interruptPaymentStream();
   showAdminEventsWarning();
   scheduleAdminEventsRetry();
 }
@@ -836,7 +858,9 @@ export async function startAdminEvents(retryTokenRefresh = false) {
         adminEventsWarningShown = false;
         if (reopened) void inboxModule?.refreshInboxFromEvent(null, { reconnect: true });
         if (reopened) invalidateDirectory();
-        if (retryTokenRefresh) {
+        const recover = retryTokenRefresh || state.paymentStreamInterrupted;
+        state.paymentStreamInterrupted = false;
+        if (recover) {
           // A slot switch or listener disconnect can drop notifications.
           void scheduleSelectedPayoutRefresh({ silent: true });
           void schedulePayoutsRefresh({ silent: true, resetHistory: true });
@@ -876,6 +900,7 @@ export async function startAdminEvents(retryTokenRefresh = false) {
       }
       stopAdminEvents({ resetRecovery: false });
       markDirectoryStale();
+      interruptPaymentStream();
       if (retryTokenRefresh) showAdminEventsWarning();
       scheduleAdminEventsRetry();
       return null;
@@ -910,8 +935,19 @@ async function selectPayout(id, { requireSuccessfulLoad = false } = {}) {
     state.selectedUsersByPayout
       .get(nextId)
       ?.forEach((userId) => state.selectedUsers.add(userId));
+    const preview = previousList;
+    const payout = state.selectedPayoutDetail?.payout;
+    previousList = !requireSuccessfulLoad && payout && !state.loading.recipients &&
+        !state.recipientsLoadError && !state.paymentStreamInterrupted && state.recipients.length <= 500
+      ? {
+          id: Number(payout.id), payout, at: performance.now(),
+          rows: state.recipients.map(({ id, user_id, full_name, status }) => ({ id, user_id, full_name, status })),
+        } : null;
     state.selectedPayoutDetail = null;
-    state.recipients = [];
+    state.recipientsLoadError = null;
+    state.recipients = !requireSuccessfulLoad && preview?.id === nextId &&
+        performance.now() - preview.at < 30000 && state.payouts.includes(preview.payout)
+      ? preview.rows : [];
     state.expandedRecipients.clear();
   }
   state.selectedPayoutId = nextId;
@@ -1028,7 +1064,7 @@ async function markPaid(recipientId, expectedSnapshotVersion, expectedPayoutId) 
     renderApp();
     return;
   }
-  if (state.recipientRefreshRequired[id]) return;
+  if (state.paymentStreamInterrupted || state.recipientRefreshRequired[id]) return;
   markPaidInFlight = true;
   setLoadingAndRender("markPaid", true);
   state.loadingRecipientId = id;

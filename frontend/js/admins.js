@@ -450,6 +450,9 @@ export function bindAdminControls() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) invalidateDirectory();
   });
+  window.addEventListener("focus", () => {
+    if (!document.hidden) invalidateDirectory();
+  });
   window.addEventListener("online", invalidateDirectory);
   window.addEventListener("offline", markDirectoryStale);
   $("admins-open")?.addEventListener("click", () => {

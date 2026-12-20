@@ -42,6 +42,7 @@ import {
   scheduleSelectedPayoutRefresh,
   startAdminEvents,
   stopAdminEvents,
+  interruptPaymentStream,
 } from "./api.js";
 import { confirmPayoutLifecycle, createPayout, payoutDatesValid, renderPeriodError, sendPayout } from "./render-payouts.js";
 import { bindMessageEditors } from "./message-editor.js";
@@ -92,7 +93,7 @@ async function copyRecipientPhone(recipientId, payoutId) {
     !recipient || recipient.status !== "payment_received" ||
     !["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status) ||
     Number(recipient.payment_snapshot_version) <= 0 ||
-    state.loading.recipients || state.recipientsLoadError || state.recipientRefreshRequired[id]
+    state.paymentStreamInterrupted || state.loading.recipients || state.recipientsLoadError || state.recipientRefreshRequired[id]
   ) {
     setToast("Актуальные реквизиты недоступны. Обновите выплату.", "warning");
   } else {
@@ -463,7 +464,7 @@ function bindEvents() {
           const payout = state.selectedPayoutDetail?.payout;
           if (
             !recipient || !payout || state.loading.markPaid || state.loading.recipients ||
-            state.recipientsLoadError ||
+            state.paymentStreamInterrupted || state.recipientsLoadError ||
             state.recipientRefreshRequired[Number(recipient.id)] ||
             recipient.status !== "payment_received" || Number(recipient.payment_snapshot_version) <= 0 ||
             !paymentSnapshotText(recipient.payment_profile_snapshot) ||
@@ -569,11 +570,24 @@ export async function bootstrap() {
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
   bindTelegramViewportEvents(() => updateViewport(syncViewportVariables));
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.activeMobileView === "recipients" && state.expandedRecipients.size)
-      refreshRecipientDetails();
+  const checkOnReturn = () => {
+    if (document.hidden || state.activeMobileView !== "recipients" || !state.expandedRecipients.size) return;
+    if (["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status))
+      void scheduleSelectedPayoutRefresh();
+  };
+  window.addEventListener("focus", checkOnReturn);
+  document.addEventListener("visibilitychange", checkOnReturn);
+  try { telegramWebApp()?.onEvent?.("activated", checkOnReturn); } catch { /* Older clients. */ }
+  window.addEventListener("offline", interruptPaymentStream);
+  window.addEventListener("online", () => {
+    if (!state.paymentStreamInterrupted) return;
+    stopAdminEvents();
+    void startAdminEvents(true);
   });
-  window.addEventListener("pagehide", stopAdminEvents);
+  window.addEventListener("pagehide", () => {
+    interruptPaymentStream();
+    stopAdminEvents();
+  });
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) void startAdminEvents(true);
   });
