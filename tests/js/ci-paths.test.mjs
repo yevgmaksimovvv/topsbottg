@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { posix as path } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { suites, verifyResults } from "../../scripts/ci/check-results.mjs";
 
 const source = await readFile(new URL("../../.github/ci-paths.yml", import.meta.url), "utf8");
@@ -54,10 +55,23 @@ function changed(groups, files) {
     [name, files.some((file) => matches(file, rules))]));
 }
 
-function jobsFor(files) {
+const selectors = Object.fromEntries(suites.map((suite) => {
+  const output = new RegExp(`^ {6}${suite}: \\$\\{\\{ (.+) \\}\\}$`, "mu").exec(workflow);
+  assert.ok(output, `Missing ${suite} selection expression`);
+  assert.ok(workflow.includes(`    if: needs.changes.outputs.${suite} == 'true'`));
+  assert.ok(workflow.includes(`          RUN_${suite.toUpperCase()}: \${{ needs.changes.outputs.${suite} }}`));
+  assert.ok(workflow.includes(`          RESULT_${suite.toUpperCase()}: \${{ needs.${suite}.result }}`));
+  return [suite, output[1]];
+}));
+assert.ok(workflow.includes(`    needs: [changes, ${suites.join(", ")}]`));
+
+function jobsFor(files, event = "pull_request") {
   const groups = changed(filters, files);
-  if (groups.full || groups.unclassified) return suites;
-  return suites.filter((suite) => groups[suite]);
+  const outputs = Object.fromEntries(Object.entries(groups).map(([name, value]) => [name, String(value)]));
+  return suites.filter((suite) => runInNewContext(selectors[suite], {
+    github: { event_name: event },
+    steps: { filter: { outputs } },
+  }));
 }
 
 function deploymentFor(files) {
@@ -86,11 +100,13 @@ const skillFiles = [
 ];
 
 const cases = [
-  { files: ["README.md", "docs/ci.md"], expected: [], deployment: false },
-  { files: ["frontend/README.md"], expected: [], deployment: false },
-  { files: ["AGENTS.md"], expected: [], deployment: false },
-  { files: skillFiles, expected: [], deployment: false },
-  { files: ["AGENTS.md", "docs/ci.md", ...skillFiles], expected: [], deployment: false },
+  { files: ["README.md", "docs/ci.md"], expected: ["docs"], deployment: false },
+  { files: ["frontend/README.md"], expected: ["docs"], deployment: false },
+  { files: ["AGENTS.md"], expected: ["docs"], deployment: false },
+  { files: ["docs/diagrams/architecture.svg"], expected: ["docs"], deployment: false },
+  { files: [".agents/skills/topsbot-ci/NOTICE.txt"], expected: ["docs"], deployment: false },
+  { files: skillFiles, expected: ["docs"], deployment: false },
+  { files: ["AGENTS.md", "docs/ci.md", ...skillFiles], expected: ["docs"], deployment: false },
   { files: ["frontend/styles.css"], expected: ["lint", "browser", "package"], deployment: true },
   { files: ["src/topsbottg/services.py"], expected: ["lint", "python", "postgres", "package"], deployment: true },
   { files: ["src/topsbottg/models.py"], expected: ["lint", "python", "postgres", "migrations", "package"], deployment: true },
@@ -99,10 +115,11 @@ const cases = [
   { files: ["tests/browser/nginx-csp.mjs"], expected: ["lint", "browser", "package"], deployment: false },
   { files: ["tests/js/message-limit.test.mjs"], expected: ["lint"], deployment: false },
   { files: ["nginx/templates/default.conf.template"], expected: ["python", "package"], deployment: true },
-  { files: ["README.md", "frontend/styles.css"], expected: ["lint", "browser", "package"], deployment: true },
+  { files: ["README.md", "frontend/styles.css"], expected: ["lint", "browser", "package", "docs"], deployment: true },
   { files: [".github/workflows/ci.yml"], expected: suites, deployment: false },
   { files: [".github/ci-paths.yml"], expected: suites, deployment: false },
   { files: ["scripts/ci/check-results.mjs"], expected: suites, deployment: false },
+  { files: ["scripts/ci/check-docs.mjs"], expected: suites, deployment: false },
   { files: ["scripts/ci/nginx_test_upstream.py"], expected: suites, deployment: false },
   ...["deploy-production.sh", "deploy-state.py", "deploy-bluegreen.py"].map((file) => ({
     files: [`scripts/${file}`], expected: ["lint", "python", "package"], deployment: true,
@@ -124,9 +141,9 @@ const cases = [
   { files: ["new-component/handler.ts"], expected: suites, deployment: true },
   { files: [".env.example"], expected: ["python"], deployment: false },
   { files: [".env.example", "tests/browser/nginx-csp.mjs"], expected: ["lint", "python", "browser", "package"], deployment: false },
-  { files: ["AGENTS.md", ...skillFiles, "scripts/backup.sh"], expected: ["lint", "python", "postgres"], deployment: true },
+  { files: ["AGENTS.md", ...skillFiles, "scripts/backup.sh"], expected: ["lint", "python", "postgres", "docs"], deployment: true },
   { files: ["package-lock.json", "docker-compose.yml"], expected: suites, deployment: true },
-  { files: ["docs/ci.md", "scripts/deploy-production.sh", "tests/browser/nginx-csp.mjs"], expected: ["lint", "python", "browser", "package"], deployment: true },
+  { files: ["docs/ci.md", "scripts/deploy-production.sh", "tests/browser/nginx-csp.mjs"], expected: ["lint", "python", "browser", "package", "docs"], deployment: true },
   { files: ["AGENTS.md", "new-component/handler.ts"], expected: suites, deployment: true },
 ];
 
@@ -177,4 +194,8 @@ test("new unclassified code paths trigger the full suite and deployment", () => 
   const files = ["services/worker.py"];
   assert.deepEqual(jobsFor(files), suites);
   assert.equal(deploymentFor(files), true);
+});
+
+test("manual dispatch selects every suite without changed files", () => {
+  assert.deepEqual(jobsFor([], "workflow_dispatch"), suites);
 });

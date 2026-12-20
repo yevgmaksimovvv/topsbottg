@@ -6,7 +6,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 
 | Изменения | Проверки |
 | --- | --- |
-| `AGENTS.md`, `.agents/**`, `docs/**`, Markdown вне правил полного CI | Только `changes` и `checks` |
+| `AGENTS.md`, `.agents/skills/**`, `docs/**`, Markdown вне правил полного CI | `docs` |
 | `frontend/**` | `lint`, `browser`, `package` |
 | `src/**` | `lint`, `python`, `postgres`, `package` |
 | `src/topsbottg/models.py` | Как `src/**`, плюс `migrations` |
@@ -26,6 +26,7 @@ Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запуск�
 
 Сами задачи:
 
+- `docs` — локальные ссылки, пути, Markdown-якоря и метаданные навыков, без установки зависимостей проекта;
 - `lint` — Ruff, `bash -n` для всех отслеживаемых `.sh`, `node --check` для frontend и тесты `tests/js/*.test.mjs`;
 - `python` — pytest без тестов с меткой `postgres`, с отчётом покрытия ветвлений;
 - `postgres` — pytest с меткой `postgres` на PostgreSQL 16;
@@ -101,6 +102,15 @@ TOPSBOT_DEPLOY_COMPOSE_TEST=1 uv run --locked python -m pytest -q tests/test_dep
 
 ## Запуск проверок локально
 
+Запускайте команды из корня репозитория и выбирайте проверки по изменённым файлам.
+
+```bash
+git diff --check
+node scripts/ci/check-docs.mjs
+```
+
+Проверка документации читает отслеживаемые Git Markdown-файлы. Добавьте новые файлы в индекс перед запуском. Для проверяемых путей используйте Markdown-ссылки с адресом относительно файла или с начальным `/` от корня репозитория. Пути вида `./docs/ci.md` во встроенном коде также считаются путями от корня. В Markdown проверяются однострочные ссылки и их определения, якоря заголовков и явные HTML-якоря. Для `name` и `description` в `SKILL.md` используйте простые, кавычечные или блочные YAML-строки. Внешние адреса, примеры в блоках кода и фрагменты файлов других форматов пропускаются.
+
 На macOS выполните сценарии резервирования, восстановления и выкладки по [инструкции для отдельной Linux VM](linux-tests-macos.md).
 
 ```bash
@@ -108,8 +118,13 @@ uv sync --locked --extra dev
 uv run --locked ruff check .
 uv run --locked python -m pytest -q -m "not postgres"
 
-npm ci
 node --test tests/js/*.test.mjs
+```
+
+Проверьте синтаксис каждого изменённого JS-файла, например `node --check frontend/app.js`. Для изменений интерфейса запустите браузерные проверки. Установка Chromium нужна при первом запуске или смене версии Playwright.
+
+```bash
+npm ci
 npx playwright install chromium
 npm run test:browser
 ```
