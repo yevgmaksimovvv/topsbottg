@@ -6,6 +6,7 @@ import {
   canUseApi,
   clearError,
   payoutMemberIds,
+  pendingPayoutSend,
   savePayoutSelection,
   setError,
   setLoading,
@@ -430,6 +431,9 @@ export async function reconcileAdditionalPayout(id, initData) {
 }
 
 function clearPayoutAccess(message) {
+  const active = document.activeElement;
+  const retryOwnedFocus = state.activeMobileView === "users" && pendingPayoutSend()?.checking &&
+    active?.matches('[data-action="send-payout"]');
   state.initData = "";
   state.lastCopiedRecipientSnapshot = null;
   clearConfirmation();
@@ -459,6 +463,10 @@ function clearPayoutAccess(message) {
   disableInboxAccess();
   setError(message);
   clearPayoutSelection();
+  // The selected payout no longer exists in the UI. Keep focus in its screen navigation.
+  if (retryOwnedFocus && [active, document.body].includes(document.activeElement)) {
+    document.querySelector('[data-mobile-view="users"]').focus();
+  }
 }
 
 export async function deleteSelectedPayout(payoutId, expectedStatus) {

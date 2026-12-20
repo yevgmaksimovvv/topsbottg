@@ -1382,13 +1382,18 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
-for (const { status, detail, moveFocus } of [
+for (const { status, detail, moveFocus, switchPayout } of [
   { status: 400, detail: "payout can only be sent from draft" },
   { status: 409, detail: "payout_send_key_conflict" },
   { status: 409, detail: "payout_send_key_conflict", moveFocus: true },
+  { status: 401, detail: "initData expired" },
+  { status: 401, detail: "initData expired", moveFocus: true },
+  { status: 403, detail: "admin only" },
   { status: 403, detail: "admin only", moveFocus: true },
+  { status: 403, detail: "admin only", switchPayout: true },
 ]) {
-  test(`initial payout retry focus after HTTP ${status}${moveFocus ? " with focus moved to search" : ""}`, async () => {
+  const scenario = switchPayout ? " after changing payout" : moveFocus ? " with focus moved to search" : "";
+  test(`initial payout retry focus after HTTP ${status}${scenario}`, async () => {
     await withApp("light", async ({ page, choose, fixtures, emit, initialSendOverride }) => {
       await choose(74);
       await checkbox(page, 2).check();
@@ -1413,21 +1418,42 @@ for (const { status, detail, moveFocus } of [
       await sendButton(page).press("Enter");
       await finish.entered;
       const search = page.locator("#users-search");
+      const historyTab = page.locator('[data-mobile-view="payouts"]');
+      const selectionTab = page.locator('[data-mobile-view="users"]');
       try {
-        if (moveFocus) await search.focus();
+        if (switchPayout) {
+          await choose(73);
+          await historyTab.focus();
+        } else if (moveFocus) {
+          await search.focus();
+        } else {
+          assert.equal(await sendButton(page).evaluate((node) => document.activeElement === node), true);
+        }
       } finally {
         finish.release();
       }
       await sendButton(page).waitFor({ state: "hidden" });
-      if (status === 403) {
+      const accessDenied = status === 401 || status === 403;
+      if (accessDenied) {
+        const cause = status === 401 ? /Требуется вход через Telegram/ : /Недостаточно прав администратора/;
+        await page.locator("#toast").getByText(cause).waitFor();
         await context.waitFor({ state: "hidden" });
         assert.equal(await page.locator("#send-retry-note").isHidden(), true);
+        assert.equal(await page.evaluate(async () => {
+          const { state } = await import("/miniapp/js/store.js");
+          return !state.initData && !state.selectedPayoutId && !state.pendingPayoutSends.size &&
+            !state.recipients.length && !state.payouts.length;
+        }), true);
       } else {
         const cause = detail === "payout_send_key_conflict" ? /другого состава/ : /Не удалось запустить рассылку/;
         await page.locator("#toast").getByText(cause).waitFor();
       }
-      const destination = moveFocus ? search : context;
+      const destination = switchPayout ? historyTab : moveFocus ? search : accessDenied ? selectionTab : context;
       assert.equal(await destination.evaluate((node) => document.activeElement === node), true);
+      if (process.env.BROWSER_EVIDENCE_DIR && accessDenied && !scenario) {
+        await mkdir(process.env.BROWSER_EVIDENCE_DIR, { recursive: true });
+        await page.screenshot({ path: resolve(process.env.BROWSER_EVIDENCE_DIR, `100-retry-auth-${status}-320.png`) });
+      }
     }, { initial: true, layout: true });
   });
 }
