@@ -38,7 +38,8 @@ async function withHistory({ status = "partially_failed", width = 390, theme = "
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript((colorScheme) => {
       window.Telegram = {
-        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {}, onEvent() {} },
+        WebApp: { initData: "test-admin", colorScheme, themeParams: {}, ready() {}, expand() {},
+        onEvent(name, callback) { if (name === "activated") window.activateMiniApp = callback; } },
       };
       window.EventSource = class extends EventTarget {
         static CLOSED = 2;
@@ -337,13 +338,20 @@ test("focus refreshes a visible payment and interrupted events block stale copyi
     await page.locator('[data-mobile-view="recipients"]').click();
     await page.locator('[data-expand-recipient="11"]').click();
     await page.getByText(/Банк Пример/).waitFor();
+    const reads = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/admin/payouts/72") reads.push(request.url());
+    });
     recipients[1].payment_snapshot_version++;
     recipients[1].payment_profile_snapshot = { raw_payment_details: "После фокуса" };
     await page.evaluate(() => {
       window.dispatchEvent(new Event("blur"));
       window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.activateMiniApp();
     });
     await page.getByText("После фокуса").waitFor();
+    assert.equal(reads.length, 1);
     await page.evaluate(() => { window.previousSource = window.testEvents; window.testEvents.onerror(); });
     await page.getByText(/Связь прервана/).waitFor();
     assert.equal(await page.locator("[data-copy-recipient]").getAttribute("aria-disabled"), "true");
@@ -351,7 +359,7 @@ test("focus refreshes a visible payment and interrupted events block stale copyi
     assert.equal(await page.getByText("После фокуса").count(), 0);
     recipients[1].payment_snapshot_version++;
     recipients[1].payment_profile_snapshot = { raw_payment_details: "После подключения" };
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.getByRole("button", { name: "Подключиться снова" }).click();
     await page.waitForFunction(() => window.testEvents !== window.previousSource &&
       window.testEvents.readyState !== 2);
     await page.evaluate(() => window.testEvents.dispatchEvent(new Event("open")));

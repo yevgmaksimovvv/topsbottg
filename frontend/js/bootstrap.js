@@ -436,6 +436,9 @@ function bindEvents() {
           clearNotification();
           renderApp();
           return;
+        case "reconnect-events":
+          if (state.paymentStreamInterrupted) void startAdminEvents(true);
+          return;
         case "refresh-recipients":
           void scheduleSelectedPayoutRefresh({ repeatIfBusy: false });
           return;
@@ -570,14 +573,28 @@ export async function bootstrap() {
   }).observe(selectionBar, { box: "border-box" });
   renderApp();
   bindTelegramViewportEvents(() => updateViewport(syncViewportVariables));
+  let returnCheck = null;
+  const leaveWindow = () => { returnCheck = null; };
   const checkOnReturn = () => {
-    if (document.hidden || state.activeMobileView !== "recipients" || !state.expandedRecipients.size) return;
-    if (["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status))
-      void scheduleSelectedPayoutRefresh();
+    if (document.hidden) return leaveWindow();
+    if (state.activeMobileView !== "recipients" || !state.expandedRecipients.size) return;
+    if (!["sending", "sent", "partially_failed"].includes(state.selectedPayoutDetail?.payout?.status)) return;
+    // A single activation can fire visibilitychange, focus and Telegram activated.
+    // Only share a read started by this return. A later SSE event still supersedes it.
+    if (returnCheck?.revision === state.payoutSelectionRevision) return;
+    const token = { revision: state.payoutSelectionRevision };
+    returnCheck = token;
+    void scheduleSelectedPayoutRefresh().finally(() => {
+      if (returnCheck === token) returnCheck = null;
+    });
   };
+  window.addEventListener("blur", leaveWindow);
   window.addEventListener("focus", checkOnReturn);
   document.addEventListener("visibilitychange", checkOnReturn);
-  try { telegramWebApp()?.onEvent?.("activated", checkOnReturn); } catch { /* Older clients. */ }
+  try {
+    telegramWebApp()?.onEvent?.("activated", checkOnReturn);
+    telegramWebApp()?.onEvent?.("deactivated", leaveWindow);
+  } catch { /* Older clients. */ }
   window.addEventListener("offline", interruptPaymentStream);
   window.addEventListener("online", () => {
     if (!state.paymentStreamInterrupted) return;

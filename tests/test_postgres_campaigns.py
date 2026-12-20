@@ -871,3 +871,60 @@ async def test_pg_overlapping_campaigns_wait_for_the_shared_message_lock(
         assert await session.scalar(select(func.count(ChatMessage.id))) == 6
         assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 6
         assert await session.scalar(select(func.count(CampaignRecipient.id))) == 6
+
+
+@pytest.mark.postgres
+async def test_pg_different_batch_boundaries_provision_before_locking(
+    postgres_campaign, admin_init_data, monkeypatch,
+):
+    import topsbottg.campaigns as campaigns
+
+    client, factory, ids, _, _ = postgres_campaign
+    async with factory() as session:
+        extra = [
+            User(telegram_id=91000 + i, full_name=f"Extra {i}", registration_completed_at=datetime.now(UTC))
+            for i in range(481)
+        ]
+        session.add_all(extra)
+        await get_or_create_conversation(session, user_id=ids[0])
+        await session.commit()
+        everyone = ids + [user.id for user in extra]
+
+    original = campaigns.lock_campaign_conversations
+    provision = campaigns.provision_campaign_conversations
+    locked = asyncio.Event()
+    overlap = asyncio.Event()
+
+    async def lock_first_batch(session, user_ids):
+        rows = await original(session, user_ids)
+        if len(user_ids) == 500:
+            # The other transaction must wait on the new conversation, not hold
+            # its unique key while waiting on our first conversation.
+            assert await session.scalar(select(Conversation.id).where(Conversation.user_id == everyone[-1]))
+            locked.set()
+            await asyncio.wait_for(overlap.wait(), timeout=10)
+        return rows
+
+    async def start_provision(session, user_ids):
+        if len(user_ids) == 2:
+            await asyncio.wait_for(locked.wait(), timeout=10)
+            overlap.set()
+        await provision(session, user_ids)
+
+    monkeypatch.setattr(campaigns, "lock_campaign_conversations", lock_first_batch)
+    monkeypatch.setattr(campaigns, "provision_campaign_conversations", start_provision)
+    pair = [everyone[0], everyone[-1]]
+    responses = await asyncio.wait_for(asyncio.gather(*[
+        client.post("/api/admin/message-campaigns", headers=_headers(admin_init_data, key), json={
+            **criteria, "text": "Расписание", "recipient_set_sha256": _digest(expected),
+        })
+        for key, criteria, expected in (
+            ("large-overlap", {"scope": "all_registered"}, everyone),
+            ("small-overlap", {"user_ids": pair}, pair),
+        )
+    ]), timeout=30)
+    assert [response.status_code for response in responses] == [202, 202]
+    async with factory() as session:
+        assert await session.scalar(select(func.count(Conversation.id))) == 501
+        assert await session.scalar(select(func.count(ChatMessageOutbox.id))) == 503
+        assert await session.scalar(select(func.count(CampaignRecipient.id))) == 503

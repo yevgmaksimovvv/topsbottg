@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from topsbottg.chat_outbox import IdempotencyConflict, insert_campaign_messages
-from topsbottg.conversations import lock_campaign_conversations
+from topsbottg.conversations import lock_campaign_conversations, provision_campaign_conversations
 from topsbottg.models import (
     CampaignRecipient,
     ChatMessageOutbox,
@@ -175,6 +175,12 @@ async def create_campaign(
     # Resolve order is by user ID. Keep that order across batches so overlapping
     # campaigns acquire the same conversation locks in the same order.
     batch_size = 500
+    # Another campaign may span the same users in a single batch. Inserting a
+    # later conversation while holding an earlier row lock can deadlock with it.
+    for start in range(0, len(recipients), batch_size):
+        await provision_campaign_conversations(
+            session, [row.user_id for row in recipients[start:start + batch_size]],
+        )
     for start in range(0, len(recipients), batch_size):
         batch = recipients[start:start + batch_size]
         conversations = await lock_campaign_conversations(

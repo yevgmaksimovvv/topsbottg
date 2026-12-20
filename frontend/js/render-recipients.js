@@ -136,7 +136,7 @@ function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
     <div class="recipient-details" data-recipient-details="${id}">
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(operationError)}</p>` : ""}
       ${waitingForSnapshot ? '<p role="status">Обновляем реквизиты…</p>' : ""}
-      ${snapshotError && state.paymentStreamInterrupted ? '<p role="status">Связь прервана. Сверим реквизиты после подключения.</p>' : snapshotError ? `<p id="snapshot-check-${id}" role="status">Не удалось обновить реквизиты. <button type="button" class="button button-quiet" data-action="refresh-recipients">Повторить</button></p>` : ""}
+      ${snapshotError && state.paymentStreamInterrupted ? '<p role="status">Связь прервана. Сверим реквизиты после подключения. <button type="button" class="button button-quiet" data-action="reconnect-events">Подключиться снова</button></p>' : snapshotError ? `<p id="snapshot-check-${id}" role="status">Не удалось обновить реквизиты. <button type="button" class="button button-quiet" data-action="refresh-recipients">Повторить</button></p>` : ""}
       ${noSnapshot ? '<p>Реквизиты отсутствуют.</p>' : ""}
       ${details && !waitingForSnapshot && !snapshotError && !noSnapshot ? `<pre>${escapeHtml(details)}</pre>` : ""}
       ${checkMessage ? `<p id="snapshot-check-${id}" role="status">${escapeHtml(checkMessage)}</p>` : ""}

@@ -853,7 +853,7 @@ test("Mini App payout selection", async () => {
     await page.locator('input[data-user-id="2"]').check();
     await page.locator('[data-mobile-view="payouts"]').click();
     await page.locator('.payout-row[data-payout-id="40"]').click();
-    await page.locator("#history-current-context .history-payout-actions").waitFor();
+    await page.locator("#history-current-context .history-payout-menu summary").waitFor();
     for (const width of [320, 359, 390, 768, 1024]) {
       await page.setViewportSize({ width, height: 844 });
       const bounds = await page.locator("#history-current-context").evaluate((context) => {
@@ -2095,7 +2095,7 @@ test("A late payment success does not replace access denial", async () => {
     try {
       await page.locator("#dialog-confirm").click();
       await started;
-      await page.route("**/api/admin/payouts/38?*", (route) =>
+      await page.route("**/api/admin/payouts/38", (route) =>
         route.fulfill({ status: 403, json: { detail: "admin only" } }),
         { times: 1 },
       );
