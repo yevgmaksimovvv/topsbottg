@@ -35,7 +35,7 @@ function barrier() {
   };
 }
 
-async function withApp(theme, scenario, { layout = false, initial = false } = {}) {
+async function withApp(theme, scenario, { layout = false, initial = false, platform } = {}) {
   const frontendRoot = initial && process.env.BROWSER_INITIAL_BASELINE_ROOT
     ? resolve(process.env.BROWSER_INITIAL_BASELINE_ROOT)
     : root;
@@ -66,7 +66,8 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
       res.writeHead(404).end();
     }
   });
-  const engine = layout && process.env.BROWSER_SELECTION_ENGINE === "webkit" ? webkit : chromium;
+  const engine = platform === "ios" || (layout && process.env.BROWSER_SELECTION_ENGINE === "webkit")
+    ? webkit : chromium;
   const browser = await engine.launch();
   try {
     await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -86,10 +87,10 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
     let nextInitialSend;
     let nextInitialPreview;
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.addInitScript(({ colorScheme, layout }) => {
+    await page.addInitScript(({ colorScheme, layout, platform }) => {
       window.Telegram = {
         WebApp: {
-          initData: "test-admin", colorScheme, themeParams: {},
+          initData: "test-admin", colorScheme, platform, themeParams: {},
           safeAreaInset: { bottom: layout ? 24 : 0 },
           ready() {}, expand() {}, onEvent() {},
         },
@@ -100,7 +101,7 @@ async function withApp(theme, scenario, { layout = false, initial = false } = {}
         constructor() { super(); window.testEvents = this; }
         close() { this.readyState = 2; }
       };
-    }, { colorScheme: theme, layout });
+    }, { colorScheme: theme, layout, platform });
     await page.route("https://telegram.org/**", (route) => route.abort());
     await page.route("**/api/**", async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
@@ -308,6 +309,61 @@ async function selectionGeometry(page, width) {
   }
   return layout;
 }
+
+test("iOS group filter accepts another tap after dismissing the native picker", async () => {
+  await withApp("light", async ({ page, choose }) => {
+    const group = page.getByRole("combobox", { name: "Учебная группа" });
+    const usersRequests = [];
+    const requestsUsers = (request) => new URL(request.url()).pathname === "/api/admin/users";
+    page.on("request", (request) => {
+      if (requestsUsers(request)) usersRequests.push(new URL(request.url()).searchParams.get("study_group_id"));
+    });
+    await choose(73);
+    await checkbox(page, 1).check();
+    const requestsBefore = usersRequests.length;
+    await group.evaluate((select) => {
+      window.groupEvents = [];
+      for (const type of ["pointerdown", "blur", "click"]) {
+        select.addEventListener(type, (event) => {
+          window.groupEvents.push([type, event.isTrusted, event.defaultPrevented]);
+        });
+      }
+    });
+    const readEvents = () => page.evaluate(() => window.groupEvents.splice(0));
+    const tap = async () => {
+      await group.tap();
+      return readEvents();
+    };
+    const activation = [["pointerdown", true, false], ["click", true, false]];
+    assert.deepEqual(await tap(), activation, "ordinary first activation");
+
+    // Headless WebKit cannot dismiss the iPhone system picker. Model the DOM focus it leaves.
+    await group.focus();
+    await group.dispatchEvent("pointerdown", { pointerType: "mouse", bubbles: true });
+    assert.deepEqual(await readEvents(), [["pointerdown", false, false]], "mouse preserves focus");
+    const evidence = process.env.BROWSER_EVIDENCE_DIR;
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await page.screenshot({ path: resolve(evidence, "iphone-group-picker.png") });
+    }
+    const reactivation = [["blur", true, false], ...activation];
+    assert.deepEqual(await tap(), reactivation, "dismissal without change");
+    assert.equal(await group.inputValue(), "");
+    assert.equal(usersRequests.length, requestsBefore);
+
+    await Promise.all([
+      page.waitForResponse((response) =>
+        requestsUsers(response.request()) && new URL(response.url()).searchParams.get("study_group_id") === "8"),
+      group.selectOption("8"),
+    ]);
+    await group.focus();
+    await readEvents();
+    assert.deepEqual(await tap(), reactivation, "dismissal after choosing a group");
+    assert.equal(await group.inputValue(), "8");
+    assert.deepEqual(usersRequests.slice(requestsBefore), ["8"]);
+    assert.ok(await checkbox(page, 1).isChecked());
+  }, { layout: true, platform: "ios" });
+});
 
 for (const theme of ["light", "dark"]) {
   test(`selection layout comparison in ${theme}`, async () => {
