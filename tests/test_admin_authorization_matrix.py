@@ -64,6 +64,7 @@ ADMIN_ROUTES = [
         "status": "draft", "period_label": "01.11 – 07.11", "unfinished_recipient_count": 0,
     }),
     ("POST", "/api/admin/payouts/10/recipients/20/retry", None),
+    ("POST", "/api/admin/payouts/10/recipients/20/retry-delivery", {"expected_retry_count": 0}),
     ("GET", "/api/admin/payouts/10/recipients", None),
     ("POST", "/api/admin/payouts/10/recipients/20/mark-paid", {
         "expected_snapshot_version": 1,

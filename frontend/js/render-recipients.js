@@ -64,6 +64,15 @@ const retryTimeFormat = new Intl.DateTimeFormat("ru-RU", {
   timeZoneName: "short",
 });
 
+let retryDeadlineTimer;
+
+export function canRetryRecipient(recipient, payoutStatus, now = Date.now()) {
+  return ["sending", "partially_failed"].includes(payoutStatus) &&
+    recipient?.status === "failed" && Number.isSafeInteger(recipient.delivery_retry_count) &&
+    (recipient.failure_code === "local_error" ||
+      (recipient.failure_code === "rate_limited" && Date.parse(recipient.retry_not_before) <= now));
+}
+
 function deliveryDetails(recipient, payoutIsFinal) {
   if (recipient.status === "failed") {
     switch (recipient.failure_code) {
@@ -91,7 +100,7 @@ function deliveryDetails(recipient, payoutIsFinal) {
   return "";
 }
 
-function renderRow(recipient, payoutStatus, copiedVersion) {
+function renderRow(recipient, payoutStatus, copiedVersion, retryAvailable) {
   const id = Number(recipient.id);
   const expanded = state.expandedRecipients.has(id);
   const details = paymentSnapshotText(recipient.payment_profile_snapshot);
@@ -124,7 +133,9 @@ function renderRow(recipient, payoutStatus, copiedVersion) {
       ${operationError ? `<p class="field-error" role="alert">${escapeHtml(operationError)}</p>` : ""}
       ${details ? `<pre>${escapeHtml(details)}</pre>` : ""}
       ${deliveryDetails(recipient, payoutIsFinal)}${paidNote}${noSnapshot}
+      ${Number.isSafeInteger(recipient.delivery_retry_count) && (recipient.status === "failed" || recipient.delivery_retry_count > 0) ? `<p>Повторов доставки: ${recipient.delivery_retry_count}</p>` : ""}
       <div class="recipient-actions">
+        ${retryAvailable ? `<button type="button" class="button button-quiet" data-action="retry-recipient" data-recipient-id="${id}" ${state.loading.retryRecipient || state.loading.recipients || state.recipientsLoadError ? "disabled" : ""}>Повторить отправку уведомления</button>` : ""}
         ${details ? `<button type="button" class="button button-quiet" data-copy-recipient="${id}" aria-disabled="${state.loading.copyRecipientPhone}">Копировать телефон</button>` : ""}
         ${canCheckSnapshot ? `<button type="button" class="button button-quiet" data-action="check-recipient-snapshot" data-recipient-id="${id}" aria-describedby="snapshot-check-${id}" aria-disabled="${state.loading.recipients}">Сверить реквизиты</button>` : ""}
       </div>
@@ -170,7 +181,9 @@ export function renderRecipientsInto() {
   if (stateLabel) {
     stateLabel.classList.toggle("is-empty", noPayout);
     if (noPayout) {
-      stateLabel.innerHTML = '<button type="button" class="button button-quiet" data-action="open-history">Открыть историю</button>';
+      if (!stateLabel.firstElementChild) {
+        stateLabel.innerHTML = '<button type="button" class="button button-quiet" data-action="open-history">Открыть историю</button>';
+      }
     } else {
       stateLabel.textContent = state.loading.recipients && !state.recipients.length
         ? "\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u043f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b\u0435\u0439\u2026"
@@ -190,6 +203,9 @@ export function renderRecipientsInto() {
   if (rebuild) root.replaceChildren();
 
   const recipients = visibleRecipients();
+  const now = Date.now();
+  let nextRetry = Infinity;
+  clearTimeout(retryDeadlineTimer);
   const wanted = new Set(recipients.map((recipient) => String(Number(recipient.id))));
   for (const row of [...root.querySelectorAll(":scope > [data-recipient-row]")]) {
     if (!wanted.has(row.dataset.recipientRow)) row.remove();
@@ -203,6 +219,10 @@ export function renderRecipientsInto() {
     const id = String(Number(recipient.id));
     let row = existingRows.get(id);
     const expanded = state.expandedRecipients.has(Number(id));
+    const retryAvailable = canRetryRecipient(recipient, payoutStatus, now);
+    if (!retryAvailable && canRetryRecipient(recipient, payoutStatus, Infinity)) {
+      nextRetry = Math.min(nextRetry, Date.parse(recipient.retry_not_before));
+    }
     const lastCopy = state.lastCopiedRecipientSnapshot;
     const copiedVersion = lastCopy?.recipientId === Number(id) ? lastCopy.version : undefined;
     const signature = JSON.stringify({
@@ -216,12 +236,14 @@ export function renderRecipientsInto() {
       snapshotLoading: expanded && state.loading.recipients,
       copyLoading: expanded && state.loading.copyRecipientPhone,
       snapshotLoadError: expanded && state.recipientsLoadError,
+      retryAvailable,
+      retryDisabled: retryAvailable && Boolean(state.loading.retryRecipient || state.loading.recipients || state.recipientsLoadError),
       markPaidLoading:
         state.loading.markPaid && state.loadingRecipientId === Number(id),
     });
     if (!row) {
       const template = document.createElement("template");
-      template.innerHTML = renderRow(recipient, payoutStatus, copiedVersion);
+      template.innerHTML = renderRow(recipient, payoutStatus, copiedVersion, retryAvailable);
       row = template.content.firstElementChild;
       root.append(row);
     } else if (row.dataset.renderSignature !== signature) {
@@ -237,7 +259,7 @@ export function renderRecipientsInto() {
         active && "selectionStart" in active
           ? [active.selectionStart, active.selectionEnd]
           : null;
-      const markup = renderRow(recipient, payoutStatus, copiedVersion);
+      const markup = renderRow(recipient, payoutStatus, copiedVersion, retryAvailable);
       row.innerHTML = markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</article>"));
       if (focusKey.length) {
         const selector = focusKey
@@ -257,6 +279,9 @@ export function renderRecipientsInto() {
     const current = root.children[index];
     if (current !== row) root.insertBefore(row, current || null);
   });
+  if (Number.isFinite(nextRetry)) {
+    retryDeadlineTimer = setTimeout(renderRecipients, Math.min(nextRetry - now, 2_147_483_647));
+  }
   root.dataset.renderPayoutId = payoutId;
   root.dataset.renderFilter = filter;
   if (state.activeMobileView === "recipients" && window.scrollY !== scrollY)

@@ -61,6 +61,7 @@ from topsbottg.schemas import (
     PayoutUpdate,
     RecipientOut,
     ReplyOut,
+    RetryRecipientIn,
     SendAdditionalPayoutIn,
     StudyGroupOut,
     UserOut,
@@ -269,6 +270,7 @@ def serialize_recipient(recipient: PayoutRecipient, *, latest_reply: PaymentRepl
         failed_at=recipient.failed_at,
         failure_reason=failure.message if failure else None,
         failure_code=failure,
+        delivery_retry_count=recipient.delivery_retry_count,
         retry_not_before=(
             recipient.delivery_retry_not_before if failure is PayoutDeliveryFailure.rate_limited else None
         ),
@@ -1352,14 +1354,14 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             confirmation=confirmation, init_data=x_telegram_init_data,
         )
 
-    @app.post("/api/admin/payouts/{payout_id}/recipients/{recipient_id}/retry")
-    async def admin_retry_recipient(
+    async def queue_recipient_retry(
         payout_id: int,
         recipient_id: int,
-        session: AsyncSession = Depends(get_session),
-        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        expected_retry_count: int | None,
+        session: AsyncSession,
+        init_data: str | None,
     ) -> RecipientOut:
-        telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        telegram_id = await _require_admin(init_data, settings, session)
         log_event(
             logger,
             "INFO",
@@ -1369,19 +1371,27 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             payout_id=payout_id,
             recipient_id=recipient_id,
         )
-        recipient = await session.scalar(
-            select(PayoutRecipient)
-            .where(PayoutRecipient.id == recipient_id, PayoutRecipient.payout_id == payout_id)
-        )
-        if recipient is None:
-            raise HTTPException(status_code=404, detail="recipient not found")
-        try:
-            recipient = await retry_failed_recipient(session, recipient, actor_telegram_id=telegram_id)
-        except PayoutDeliveryRetryConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await session.commit()
+        async with payout_send_lock(payout_id, session):
+            # Match the payout lifecycle lock order. Revocation can finish while this row is busy.
+            await session.scalar(select(Payout.id).where(Payout.id == payout_id).with_for_update())
+            await _require_admin(init_data, settings, session, lock_grant=True)
+            recipient = await session.scalar(
+                select(PayoutRecipient)
+                .where(PayoutRecipient.id == recipient_id, PayoutRecipient.payout_id == payout_id)
+            )
+            if recipient is None:
+                raise HTTPException(status_code=404, detail="recipient not found")
+            try:
+                recipient = await retry_failed_recipient(
+                    session,
+                    recipient,
+                    actor_telegram_id=telegram_id,
+                    expected_retry_count=expected_retry_count,
+                )
+            except PayoutDeliveryRetryConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         log_event(
             logger,
             "INFO",
@@ -1393,6 +1403,28 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             result_status=recipient.status,
         )
         return serialize_recipient(recipient)
+
+    @app.post("/api/admin/payouts/{payout_id}/recipients/{recipient_id}/retry")
+    async def admin_retry_recipient(
+        payout_id: int,
+        recipient_id: int,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> RecipientOut:
+        return await queue_recipient_retry(payout_id, recipient_id, None, session, x_telegram_init_data)
+
+    # A previous API version must reject the new path without ignoring its confirmation snapshot.
+    @app.post("/api/admin/payouts/{payout_id}/recipients/{recipient_id}/retry-delivery")
+    async def admin_retry_recipient_with_confirmation(
+        payout_id: int,
+        recipient_id: int,
+        payload: RetryRecipientIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> RecipientOut:
+        return await queue_recipient_retry(
+            payout_id, recipient_id, payload.expected_retry_count, session, x_telegram_init_data,
+        )
 
     @app.get("/api/admin/payouts/{payout_id}/recipients")
     async def admin_payout_recipients(
