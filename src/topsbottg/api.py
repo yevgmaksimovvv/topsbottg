@@ -42,6 +42,7 @@ from topsbottg.models import (
     Payout,
     PayoutDeliveryFailure,
     PayoutRecipient,
+    PayoutSendReceipt,
     PayoutStatus,
     StudyGroup,
     User,
@@ -57,6 +58,7 @@ from topsbottg.schemas import (
     PayoutOut,
     PayoutSendPreviewIn,
     PayoutSendPreviewOut,
+    PayoutSendReceiptOut,
     PayoutSendSelectedIn,
     PayoutUpdate,
     RecipientOut,
@@ -77,6 +79,7 @@ from topsbottg.services import (
     PayoutLifecycleConflict,
     PayoutNoticesTooLong,
     PayoutRecipientSetConflict,
+    PayoutSendKeyConflict,
     SnapshotVersionConflict,
     add_recipients,
     cancel_payout,
@@ -1191,15 +1194,25 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             raise HTTPException(status_code=409, detail="payout can only be sent from draft")
         return await preview_payout_send(session, payout_id, payload.user_ids)
 
-    @app.post("/api/admin/payouts/{payout_id}/send-selected")
-    async def admin_send_selected_payout(
+    async def perform_selected_payout_send(
         payout_id: int,
         payload: PayoutSendSelectedIn,
-        session: AsyncSession = Depends(get_session),
-        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ) -> dict[str, object]:
+        session: AsyncSession,
+        x_telegram_init_data: str | None,
+        idempotency_key: str | None,
+        *,
+        versioned: bool,
+    ) -> PayoutSendReceiptOut | dict[str, object]:
         telegram_id = await _require_admin(x_telegram_init_data, settings, session)
+        if versioned and idempotency_key is None:
+            raise HTTPException(status_code=400, detail="payout_send_key_required")
+        if idempotency_key is not None and (
+            not 1 <= len(idempotency_key) <= 128
+            or any(not 33 <= ord(char) <= 126 for char in idempotency_key)
+        ):
+            raise HTTPException(status_code=400, detail="invalid_payout_send_key")
+        if versioned and payload.confirmed_user_ids is None:
+            raise HTTPException(status_code=422, detail="payout_send_confirmation_required")
         log_event(
             logger,
             "INFO",
@@ -1209,17 +1222,22 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
             payout_id=payout_id,
             recipients_count=len(payload.user_ids),
         )
-        # Idempotency-Key сейчас не дедуплицирует повторные запросы отправки.
         if not 1 <= payout_id <= 2**31 - 1:
             raise HTTPException(status_code=404, detail="payout not found")
         try:
-            payout = await send_selected_payout(
+            result = await send_selected_payout(
                 session,
                 payout_id,
                 actor_telegram_id=telegram_id,
                 user_ids=payload.user_ids,
                 confirmed_user_ids=payload.confirmed_user_ids,
+                owner_ids=settings.admin_ids_set,
+                idempotency_key=idempotency_key,
             )
+        except AccessDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except PayoutSendKeyConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="payout not found") from exc
         except PayoutRecipientSetConflict as exc:
@@ -1229,6 +1247,9 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await session.commit()
+        if isinstance(result, PayoutSendReceipt):
+            return PayoutSendReceiptOut(payout_id=payout_id, recipient_count=result.recipient_count)
+        payout = result
         await session.refresh(payout)
         recipients = await get_payout_recipients(session, payout_id)
         log_event(
@@ -1243,6 +1264,30 @@ def create_app(settings: Settings, session_factory, *, broadcaster=None, lifespa
         )
         replies = await get_latest_replies_for_recipients(session, [recipient.id for recipient in recipients])
         return serialize_payout_snapshot(payout, recipients, replies)
+
+    @app.post("/api/admin/payouts/{payout_id}/send-selected")
+    async def admin_send_selected_payout(
+        payout_id: int,
+        payload: PayoutSendSelectedIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> PayoutSendReceiptOut | dict[str, object]:
+        return await perform_selected_payout_send(
+            payout_id, payload, session, x_telegram_init_data, idempotency_key, versioned=False
+        )
+
+    @app.post("/api/admin/payouts/{payout_id}/send-selected-v2", response_model=PayoutSendReceiptOut)
+    async def admin_send_selected_payout_v2(
+        payout_id: int,
+        payload: PayoutSendSelectedIn,
+        session: AsyncSession = Depends(get_session),
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> PayoutSendReceiptOut | dict[str, object]:
+        return await perform_selected_payout_send(
+            payout_id, payload, session, x_telegram_init_data, idempotency_key, versioned=True
+        )
 
     @app.post("/api/admin/payouts/{payout_id}/send-additional")
     async def admin_send_additional_payout(
