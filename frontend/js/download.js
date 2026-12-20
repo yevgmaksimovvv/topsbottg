@@ -69,6 +69,10 @@ async function receiveDocument() {
     });
     ticket = "";
     const response = await request;
+    if (response.status === 413) {
+      statusNode.textContent = "Документ превышает допустимый размер.";
+      return;
+    }
     if (response.status === 403) {
       statusNode.textContent = "Срок ссылки истёк или она уже использована. " + reopen;
       return;

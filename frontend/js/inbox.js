@@ -15,6 +15,11 @@ const inbox = {
   listLoading: false,
   listError: "",
   listController: null,
+  listDepth: 1,
+  listRetry: null,
+  listAnchor: null,
+  listRefreshTimer: null,
+  listRefreshPending: false,
   summaryController: null,
   summaryRequest: 0,
   historyController: null,
@@ -58,6 +63,7 @@ const inbox = {
   mediaSizes: new Map(),
   mediaRequests: new Map(),
   mediaErrors: new Map(),
+  oversizedMedia: new Set(),
   documentDownloads: new Map(),
   lastDocumentDownloadId: null,
   mediaObserver: null,
@@ -84,7 +90,10 @@ const statusText = {
   failed: "Ошибка отправки",
 };
 const key = () => window.crypto?.randomUUID?.() || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+// A fixed window batches a live burst without waiting for the stream to go quiet.
+const LIST_REFRESH_MS = 100;
+const CONVERSATION_PAGE_SIZE = 50;
+const MAX_ATTACHMENT_BYTES = 20_000_000;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ITEMS = 8;
@@ -96,10 +105,16 @@ const FILE_TYPES = new Set([
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ...PHOTO_TYPES, "audio/ogg",
 ]);
-const fileSize = (size) => size == null ? "" :
-  (size < 1024 ? size + " Б" :
-    size < 1024 * 1024 ? (size / 1024).toFixed(1) + " КБ" :
-      (size / (1024 * 1024)).toFixed(1) + " МБ");
+const bytesFormat = new Intl.NumberFormat("ru-RU");
+function fileSize(size, kind, limit = MAX_ATTACHMENT_BYTES) {
+  if (size == null) return "";
+  if (size > limit) return bytesFormat.format(size) + " Б";
+  const photo = kind === "photo";
+  const base = photo ? 1024 : 1000;
+  if (size < base) return size + " Б";
+  if (size < base * base) return (size / base).toFixed(1) + (photo ? " КиБ" : " КБ");
+  return (size / (base * base)).toFixed(1) + (photo ? " МиБ" : " МБ");
+}
 const fileKind = (file) => PHOTO_TYPES.has(file.type) ? "photo" :
   file.type === "audio/ogg" ? "voice" : "document";
 
@@ -171,6 +186,7 @@ function clearMedia() {
   inbox.mediaUrls.clear();
   inbox.mediaSizes.clear();
   inbox.mediaErrors.clear();
+  inbox.oversizedMedia.clear();
   inbox.viewerPendingId = null;
   const viewer = el("inbox-photo-viewer");
   if (viewer?.open) viewer.close();
@@ -259,6 +275,8 @@ function renderGroups() {
 function renderConversations() {
   const list = el("inbox-conversations");
   if (!list) return;
+  const focusedId = document.activeElement?.dataset.inboxConversation;
+  const anchor = rememberListPosition();
   list.innerHTML = inbox.conversations.map((item) => {
     const user = item.user || {};
     const last = item.last_message;
@@ -273,48 +291,152 @@ function renderConversations() {
       (unread ? '<span class="inbox-count" aria-label="Непрочитанных: ' + unread + '">' + (unread > 99 ? "99+" : unread) + '</span>' : "") +
       '</span></button>';
   }).join("");
+  restoreListPosition(anchor);
+  if (focusedId) {
+    const row = list.querySelector('[data-inbox-conversation="' + focusedId + '"]');
+    const viewport = list.getBoundingClientRect();
+    const bounds = row?.getBoundingClientRect();
+    // Transfer to the list itself when retaining focus would leave Enter acting on a hidden row.
+    const target = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom ? row : list;
+    target.focus({ preventScroll: true });
+  }
+}
+
+function rememberListPosition() {
+  const list = el("inbox-conversations");
+  if (el("inbox-list-screen").hidden) return inbox.listAnchor;
+  const top = list.getBoundingClientRect().top;
+  const row = list.scrollTop > 0
+    ? [...list.children].find((item) => item.getBoundingClientRect().bottom > top)
+    : null;
+  inbox.listAnchor = {
+    id: row?.dataset.inboxConversation,
+    offset: row ? row.getBoundingClientRect().top - top : 0,
+    scrollTop: list.scrollTop,
+  };
+  return inbox.listAnchor;
+}
+
+function restoreListPosition(anchor) {
+  if (!anchor || el("inbox-list-screen").hidden) return;
+  const list = el("inbox-conversations");
+  const row = list.querySelector('[data-inbox-conversation="' + anchor.id + '"]');
+  list.scrollTop = row
+    ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset
+    : anchor.scrollTop;
+}
+
+function paintListStatus() {
   const more = el("inbox-more");
   more?.classList.toggle("hidden", !inbox.nextCursor);
   if (more) more.disabled = inbox.listLoading;
   el("inbox-list-retry")?.classList.toggle("hidden", !inbox.listError);
   status("inbox-list-status", inbox.listLoading
-    ? "Загружаем диалоги…"
+    ? (inbox.conversations.length ? "" : "Загружаем диалоги…")
     : inbox.listError || (inbox.conversations.length ? "" : "Диалогов пока нет."));
 }
 
-async function loadConversations(reset = false) {
-  if (!inbox.client || (inbox.listLoading && !reset)) return;
-  const generation = ++inbox.listRequest;
+function clearListRefresh() {
+  clearTimeout(inbox.listRefreshTimer);
+  inbox.listRefreshTimer = null;
+  inbox.listRefreshPending = false;
+}
+
+function scheduleListRefresh() {
+  inbox.listRefreshPending = true;
+  if (inbox.listLoading || inbox.listRefreshTimer !== null) return;
+  inbox.listRefreshTimer = window.setTimeout(() => {
+    inbox.listRefreshTimer = null;
+    if (inbox.listRefreshPending && (!el("inbox-list-screen")?.hidden || inbox.current)) {
+      void loadConversations();
+    }
+  }, LIST_REFRESH_MS);
+}
+
+function cancelListRequest() {
+  ++inbox.listRequest;
   inbox.listController?.abort();
+  inbox.listController = null;
+  inbox.listLoading = false;
+  clearTimeout(inbox.searchTimer);
+  clearListRefresh();
+}
+
+function resetList({ debounce = false } = {}) {
+  cancelListRequest();
+  inbox.conversations = [];
+  inbox.nextCursor = null;
+  inbox.listDepth = 1;
+  inbox.listError = "";
+  inbox.listRetry = null;
+  inbox.listAnchor = null;
+  el("inbox-conversations").replaceChildren();
+  if (debounce) {
+    inbox.listLoading = true;
+    paintListStatus();
+    inbox.searchTimer = window.setTimeout(() => {
+      inbox.listLoading = false;
+      void loadConversations();
+    }, SEARCH_DEBOUNCE_MS);
+  } else {
+    void loadConversations();
+  }
+}
+
+async function loadConversations(mode = "refresh", depth = inbox.listDepth + Number(mode === "more")) {
+  if (!inbox.client || !isOpen() || inbox.listLoading || (mode === "more" && !inbox.nextCursor)) return;
+  const generation = ++inbox.listRequest;
+  const client = inbox.client;
   const controller = new AbortController();
   inbox.listController = controller;
-  const client = inbox.client;
-  const query = inbox.query;
-  const group = inbox.group;
-  const cursor = reset ? null : inbox.nextCursor;
-  if (reset) {
-    inbox.conversations = [];
-    inbox.nextCursor = null;
-  }
+  const options = { query: inbox.query, study_group_id: inbox.group, limit: CONVERSATION_PAGE_SIZE,
+    signal: controller.signal };
+  const isCurrent = () => generation === inbox.listRequest && client === inbox.client &&
+    !controller.signal.aborted && isOpen();
+
+  if (mode === "refresh") clearListRefresh();
   inbox.listLoading = true;
   inbox.listError = "";
-  renderConversations();
+  paintListStatus();
   try {
-    const response = await client.conversations({ query, study_group_id: group, cursor, limit: 50, signal: controller.signal });
-    if (generation !== inbox.listRequest || controller.signal.aborted || client !== inbox.client || !isOpen()) return;
-    const byId = new Map((reset ? [] : inbox.conversations).map((item) => [item.id, item]));
-    for (const item of response.items || []) byId.set(item.id, item);
+    const append = mode === "more";
+    let restarted = false;
+    let cursor = append ? inbox.nextCursor : null;
+    let pagesLeft = append ? 1 : depth;
+    let byId = new Map((append ? inbox.conversations : []).map((item) => [item.id, item]));
+    do {
+      try {
+        const response = await client.conversations({ ...options, cursor });
+        if (!isCurrent()) return;
+        for (const item of response.items || []) byId.set(item.id, item);
+        cursor = response.next_cursor ?? null;
+        pagesLeft = cursor ? pagesLeft - 1 : 0;
+      } catch (error) {
+        if (!isCurrent() || restarted || !cursor ||
+            error?.status !== 422 || error.message !== "invalid cursor") throw error;
+        // An expired cursor cannot be combined with rows from a new snapshot.
+        restarted = true;
+        mode = "refresh";
+        cursor = null;
+        pagesLeft = depth;
+        byId = new Map();
+      }
+    } while (pagesLeft > 0);
     inbox.conversations = [...byId.values()];
-    inbox.nextCursor = response.next_cursor ?? null;
+    inbox.nextCursor = cursor;
+    inbox.listDepth = depth;
+    renderConversations();
   } catch (error) {
-    if (generation === inbox.listRequest && client === inbox.client && !isAbort(error)) {
-      if (!handleRequestError(error)) inbox.listError = error?.message || "Не удалось загрузить диалоги.";
+    if (isCurrent() && !isAbort(error) && !handleRequestError(error)) {
+      inbox.listError = error?.message || "Не удалось загрузить диалоги.";
+      inbox.listRetry = { mode, depth };
     }
   } finally {
-    if (inbox.listController === controller) inbox.listController = null;
-    if (generation === inbox.listRequest && client === inbox.client) {
+    if (isCurrent()) {
+      inbox.listController = null;
       inbox.listLoading = false;
-      renderConversations();
+      paintListStatus();
+      if (inbox.listRefreshPending) scheduleListRefresh();
     }
   }
 }
@@ -380,8 +502,8 @@ async function loadNewUsers(reset = false) {
 }
 
 function showNewDialog() {
-  ++inbox.listRequest;
-  inbox.listController?.abort();
+  rememberListPosition();
+  cancelListRequest();
   inbox.newQuery = "";
   inbox.newGroup = "";
   inbox.newUsers = [];
@@ -400,7 +522,7 @@ function showNewDialog() {
   el("inbox-new-search").focus();
 }
 
-function showList() {
+function showList({ reset = false } = {}) {
   leaveCampaignScreens();
   clearDocumentDownloads();
   ++inbox.historyRequest;
@@ -416,14 +538,18 @@ function showList() {
   inbox.messages = [];
   inbox.seenIncoming.clear();
   inbox.replyTo = null;
+  const anchor = inbox.listAnchor;
   el("inbox-list-screen").hidden = false;
+  restoreListPosition(anchor);
   el("inbox-history-screen").hidden = true;
   el("inbox-new-screen").hidden = true;
   el("inbox-new").hidden = false;
   el("inbox-back").hidden = true;
   el("inbox-title").textContent = "Сообщения";
   el("inbox-search")?.focus();
-  void loadConversations(true);
+  if (reset) resetList();
+  else if (inbox.listLoading) scheduleListRefresh();
+  else void loadConversations();
   void loadSummary();
 }
 
@@ -454,6 +580,10 @@ function messageClock(value) {
     : new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
+function attachmentTooLarge(id, attachment) {
+  return inbox.oversizedMedia.has(id) || attachment?.size > MAX_ATTACHMENT_BYTES;
+}
+
 function mediaMarkup(message) {
   const attachment = message.attachment;
   if (!attachment) return "";
@@ -461,11 +591,12 @@ function mediaMarkup(message) {
   const kind = attachment.kind || message.kind;
   const name = attachment.filename || (kind === "voice" ? "Голосовое сообщение" :
     kind === "photo" ? "Фотография" : "Документ");
-  const size = fileSize(attachment.size);
+  const size = fileSize(attachment.size, kind);
   const meta = size ? " · " + size : "";
-  const unavailable = !attachment.available || !Number.isSafeInteger(id) || id <= 0;
-  const error = inbox.mediaErrors.get(id);
-  const download = inbox.documentDownloads.get(id);
+  const tooLarge = attachmentTooLarge(id, attachment);
+  const unavailable = tooLarge || !attachment.available || !Number.isSafeInteger(id) || id <= 0;
+  const error = unavailable ? null : inbox.mediaErrors.get(id);
+  const download = unavailable ? null : inbox.documentDownloads.get(id);
   let content;
   if (kind === "photo" && !unavailable) {
     content = '<button type="button" class="inbox-photo-button" data-inbox-view-photo="' + id +
@@ -488,8 +619,11 @@ function mediaMarkup(message) {
       action + text(name) + text(meta) + '</button>';
   } else {
     content = '<span class="inbox-media-unavailable">' + text(name) + text(meta) +
-      (message.delivery_status === "queued" || message.delivery_status === "sending"
-        ? " · Ожидает отправки" : " · Недоступно") + '</span>';
+      (inbox.oversizedMedia.has(id)
+        ? ' · <span role="status">Файл превышает допустимый размер.</span>'
+        : tooLarge ? " · Недоступно по размеру"
+          : message.delivery_status === "queued" || message.delivery_status === "sending"
+            ? " · Ожидает отправки" : " · Недоступно") + '</span>';
   }
   return '<div class="inbox-attachment">' + content +
     (error ? '<div class="inbox-media-error" role="status">' + text(error) +
@@ -537,7 +671,7 @@ async function downloadDocument(message, focusFrom) {
   const id = Number(message.id);
   const client = inbox.client;
   const conversationId = inbox.current?.id;
-  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
+  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available || attachmentTooLarge(id, message.attachment) ||
       !client || !isOpen() || conversationId !== message.conversation_id) return;
   const update = () => {
     const active = document.activeElement;
@@ -580,7 +714,8 @@ async function downloadDocument(message, focusFrom) {
   } catch (error) {
     if (!isCurrent() || isAbort(error) || handleRequestError(error)) return;
     inbox.documentDownloads.delete(id);
-    inbox.mediaErrors.set(id, error?.status === 404 ? "Файл больше недоступен." :
+    if (error?.status === 413) inbox.oversizedMedia.add(id);
+    else inbox.mediaErrors.set(id, error?.status === 404 ? "Файл больше недоступен." :
       "Не удалось получить ссылку на документ.");
     update();
   }
@@ -624,7 +759,7 @@ function openDocumentInBrowser(id, download, webApp, update) {
 
 async function loadMedia(message, { download = false, focusFrom = null } = {}) {
   const id = Number(message.id);
-  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available ||
+  if (!Number.isSafeInteger(id) || id <= 0 || !message.attachment?.available || attachmentTooLarge(id, message.attachment) ||
       !inbox.client || inbox.mediaRequests.has(id)) return;
   if (!download && inbox.mediaUrls.has(id)) {
     touchMedia(id);
@@ -663,11 +798,10 @@ async function loadMedia(message, { download = false, focusFrom = null } = {}) {
     if (controller.signal.aborted || isAbort(error)) return;
     if (handleRequestError(error)) return;
     if (inbox.current?.id !== conversationId || client !== inbox.client) return;
-    const label = error?.status === 413 ? "Файл превышает допустимый размер." :
-      error?.status === 415 ? "Формат файла не поддерживается." :
-        error?.status === 404 ? "Файл больше недоступен." :
-          error?.message || "Не удалось загрузить файл.";
-    inbox.mediaErrors.set(id, label);
+    if (error?.status === 413) inbox.oversizedMedia.add(id);
+    else inbox.mediaErrors.set(id, error?.status === 415 ? "Формат файла не поддерживается." :
+      error?.status === 404 ? "Файл больше недоступен." :
+        error?.message || "Не удалось загрузить файл.");
     renderHistory({ preserveScroll: true, focusFrom });
   } finally {
     if (inbox.mediaRequests.get(id) === controller) inbox.mediaRequests.delete(id);
@@ -686,7 +820,7 @@ function renderFilePreview() {
   const { file, kind } = inbox.draftFile;
   const name = document.createElement("span");
   name.textContent = (kind === "photo" ? "Фото: " : kind === "voice" ? "Голосовое: " : "Файл: ") +
-    file.name + " · " + fileSize(file.size);
+    file.name + " · " + fileSize(file.size, kind, maxUploadBytes(kind));
   const remove = document.createElement("button");
   remove.type = "button";
   remove.textContent = "×";
@@ -738,7 +872,11 @@ function reconcileHistory(list, markup, focusFrom) {
       if (comparable.outerHTML === proposed.outerHTML) node = previous;
     }
     if (node !== previous && previous) {
-      if (oldMedia?.contains(active) && active.hasAttribute("data-inbox-download")) {
+      if (active === previous ||
+          (oldMedia?.contains(active) && newMedia?.querySelector(".inbox-media-unavailable"))) {
+        focusFrom = active;
+        focusTo = proposed;
+      } else if (oldMedia?.contains(active) && active.hasAttribute("data-inbox-download")) {
         focusFrom = active;
         focusTo = proposed.querySelector("[data-inbox-download]");
       } else if (focusFrom && previous.contains(focusFrom)) {
@@ -978,6 +1116,7 @@ function reconcileFocusedHistory() {
 }
 
 async function openConversation(conversation) {
+  rememberListPosition();
   ++inbox.newRequest;
   inbox.newController?.abort();
   clearTimeout(inbox.newSearchTimer);
@@ -1120,7 +1259,13 @@ function normalizedFile(file) {
 }
 
 function maxUploadBytes(kind) {
-  return kind === "photo" ? MAX_PHOTO_BYTES : MAX_UPLOAD_BYTES;
+  return kind === "photo" ? MAX_PHOTO_BYTES : MAX_ATTACHMENT_BYTES;
+}
+
+function fileTooLargeText(kind) {
+  return kind === "photo"
+    ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
+    : "Файл превышает 20 МБ. Выберите файл меньшего размера.";
 }
 
 function chooseAttachment(file) {
@@ -1130,9 +1275,7 @@ function chooseAttachment(file) {
   status("inbox-file-status", "");
   if (!inbox.draftFile) return;
   if (inbox.draftFile.file.size > maxUploadBytes(inbox.draftFile.kind)) {
-    status("inbox-file-status", inbox.draftFile.kind === "photo"
-      ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
-      : "Файл превышает 20 МиБ. Выберите файл меньшего размера.");
+    status("inbox-file-status", fileTooLargeText(inbox.draftFile.kind));
   } else if (!FILE_TYPES.has(inbox.draftFile.file.type)) {
     status("inbox-file-status", "Формат файла не поддерживается.");
   }
@@ -1142,9 +1285,7 @@ function sendAttachment(caption, replyTo = null) {
   if (!inbox.client || !inbox.current || !inbox.draftFile || inbox.sending) return;
   const { file, kind } = inbox.draftFile;
   if (file.size > maxUploadBytes(kind)) {
-    status("inbox-file-status", kind === "photo"
-      ? "Фото превышает 10 МиБ. Выберите файл меньшего размера."
-      : "Файл превышает 20 МиБ. Выберите файл меньшего размера.");
+    status("inbox-file-status", fileTooLargeText(kind));
     return;
   }
   if (!FILE_TYPES.has(file.type)) {
@@ -1230,7 +1371,7 @@ function openInbox() {
   back?.onClick?.(inbox.backHandler);
   back?.show?.();
   renderGroups();
-  showList();
+  showList({ reset: true });
 }
 
 function navigateBack() {
@@ -1248,13 +1389,12 @@ function closeInbox() {
 
 function cleanup() {
   leaveCampaignScreens();
-  ++inbox.listRequest;
+  cancelListRequest();
   ++inbox.historyRequest;
   ++inbox.summaryRequest;
   ++inbox.openRequest;
   cancelRequests();
   inbox.openingUser = false;
-  clearTimeout(inbox.searchTimer);
   clearTimeout(inbox.newSearchTimer);
   const back = telegramWebApp()?.BackButton;
   if (inbox.backHandler) back?.offClick?.(inbox.backHandler);
@@ -1343,19 +1483,30 @@ export function bindInbox() {
   dialog()?.addEventListener("close", cleanup);
   el("inbox-search")?.addEventListener("input", (event) => {
     inbox.query = event.target.value;
-    ++inbox.listRequest;
-    clearTimeout(inbox.searchTimer);
-    inbox.searchTimer = window.setTimeout(() => void loadConversations(true), SEARCH_DEBOUNCE_MS);
+    resetList({ debounce: true });
   });
   el("inbox-group")?.addEventListener("change", (event) => {
     inbox.group = event.target.value;
-    ++inbox.listRequest;
-    clearTimeout(inbox.searchTimer);
-    void loadConversations(true);
+    resetList();
   });
-  el("inbox-more")?.addEventListener("click", () => void loadConversations());
-  el("inbox-list-retry")?.addEventListener("click", () => void loadConversations(true));
+  el("inbox-more")?.addEventListener("click", () => void loadConversations("more"));
+  el("inbox-list-retry")?.addEventListener("click", () => {
+    if (inbox.listRetry) void loadConversations(inbox.listRetry.mode, inbox.listRetry.depth);
+  });
   el("inbox-older")?.addEventListener("click", () => void loadMessages({ older: true }));
+  el("inbox-conversations")?.addEventListener("keydown", (event) => {
+    const list = event.currentTarget;
+    if (event.target !== list || event.key !== "Tab" || event.shiftKey) return;
+    const viewport = list.getBoundingClientRect();
+    const row = [...list.children].find((item) => {
+      const bounds = item.getBoundingClientRect();
+      return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
+    });
+    if (row) {
+      event.preventDefault();
+      row.focus({ preventScroll: true });
+    }
+  });
   el("inbox-conversations")?.addEventListener("click", (event) => {
     const row = event.target.closest("[data-inbox-conversation]");
     if (!row) return;
@@ -1473,7 +1624,7 @@ export function refreshInboxFromEvent(conversationId = null, { reconnect = false
     refreshCampaignsFromEvent();
     return;
   }
-  if (!el("inbox-list-screen")?.hidden || inbox.current) void loadConversations(true);
+  if (!el("inbox-list-screen")?.hidden || inbox.current) scheduleListRefresh();
   if (el("inbox-list-screen")?.hidden && inbox.current &&
       (reconnect || conversationId == null || Number(inbox.current.id) === Number(conversationId))) {
     void loadMessages({ refresh: true });
