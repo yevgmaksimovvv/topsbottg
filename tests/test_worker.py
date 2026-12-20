@@ -21,7 +21,7 @@ from topsbottg.services import (
     recover_stale_sending,
     upsert_payment_profile,
 )
-from topsbottg.worker import process_recipient, run_worker
+from topsbottg.worker import WorkerProgress, process_recipient, run_worker, worker_heartbeat_status
 
 
 class FakeBot:
@@ -343,6 +343,83 @@ async def test_worker_counts_period_and_payment_details_and_continues_broadcast(
         failed, sent_at_limit = [await session.get(PayoutRecipient, recipient_id) for recipient_id in recipient_ids]
         assert failed.status == RecipientStatus.failed.value
         assert sent_at_limit.status == RecipientStatus.payment_required.value
+
+
+async def _broadcast_payout(session_factory, count):
+    async with session_factory() as session:
+        users = [await get_or_create_user(session, i, f"Synthetic recipient {i}") for i in range(1001, 1001 + count)]
+        payout = await create_payout(session, actor_telegram_id=123, payload=_payout_payload())
+        await add_recipients(session, payout, [user.id for user in users])
+        payout.status = PayoutStatus.sending.value
+        await session.commit()
+    return payout.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rate", "send_duration"), [(0.1, 0), (0.5, 0), (1, 0), (1.5, 0), (100, 0), (0.1, 60)]
+)
+async def test_worker_paces_broadcast_on_monotonic_clock(
+    rate, send_duration, session_factory, settings, monkeypatch,
+):
+    await _broadcast_payout(session_factory, count=3)
+    settings.broadcast_rate_per_second = rate
+    loop = asyncio.get_running_loop()
+    worker_task = asyncio.current_task()
+    call_at = loop.call_at
+    now = loop.time()
+    initial_heartbeat = now
+    stop_event = asyncio.Event()
+    progress = WorkerProgress()
+    attempts = []
+
+    # Keep asyncio timers real, but advance the clock when the worker arms one.
+    def advance_worker_timer(when, callback, *args, context=None):
+        nonlocal now
+        timer = call_at(when, callback, *args, context=context)
+        if asyncio.current_task() is worker_task:
+            now = max(now, when)
+            assert worker_heartbeat_status(initial_heartbeat, now, progress) == "ok"
+        return timer
+
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(loop, "call_at", advance_worker_timer)
+
+    class TimedBot:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            nonlocal now
+            attempts.append(now)
+            if len(attempts) == 1:
+                now += send_duration
+                assert worker_heartbeat_status(initial_heartbeat, now, progress) == "ok"
+            if len(attempts) == 3:
+                stop_event.set()
+
+    await run_worker(TimedBot(), session_factory, settings, stop_event, progress=progress)
+
+    assert len(attempts) == 3
+    assert attempts[1] - attempts[0] == pytest.approx(send_duration + 1 / rate, abs=1e-8)
+    assert attempts[2] - attempts[1] == pytest.approx(1 / rate, abs=1e-8)
+
+
+@pytest.mark.asyncio
+async def test_worker_stop_interrupts_broadcast_wait_and_finalizes(session_factory, settings):
+    settings.broadcast_rate_per_second = 0.1
+
+    class StopDuringWait(asyncio.Event):
+        async def wait(self):
+            asyncio.get_running_loop().call_soon(self.set)
+            return await super().wait()
+
+    payout_id = await _broadcast_payout(session_factory, count=1)
+    bot = FakeBot()
+    await asyncio.wait_for(run_worker(bot, session_factory, settings, StopDuringWait()), timeout=1)
+
+    assert len(bot.sent) == 1
+    async with session_factory() as session:
+        payout = await session.get(Payout, payout_id)
+        assert payout.status == PayoutStatus.sent.value
+
 
 @pytest.mark.asyncio
 async def test_ready_notification_is_discarded_after_admin_revocation(session_factory, settings):
